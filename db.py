@@ -371,6 +371,11 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 json.dumps(mp.get("extra_config", {})),
             ),
         )
+        if mp["id"] == "depop":
+            conn.execute(
+                "UPDATE marketplaces SET cart_feasibility_note = ? WHERE id = 'depop' AND cart_feasibility_note LIKE '%does not provide a public personal seller API%'",
+                (mp["cart_feasibility_note"],),
+            )
 
     # Seed sample musical gear if items table is empty
     count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]

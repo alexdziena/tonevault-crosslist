@@ -24,7 +24,16 @@ def _is_synthetic_local_id(ext_id: str) -> bool:
         or up.startswith("REV-")
         or up.startswith("EBY-")
         or up.startswith("ETS-")
+        or up.startswith("DEP-")
     )
+
+
+def _depop_product_path(external_listing_id: str) -> str:
+    """Resolve Depop Selling API product path by numeric product_id or URL slug."""
+    ext = str(external_listing_id).strip()
+    if ext.isdigit():
+        return f"by-product-id/{urllib.parse.quote(ext)}"
+    return f"by-slug/{urllib.parse.quote(ext)}"
 
 
 def _get_live_cred(marketplace_id: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
@@ -64,8 +73,8 @@ def push_live_quantity_to_marketplace(
     item_id: Optional[str] = None,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Send live outbound PUT/POST inventory quantity update (0 = end/deactivate) to authenticated channel."""
-    if marketplace_id not in ("reverb", "ebay", "etsy"):
+    """Send live outbound PUT/POST/PATCH inventory quantity update (0 = end/mark-as-sold) to authenticated channel."""
+    if marketplace_id not in ("reverb", "ebay", "etsy", "depop"):
         return {"pushed": False, "reason": "no_public_write_api"}
 
     cred = _get_live_cred(marketplace_id, db_path=db_path)
@@ -227,6 +236,40 @@ def push_live_quantity_to_marketplace(
             )
             return {"pushed": True, "http_status": status, "quantity": qty}
 
+        if marketplace_id == "depop":
+            base = "https://partnerapi-staging.depop.com" if use_sandbox else "https://partnerapi.depop.com"
+            by_path = _depop_product_path(external_listing_id)
+            headers = {
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            }
+            if qty == 0:
+                status, _ = _http_request(
+                    f"{base}/api/v1/products/{by_path}/mark-as-sold/",
+                    method="POST",
+                    headers=headers,
+                    body=b"",
+                )
+                action_label = "mark-as-sold"
+            else:
+                status, _ = _http_request(
+                    f"{base}/api/v1/products/{by_path}/",
+                    method="PATCH",
+                    headers=headers,
+                    body=json.dumps({"quantity": qty}).encode("utf-8"),
+                )
+                action_label = f"quantity={qty}"
+            log_sync_event(
+                "outbound_put_ok",
+                f"Live Depop sync on {external_listing_id}: {action_label} (HTTP {status})",
+                item_id=item_id,
+                marketplace_id="depop",
+                details={"quantity": qty, "action": action_label, "http_status": status},
+                db_path=db_path,
+            )
+            return {"pushed": True, "http_status": status, "quantity": qty}
+
     except MarketplaceAuthError as exc:
         log_sync_event(
             "outbound_put_error",
@@ -323,6 +366,25 @@ def push_live_price_to_marketplace(
                     "Accept": "application/json",
                 },
                 body=json.dumps(payload).encode("utf-8"),
+            )
+            return {"pushed": True, "http_status": status, "new_price": round(new_price, 2)}
+
+        if marketplace_id == "depop":
+            base = "https://partnerapi-staging.depop.com" if use_sandbox else "https://partnerapi.depop.com"
+            by_path = _depop_product_path(external_listing_id)
+            body: Dict[str, Any] = {"price_amount": f"{new_price:.2f}"}
+            if auto_offer_pct is not None and auto_offer_pct > 0:
+                offer_price = max(1.0, round(new_price * (1.0 - float(auto_offer_pct) / 100.0), 2))
+                body["auto_send_offer_price"] = f"{offer_price:.2f}"
+            status, _ = _http_request(
+                f"{base}/api/v1/products/{by_path}/",
+                method="PATCH",
+                headers={
+                    "Authorization": f"Bearer {cred['access_token']}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                body=json.dumps(body).encode("utf-8"),
             )
             return {"pushed": True, "http_status": status, "new_price": round(new_price, 2)}
 
@@ -705,5 +767,55 @@ def poll_live_marketplace_orders(
                         processed.append(res)
         except Exception as exc:
             errors.append({"marketplace_id": "etsy", "error": str(exc)})
+
+    # 4. Depop Live Orders (Partner Selling API v1)
+    dp_cred = _get_live_cred("depop", db_path=db_path)
+    if dp_cred:
+        try:
+            base = "https://partnerapi-staging.depop.com" if dp_cred.get("use_sandbox") else "https://partnerapi.depop.com"
+            _, raw = _http_request(
+                f"{base}/api/v1/orders/?limit=50",
+                headers={
+                    "Authorization": f"Bearer {dp_cred['access_token']}",
+                    "Accept": "application/json",
+                },
+            )
+            for ord_obj in json.loads(raw).get("data") or []:
+                st = (ord_obj.get("status") or "").upper()
+                if st in ("CANCELLED", "CANCELED", "REFUNDED"):
+                    norm_state = "cancelled"
+                elif st in ("PAYMENT_PENDING", "PENDING", "AWAITING_PAYMENT"):
+                    norm_state = "awaiting_payment"
+                elif st in ("SHIPPING_PENDING", "SHIPPED", "DELIVERED", "COMPLETED", "PAID"):
+                    norm_state = "paid"
+                else:
+                    continue
+                addr = ord_obj.get("buyer_address") or {}
+                purchase_id = str(ord_obj.get("purchase_id") or "")
+                for li in ord_obj.get("line_items") or []:
+                    buyer_info = {
+                        "buyer_name": addr.get("name") or "Depop Buyer",
+                        "buyer_email": "buyer@depop.local",
+                        "ship_street": addr.get("address") or "Address Pending",
+                        "ship_city": addr.get("city") or "Unknown",
+                        "ship_state": addr.get("state") or "CA",
+                        "ship_zip": addr.get("postal_code") or "90210",
+                        "sale_price": float(li.get("sold_price") or 0) or None,
+                    }
+                    res = _process_external_order_event(
+                        marketplace_id="depop",
+                        external_order_id=f"{purchase_id}-{li.get('purchase_item_id', '1')}",
+                        external_listing_id=str(li.get("product_id") or ""),
+                        sku=str(li.get("sku") or ""),
+                        order_state=norm_state,
+                        buyer_info=buyer_info,
+                        raw_order=ord_obj,
+                        db_path=db_path,
+                        materials_dir=materials_dir,
+                    )
+                    if res:
+                        processed.append(res)
+        except Exception as exc:
+            errors.append({"marketplace_id": "depop", "error": str(exc)})
 
     return {"processed": processed, "errors": errors}

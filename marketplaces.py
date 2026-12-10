@@ -282,8 +282,9 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
         "default_payout_mode": "cash",
         "cart_feasibility": "unsupported_by_public_api",
         "cart_feasibility_note": (
-            "Depop does not provide a public personal seller API or buyer cart-add webhook. "
-            "Use CSV/JSON export & import to manage crosslisted items."
+            "Depop's official Partner Selling API (partnerapi.depop.com) provides live inventory sync, "
+            "order polling, real-time order/product webhooks, and mark-as-sold auto-delist (no buyer cart-add webhook; "
+            "partner access via business@depop.com; CSV/JSON export also supported)."
         ),
         "hidden_fees": [
             "0% selling fee for US sellers (removed July 2024; non-US/UK/AUS markets still pay 10%).",

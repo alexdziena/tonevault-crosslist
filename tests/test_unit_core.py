@@ -825,4 +825,213 @@ def test_export_mercari_offerup_poshmark_depop_csv_and_json(isolated_env, enable
             assert all(float(r["shipping_price"]) > 0 for r in parsed["listings"])
 
 
+def test_depop_partner_selling_api_oauth_refresh_sync_and_orders(isolated_env, enable_primary_channels) -> None:
+    """Verify Depop Partner Selling API: OAuth PKCE + rotating refresh, Partner API key auth, listing fetch, mark-as-sold/PATCH, and live order polling."""
+    import urllib.parse
+    from live_sync import (
+        poll_live_marketplace_orders,
+        push_live_price_to_marketplace,
+        push_live_quantity_to_marketplace,
+    )
+    from marketplace_auth import (
+        build_oauth_authorize_url,
+        exchange_oauth_code,
+        fetch_my_for_sale_listings,
+        refresh_expiring_oauth_tokens,
+    )
+
+    db_path, materials_dir = isolated_env
+    enable_primary_channels("reverb", "depop")
+
+    # 1. Depop OAuth 2.0 PKCE authorize URL requires Client ID + Secret and uses Depop's official endpoint + '+' joined scopes
+    with pytest.raises(MarketplaceAuthError, match="Client ID and Client Secret"):
+        build_oauth_authorize_url("depop", "dep_cid", "", "https://tonevault.example.com/api/oauth/depop/callback")
+
+    auth_url = build_oauth_authorize_url(
+        "depop",
+        "dep_cid",
+        "dep_csec",
+        "https://tonevault.example.com/api/oauth/depop/callback",
+        use_sandbox=True,
+    )
+    assert auth_url.startswith("https://www.depop.com/settings/oauth/apps/?")
+    assert "scope=products_read%2Bproducts_write%2Borders_read%2Borders_write%2Bshop_read" in auth_url
+    assert "code_challenge_method=S256" in auth_url
+    state_tok = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)["state"][0]
+
+    # 2. OAuth code exchange + shop verification
+    def fake_depop_oauth(req, timeout=15.0, **kwargs):
+        body = req.data.decode("utf-8") if req.data else ""
+        if "partnerapi-staging.depop.com/api/v1/oauth2/access-token/" in req.full_url:
+            assert "grant_type=authorization_code" in body
+            assert "client_id=dep_cid" in body
+            assert "client_secret=dep_csec" in body
+            assert "code_verifier=" in body
+            return MockHttpResponse(
+                200,
+                {
+                    "access_token": "pat_depop_1",
+                    "refresh_token": "prt_depop_1",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                },
+            )
+        if "partnerapi-staging.depop.com/api/v1/shop/" in req.full_url:
+            assert req.headers.get("Authorization") == "Bearer pat_depop_1"
+            assert req.headers.get("User-agent") == "ToneVault-Crosslist/2.0"
+            return MockHttpResponse(200, {"id": 97082934, "username": "tonevault_gear", "country_code": "US"})
+        raise AssertionError(f"Unexpected Depop OAuth URL: {req.full_url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_depop_oauth):
+        auth_status = exchange_oauth_code(state_tok, "depop-code-99", db_path=db_path)
+
+    assert auth_status["authenticated"] is True
+    assert auth_status["has_refresh_token"] is True
+    assert "@tonevault_gear" in auth_status["account_label"]
+    assert auth_status["store_url"] == "https://www.depop.com/tonevault_gear/"
+
+    # 3. Proactive rotating refresh token renewal when inside 5-min lead window
+    conn = get_connection(db_path)
+    conn.execute("UPDATE marketplace_credentials SET token_expires_at = ? WHERE marketplace_id = 'depop'", (time.time() + 60,))
+    conn.commit()
+
+    def fake_depop_refresh(req, timeout=15.0, **kwargs):
+        body = req.data.decode("utf-8") if req.data else ""
+        assert "partnerapi-staging.depop.com/api/v1/oauth2/access-token/" in req.full_url
+        assert "grant_type=refresh_token" in body
+        assert "refresh_token=prt_depop_1" in body
+        return MockHttpResponse(
+            200,
+            {"access_token": "pat_depop_2", "refresh_token": "prt_depop_2", "expires_in": 3600, "token_type": "Bearer"},
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_depop_refresh):
+        ref_res = refresh_expiring_oauth_tokens(db_path=db_path)
+    assert ref_res["refreshed"] == ["depop"]
+    cred_row = conn.execute("SELECT access_token, refresh_token FROM marketplace_credentials WHERE marketplace_id = 'depop'").fetchone()
+    assert cred_row["access_token"] == "pat_depop_2"
+    assert cred_row["refresh_token"] == "prt_depop_2"
+
+    # 4. Live for-sale listings import (paginated via meta.cursor)
+    def fake_depop_listings(req, timeout=15.0, **kwargs):
+        assert req.headers.get("Authorization") == "Bearer pat_depop_2"
+        if "cursor=page2" in req.full_url:
+            return MockHttpResponse(
+                200,
+                {
+                    "meta": {"has_more": False},
+                    "data": [
+                        {
+                            "product_id": 7021252,
+                            "slug": "sold-item-7021252",
+                            "status": "STATUS_PURCHASED",
+                            "quantity": 0,
+                            "description": "Already Sold Pedal",
+                            "price_amount": "150.00",
+                        }
+                    ],
+                },
+            )
+        return MockHttpResponse(
+            200,
+            {
+                "meta": {"has_more": True, "cursor": "page2"},
+                "data": [
+                    {
+                        "product_id": 7021251,
+                        "slug": "boss-ce-2-chorus-7021251",
+                        "sku": "PDL-BOSS-CE2",
+                        "status": "STATUS_ONSALE",
+                        "quantity": 1,
+                        "description": "Vintage Boss CE-2 Chorus Pedal\nWorks great, MIJ black label.",
+                        "price_amount": "295.00",
+                        "brand_name": "Boss",
+                        "product_type": "effects_pedal",
+                        "condition": "used_like_new",
+                        "colour": ["blue"],
+                    }
+                ],
+            },
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_depop_listings):
+        listings = fetch_my_for_sale_listings("depop", db_path=db_path)
+    assert len(listings) == 1
+    assert listings[0]["remote_id"] == "7021251"
+    assert listings[0]["sku"] == "PDL-BOSS-CE2"
+    assert listings[0]["condition"] == "Excellent"
+    assert listings[0]["price"] == 295.0
+    assert listings[0]["url"] == "https://www.depop.com/products/boss-ce-2-chorus-7021251/"
+
+    # 5. Outbound live sync: quantity=0 calls POST mark-as-sold, quantity>0 & price calls PATCH
+    sync_calls = []
+
+    def fake_depop_write(req, timeout=15.0, **kwargs):
+        sync_calls.append((req.get_method(), req.full_url, req.data.decode("utf-8") if req.data else ""))
+        return MockHttpResponse(200, {})
+
+    with patch("urllib.request.urlopen", side_effect=fake_depop_write):
+        r_sold = push_live_quantity_to_marketplace("depop", "7021251", "GTR-FEND-1998-SB", 0, db_path=db_path)
+        r_qty = push_live_quantity_to_marketplace("depop", "7021251", "GTR-FEND-1998-SB", 2, db_path=db_path)
+        r_price = push_live_price_to_marketplace(
+            "depop", "7021251", "GTR-FEND-1998-SB", 1600.0, auto_offer_pct=10.0, db_path=db_path
+        )
+
+    assert r_sold["pushed"] is True
+    assert r_qty["pushed"] is True
+    assert r_price["pushed"] is True
+    assert sync_calls[0][0] == "POST" and "/by-product-id/7021251/mark-as-sold/" in sync_calls[0][1]
+    assert sync_calls[1][0] == "PATCH" and json.loads(sync_calls[1][2]) == {"quantity": 2}
+    assert sync_calls[2][0] == "PATCH" and json.loads(sync_calls[2][2]) == {
+        "price_amount": "1600.00",
+        "auto_send_offer_price": "1440.00",
+    }
+
+    # 6. Live Depop order polling triggers local sale commit & inventory decrement
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '7021251' WHERE item_id = 'item-strymon-bigsky' AND marketplace_id = 'depop'"
+    )
+    conn.commit()
+
+    def fake_depop_orders(req, timeout=15.0, **kwargs):
+        if "/api/v1/orders/" in req.full_url:
+            return MockHttpResponse(
+                200,
+                {
+                    "meta": {"has_more": False},
+                    "data": [
+                        {
+                            "purchase_id": "435017619960",
+                            "status": "SHIPPING_PENDING",
+                            "currency": "USD",
+                            "buyer_address": {
+                                "name": "Taylor Depop",
+                                "address": "500 Music Row",
+                                "city": "Nashville",
+                                "state": "TN",
+                                "postal_code": "37203",
+                                "country_code": "US",
+                            },
+                            "line_items": [
+                                {
+                                    "purchase_item_id": 2490660,
+                                    "sku": "PDL-STRY-BIGSKY-01",
+                                    "product_id": 7021251,
+                                    "sold_price": "380.00",
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        return MockHttpResponse(200, {})
+
+    with patch("urllib.request.urlopen", side_effect=fake_depop_orders):
+        poll_res = poll_live_marketplace_orders(db_path=db_path, materials_dir=materials_dir)
+
+    assert any(p.get("action") == "committed_live_sale" and p.get("item_sku") == "PDL-STRY-BIGSKY-01" for p in poll_res["processed"])
+    assert poll_res["errors"] == []
+
+
+
 

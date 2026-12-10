@@ -350,6 +350,15 @@ def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
     assert r_fwd.status_code == 200
     assert "redirect_uri=https%3A%2F%2Ftonevault.example.com%2Fapi%2Foauth%2Freverb%2Fcallback" in r_fwd.json()["authorize_url"]
 
+    r_depop = api_client.post(
+        f"{live_server_url}/api/oauth/depop/start",
+        headers={"X-Forwarded-Proto": "https", "Host": "tonevault.example.com"},
+        json={"client_id": "dep-cid-1", "client_secret": "dep-csec-1"},
+    )
+    assert r_depop.status_code == 200
+    assert r_depop.json()["authorize_url"].startswith("https://www.depop.com/settings/oauth/apps/?")
+    assert "redirect_uri=https%3A%2F%2Ftonevault.example.com%2Fapi%2Foauth%2Fdepop%2Fcallback" in r_depop.json()["authorize_url"]
+
     # 3. PUBLIC_BASE_URL overrides forwarded headers
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://gear.myshop.io/")
     r_pub = api_client.post(

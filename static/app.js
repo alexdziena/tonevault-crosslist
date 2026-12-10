@@ -565,7 +565,7 @@ function renderInventory() {
     <div class="bulk-toolbar" style="margin-top:-6px;">
       <div class="btn-row">
         <span class="material-symbols-rounded" style="color:var(--md-sys-color-primary);">ios_share</span>
-        <strong>Export Non-API Channels:</strong>
+        <strong>Export Channel CSV/JSON:</strong>
         <select id="export-channel-select" class="inline-input" style="width:auto;min-width:190px;" ${items.length ? '' : 'disabled'}>
           <option value="mercari">Mercari</option>
           <option value="offerup">OfferUp (Local Pickup)</option>
@@ -1717,6 +1717,10 @@ function wireAuthPanelHandlers(mp, prefix, onUpdated) {
       }
       if (mp.id === 'etsy' && !clientSecret && !clientId.includes(':')) {
         showSnackbar('Enter your Etsy Shared Secret too (required for Etsy x-api-key verification).', true);
+        return;
+      }
+      if (mp.id === 'depop' && !clientSecret) {
+        showSnackbar('Enter your Depop OAuth Client Secret too (required for Depop token exchange & refresh).', true);
         return;
       }
       try {

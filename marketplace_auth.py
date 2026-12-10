@@ -35,11 +35,13 @@ _OAUTH_STATES: Dict[str, Dict[str, Any]] = {}
 _DEFAULT_TOKEN_TTL_SECONDS: Dict[str, int] = {
     "etsy": 3600,  # Etsy OAuth access tokens expire after 1 hour; refresh tokens rotate (90d)
     "ebay": 7200,  # eBay OAuth user access tokens expire after 2 hours; refresh tokens last ~18m
+    "depop": 3600,  # Depop OAuth access tokens expire after 1 hour; refresh tokens rotate (1y)
 }
 _EBAY_OAUTH_SCOPES = (
     "https://api.ebay.com/oauth/api_scope/sell.inventory "
     "https://api.ebay.com/oauth/api_scope/sell.account.readonly"
 )
+_DEPOP_OAUTH_SCOPES = "products_read+products_write+orders_read+orders_write+shop_read"
 _REFRESH_LOCKS_GUARD = threading.Lock()
 _REFRESH_LOCKS: Dict[str, threading.Lock] = {}
 
@@ -202,16 +204,25 @@ AUTH_SPECS: Dict[str, Dict[str, Any]] = {
         "fields": [],
     },
     "depop": {
-        "supports_live_api": False,
-        "supports_oauth": False,
-        "supports_sandbox": False,
-        "auth_type": "csv_only",
+        "supports_live_api": True,
+        "supports_oauth": True,
+        "supports_sandbox": True,
+        "auth_type": "oauth2_or_token",
         "default_store_url": "https://www.depop.com/sellinghub/",
-        "api_portal_url": "https://www.depop.com/sellinghub/",
-        "api_portal_label": "Depop Selling Hub",
-        "title": "Depop (No Public Personal Seller API)",
-        "instructions": "Depop does not expose a public personal seller REST API. Paste or upload your Depop CSV/JSON export to import, or export Depop CSV/JSON from Inventory.",
-        "fields": [],
+        "api_portal_url": "https://partnerapi.depop.com/api-docs/",
+        "api_portal_label": "Depop Selling API Docs",
+        "title": "Depop Selling API (Partner API Key or OAuth 2.0 PKCE)",
+        "instructions": (
+            "Paste your Depop Partner API Key (pak_...) for direct shop access, OR enter your Depop OAuth Client ID + "
+            "Client Secret and click Sign in via Depop OAuth Browser (PKCE + auto-refreshing 1h tokens). "
+            "Partner Selling API credentials are provisioned via business@depop.com; CSV/JSON export also remains available."
+        ),
+        "fields": [
+            {"key": "access_token", "label": "Depop Partner API Key or OAuth Access Token (Bearer)", "secret": True, "required": False},
+            {"key": "api_key", "label": "Depop OAuth Client ID (for OAuth sign-in)", "secret": False, "required": False},
+            {"key": "api_secret", "label": "Depop OAuth Client Secret (for OAuth sign-in)", "secret": True, "required": False},
+            {"key": "use_sandbox", "label": "Use Depop Staging (partnerapi-staging.depop.com)", "type": "boolean"},
+        ],
     },
 }
 
@@ -277,7 +288,10 @@ def _http_request(
     body: Optional[bytes] = None,
     timeout: float = 15.0,
 ) -> Tuple[int, str]:
-    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    req_headers = dict(headers or {})
+    if not any(k.lower() == "user-agent" for k in req_headers):
+        req_headers["User-Agent"] = "ToneVault-Crosslist/2.0"
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
@@ -329,6 +343,9 @@ def _resolve_store_and_api_urls(
     elif marketplace_id == "bonanza":
         if cred.get("shop_or_user_id"):
             store_url = f"https://www.bonanza.com/booths/{urllib.parse.quote(str(cred['shop_or_user_id']))}"
+    elif marketplace_id == "depop":
+        if profile.get("username"):
+            store_url = f"https://www.depop.com/{urllib.parse.quote(str(profile['username']))}/"
     return store_url, api_url
 
 
@@ -559,6 +576,29 @@ def save_and_verify_credentials(
         profile = json.loads(raw)
         account_label = f"{profile.get('name', 'Meta User')} (Catalog {shop_or_user_id})"
 
+    elif marketplace_id == "depop":
+        if not access_token:
+            raise MarketplaceAuthError(
+                "Depop Partner API Key or OAuth Access Token is required (or click 'Sign in via Depop OAuth Browser' using Client ID + Client Secret)."
+            )
+        base = "https://partnerapi-staging.depop.com" if use_sandbox else "https://partnerapi.depop.com"
+        headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
+        try:
+            _, raw = _http_request(f"{base}/api/v1/shop/", headers=headers)
+            profile = json.loads(raw)
+            shop_or_user_id = str(profile.get("id") or shop_or_user_id or "")
+            uname = profile.get("username") or ""
+            country = profile.get("country_code") or "US"
+            account_label = f"Depop @{uname} ({country})" if uname else "Depop Seller (Verified)"
+        except MarketplaceAuthError as exc:
+            # Allow products_read-only OAuth tokens (403 insufficient_scope on /api/v1/shop/) to verify cleanly
+            if "HTTP 403" in str(exc) and "insufficient_scope" in str(exc):
+                _, raw = _http_request(f"{base}/api/v1/products/?limit=1", headers=headers)
+                profile = json.loads(raw)
+                account_label = "Depop Seller (Products Scope Verified)"
+            else:
+                raise
+
     now = time.time()
     token_expires_at: Optional[float] = None
     if payload.get("token_expires_at") not in (None, ""):
@@ -705,6 +745,25 @@ def build_oauth_authorize_url(
         )
         return f"https://www.etsy.com/oauth/connect?{q}"
 
+    if marketplace_id == "depop":
+        if not stored_client_id or not stored_client_secret:
+            raise MarketplaceAuthError(
+                "Depop OAuth requires both Client ID and Client Secret before starting authorization."
+            )
+        q = urllib.parse.urlencode(
+            {
+                "response_type": "code",
+                "client_id": stored_client_id,
+                "redirect_uri": redirect_uri,
+                "state": state_tok,
+                "scope": _DEPOP_OAUTH_SCOPES,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            },
+            quote_via=urllib.parse.quote,
+        )
+        return f"https://www.depop.com/settings/oauth/apps/?{q}"
+
     raise ValueError(f"OAuth2 redirect flow is not configured for {marketplace_id}")
 
 
@@ -807,6 +866,38 @@ def exchange_oauth_code(state_tok: str, code: str, db_path: Optional[Path] = Non
                 "api_key": full_key,
                 "api_secret": shared_secret,
                 "expires_in": tok.get("expires_in", _DEFAULT_TOKEN_TTL_SECONDS["etsy"]),
+            },
+            db_path=db_path,
+        )
+
+    if mp_id == "depop":
+        base = "https://partnerapi-staging.depop.com" if use_sandbox else "https://partnerapi.depop.com"
+        body = urllib.parse.urlencode(
+            {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code_verifier": sess["verifier"],
+            }
+        ).encode()
+        _, raw = _http_request(
+            f"{base}/api/v1/oauth2/access-token/",
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            body=body,
+        )
+        tok = json.loads(raw)
+        return save_and_verify_credentials(
+            mp_id,
+            {
+                "access_token": tok["access_token"],
+                "refresh_token": tok.get("refresh_token", ""),
+                "api_key": client_id,
+                "api_secret": client_secret,
+                "expires_in": tok.get("expires_in", _DEFAULT_TOKEN_TTL_SECONDS["depop"]),
+                "use_sandbox": use_sandbox,
             },
             db_path=db_path,
         )
@@ -928,6 +1019,32 @@ def refresh_marketplace_token(
                 new_refresh = str(tok["refresh_token"]).strip()
             if tok.get("expires_in"):
                 new_expires_in = float(tok["expires_in"])
+
+        elif marketplace_id == "depop":
+            client_id = (cred.get("api_key") or "").strip()
+            client_secret = (cred.get("api_secret") or "").strip()
+            if not client_id or not client_secret:
+                return cred
+            base = "https://partnerapi-staging.depop.com" if use_sandbox else "https://partnerapi.depop.com"
+            body = urllib.parse.urlencode(
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_tok,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                }
+            ).encode()
+            _, raw = _http_request(
+                f"{base}/api/v1/oauth2/access-token/",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                body=body,
+            )
+            tok = json.loads(raw)
+            new_access = str(tok.get("access_token") or "").strip()
+            if tok.get("refresh_token"):
+                new_refresh = str(tok["refresh_token"]).strip()
+            new_expires_in = float(tok.get("expires_in") or _DEFAULT_TOKEN_TTL_SECONDS["depop"])
         else:
             return cred
 
@@ -1010,10 +1127,10 @@ def _map_category(raw_cat: str) -> str:
 
 def _map_condition(raw_cond: str) -> str:
     low = (raw_cond or "").lower()
+    if "like new" in low or "like_new" in low or "excellent" in low or "2750" in low:
+        return "Excellent"
     if "mint" in low or "new" in low or "1500" in low or "1000" in low:
         return "Mint"
-    if "excellent" in low or "like new" in low or "2750" in low:
-        return "Excellent"
     if "very good" in low or "3000" in low:
         return "Very Good"
     if "good" in low or "4000" in low:
@@ -1044,6 +1161,8 @@ def fetch_my_for_sale_listings(marketplace_id: str, db_path: Optional[Path] = No
         return _fetch_bonanza_live_listings(cred["api_key"], cred["api_secret"], cred["shop_or_user_id"])
     if marketplace_id == "facebook":
         return _fetch_facebook_live_listings(cred["access_token"], cred["shop_or_user_id"])
+    if marketplace_id == "depop":
+        return _fetch_depop_live_listings(cred["access_token"], use_sandbox)
 
     raise MarketplaceAuthError(f"{marketplace_id} has no live public seller listing API.")
 
@@ -1347,6 +1466,72 @@ def _fetch_facebook_live_listings(access_token: str, catalog_id: str) -> List[Di
                 "quantity": qty,
             }
         )
+    return results
+
+
+def _fetch_depop_live_listings(access_token: str, use_sandbox: bool) -> List[Dict[str, Any]]:
+    base = "https://partnerapi-staging.depop.com" if use_sandbox else "https://partnerapi.depop.com"
+    results: List[Dict[str, Any]] = []
+    cursor: Optional[str] = None
+    pages = 0
+
+    while pages < 20:
+        pages += 1
+        params: Dict[str, str] = {"state": "selling", "limit": "100", "sort_by": "created_date_desc"}
+        if cursor:
+            params["cursor"] = cursor
+        q = urllib.parse.urlencode(params)
+        _, raw = _http_request(
+            f"{base}/api/v1/products/?{q}",
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+        )
+        data = json.loads(raw)
+        products = data.get("data") or []
+        for p in products:
+            status_val = str(p.get("status") or "STATUS_ONSALE").upper()
+            if status_val not in ("STATUS_ONSALE", "ONSALE", "SELLING", ""):
+                continue
+            qty = int(p.get("quantity") if p.get("quantity") is not None else 1)
+            if qty < 1:
+                continue
+            pid = str(p.get("product_id") or "")
+            slug = str(p.get("slug") or "")
+            sku = str(p.get("sku") or (f"DEP-{pid}" if pid else f"DEP-{slug}"))
+            desc = str(p.get("description") or "").strip()
+            first_line = next((ln.strip() for ln in desc.splitlines() if ln.strip()), "")
+            brand = str(p.get("brand_name") or p.get("brand") or "Unknown").strip() or "Unknown"
+            title = (first_line[:110] if first_line else f"{brand} {p.get('product_type') or 'Item'}").strip()
+            price_raw = p.get("current_price") or p.get("price_amount") or "0"
+            try:
+                price = float(str(price_raw).replace("$", "").replace(",", "").strip() or 0.0)
+            except ValueError:
+                price = 0.0
+            colours = p.get("colour") or []
+            finish = ", ".join(str(c) for c in colours) if isinstance(colours, list) else str(colours or "")
+            results.append(
+                {
+                    "remote_id": pid or slug,
+                    "sku": sku,
+                    "title": title,
+                    "description": desc,
+                    "brand": brand,
+                    "model": str(p.get("product_type") or "Standard"),
+                    "category": _map_category(f"{title} {p.get('product_type') or ''}"),
+                    "condition": _map_condition(str(p.get("condition") or "Very Good")),
+                    "year": "",
+                    "finish_color": finish,
+                    "serial_number": "",
+                    "price": round(price, 2),
+                    "quantity": qty,
+                    "url": f"https://www.depop.com/products/{urllib.parse.quote(slug or pid)}/" if (slug or pid) else "",
+                }
+            )
+        meta = data.get("meta") or {}
+        next_cursor = meta.get("cursor")
+        if not meta.get("has_more") or not next_cursor or next_cursor == cursor:
+            break
+        cursor = str(next_cursor)
+
     return results
 
 

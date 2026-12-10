@@ -1,0 +1,602 @@
+"""Unit tests refactored from legacy unittest suite into pytest."""
+
+from __future__ import annotations
+
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from app import build_dashboard_state, create_order_and_materials
+from db import get_connection
+from inventory_ops import bulk_update_items, commit_marketplace_import, delete_inventory, preview_marketplace_import
+from live_sync import poll_live_marketplace_orders
+from marketplace_auth import MarketplaceAuthError, save_and_verify_credentials
+from marketplaces import (
+    get_marketplace_fee_disclosure,
+    poll_marketplaces_for_attribute_changes,
+    simulate_external_marketplace_edit,
+    toggle_marketplace,
+    update_item_attributes,
+)
+from offers_engine import dispatch_offer_or_price_drop, evaluate_gross_sales_recommendations, update_listing_engagement
+from paxos_consensus import (
+    CART_GRACE_PERIOD_SECONDS,
+    InsufficientInventoryError,
+    expire_stale_cart_reservations,
+    reserve_cart_item,
+)
+from pricing import CircularPricingError, resolve_all_marketplace_prices, update_marketplace_pricing_rule
+from shipping_optimizer import compare_shipping_options
+from tests.conftest import MockHttpResponse
+
+pytestmark = pytest.mark.unit
+
+
+def test_fee_disclosure_required_before_enable_and_hidden_fees_accurate(isolated_env) -> None:
+    db_path, _ = isolated_env
+    with pytest.raises(PermissionError):
+        toggle_marketplace("reverb", enabled=True, accepted_fee_disclosure=False, db_path=db_path)
+
+    sw = get_marketplace_fee_disclosure("sweetwater", sample_price=500.0, sample_shipping=35.0, db_path=db_path)
+    assert sw["sample_cash_breakdown"]["total_fees"] > 0.0
+    assert sw["alternate_scenario_breakdown"]["total_fees"] == 0.0
+
+    eb_gtr = get_marketplace_fee_disclosure(
+        "ebay", sample_price=500.0, sample_shipping=35.0, category="Electric Guitars", db_path=db_path
+    )
+    eb_amp = get_marketplace_fee_disclosure(
+        "ebay", sample_price=500.0, sample_shipping=35.0, category="Amplifiers", db_path=db_path
+    )
+    assert eb_gtr["sample_cash_breakdown"]["commission_fee"] < eb_amp["sample_cash_breakdown"]["commission_fee"]
+
+
+@pytest.mark.parametrize("mp_id", ["reverb", "sweetwater", "ebay", "etsy", "mercari", "facebook", "bonanza", "poshmark", "offerup"])
+def test_all_marketplaces_expose_disclosure_and_urls(isolated_env, mp_id: str) -> None:
+    db_path, _ = isolated_env
+    disc = get_marketplace_fee_disclosure(mp_id, sample_price=500.0, sample_shipping=25.0, db_path=db_path)
+    assert disc["marketplace"]["id"] == mp_id
+    assert len(disc["sample_cash_breakdown"]["hidden_fees"]) >= 1
+    assert disc["marketplace"]["cart_feasibility_note"]
+
+
+def test_paxos_concurrent_cart_hold_prevents_overselling_and_expires_after_60_min(
+    isolated_env, enable_primary_channels
+) -> None:
+    db_path, _ = isolated_env
+    enable_primary_channels()
+    item_id = "item-fender-strat-62"
+
+    def try_reserve(idx: int) -> str:
+        mps = ["reverb", "ebay", "etsy", "sweetwater"]
+        res = reserve_cart_item(
+            item_id=item_id,
+            marketplace_id=mps[idx % len(mps)],
+            buyer_session=f"buyer-{idx}",
+            db_path=db_path,
+        )
+        return res["reservation"]["id"]
+
+    successes = []
+    failures = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(try_reserve, i) for i in range(8)]
+        for f in futs:
+            try:
+                successes.append(f.result())
+            except InsufficientInventoryError as exc:
+                failures.append(str(exc))
+
+    assert len(successes) == 1
+    assert len(failures) == 7
+
+    conn = get_connection(db_path)
+    listings = conn.execute(
+        "SELECT marketplace_id, synced_quantity FROM item_marketplace_listings WHERE item_id = ?",
+        (item_id,),
+    ).fetchall()
+    assert all(lst["synced_quantity"] == 0 for lst in listings)
+
+    res_row = conn.execute("SELECT * FROM cart_reservations WHERE id = ?", (successes[0],)).fetchone()
+    assert round(res_row["expires_at"] - res_row["created_at"]) == CART_GRACE_PERIOD_SECONDS
+
+    still_active = expire_stale_cart_reservations(now_override=res_row["created_at"] + 3590, db_path=db_path)
+    assert len(still_active) == 0
+
+    expired = expire_stale_cart_reservations(now_override=res_row["created_at"] + 3601, db_path=db_path)
+    assert len(expired) == 1
+
+    listings_after = conn.execute(
+        "SELECT synced_quantity FROM item_marketplace_listings WHERE item_id = ?",
+        (item_id,),
+    ).fetchall()
+    assert all(lst["synced_quantity"] == 1 for lst in listings_after)
+
+
+def test_pricing_rules_and_cycle_rejection(isolated_env, enable_primary_channels) -> None:
+    db_path, _ = isolated_env
+    enable_primary_channels()
+    item_id = "item-strymon-bigsky"
+
+    update_marketplace_pricing_rule(item_id, "reverb", pricing_mode="fixed", custom_price=380.00, db_path=db_path)
+    update_marketplace_pricing_rule(
+        item_id,
+        "ebay",
+        pricing_mode="percent_of_marketplace",
+        ref_marketplace_id="reverb",
+        percent_of_ref=105.0,
+        db_path=db_path,
+    )
+    prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
+    assert prices["reverb"] == 380.00
+    assert prices["ebay"] == 399.00
+    assert prices["sweetwater"] == 365.00
+
+    with pytest.raises(CircularPricingError):
+        update_marketplace_pricing_rule(
+            item_id,
+            "reverb",
+            pricing_mode="percent_of_marketplace",
+            ref_marketplace_id="ebay",
+            percent_of_ref=95.0,
+            db_path=db_path,
+        )
+
+
+def test_attribute_bidirectional_poller_propagation(isolated_env, enable_primary_channels) -> None:
+    db_path, _ = isolated_env
+    enable_primary_channels()
+    item_id = "item-princeton-reverb"
+
+    update_item_attributes(item_id, {"finish_color": "Blackface Tolex"}, source="app", db_path=db_path)
+    conn = get_connection(db_path)
+    rev_listing = conn.execute(
+        "SELECT remote_snapshot_json FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (item_id,),
+    ).fetchone()
+    assert "Blackface Tolex" in rev_listing["remote_snapshot_json"]
+
+    simulate_external_marketplace_edit(
+        item_id,
+        marketplace_id="ebay",
+        updates={"condition": "Excellent", "finish_color": "Tweed Custom"},
+        db_path=db_path,
+    )
+    detected = poll_marketplaces_for_attribute_changes(db_path=db_path)
+    assert len(detected) == 1
+
+    etsy_listing = conn.execute(
+        "SELECT remote_snapshot_json FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (item_id,),
+    ).fetchone()
+    assert "Tweed Custom" in etsy_listing["remote_snapshot_json"]
+    assert "Excellent" in etsy_listing["remote_snapshot_json"]
+
+
+def test_shipping_optimizer_beats_marketplace_default_when_cheaper() -> None:
+    res = compare_shipping_options(
+        weight_lbs=19.5,
+        length_in=45.0,
+        width_in=17.5,
+        height_in=6.0,
+        origin_zip="37203",
+        dest_zip="90210",
+        marketplace_id="reverb",
+        declared_value=1750.0,
+    )
+    assert res["used_marketplace_default"] is False
+    assert res["savings_vs_marketplace_default"] > 0.0
+    assert res["recommended"]["provider"] == "Pirate Ship (Independent)"
+
+
+def test_order_completion_generates_pdfs_and_eml_receipt(isolated_env, enable_primary_channels) -> None:
+    db_path, mats_dir = isolated_env
+    enable_primary_channels()
+    order = create_order_and_materials(
+        {
+            "item_id": "item-prophet-rev2",
+            "marketplace_id": "reverb",
+            "buyer_name": "Jordan Blake",
+            "buyer_email": "jordan@studio.example",
+            "ship_street": "101 Abbey Rd",
+            "ship_city": "Austin",
+            "ship_state": "TX",
+            "ship_zip": "78701",
+        },
+        db_path=db_path,
+        materials_dir=mats_dir,
+    )
+    for key in ("label_pdf_path", "insert_pdf_path", "receipt_pdf_path"):
+        p = Path(order[key])
+        assert p.is_file()
+        assert p.read_bytes().startswith(b"%PDF-1.4")
+
+    eml = Path(order["email_eml_path"])
+    assert eml.is_file()
+    eml_text = eml.read_text(encoding="utf-8", errors="replace")
+    assert "jordan@studio.example" in eml_text
+    assert "Order Confirmation" in eml_text
+
+
+def test_marketplace_import_requires_seller_auth_and_fetches_live_listings(
+    isolated_env, enable_primary_channels
+) -> None:
+    db_path, _ = isolated_env
+    with pytest.raises(PermissionError):
+        preview_marketplace_import("reverb", db_path=db_path)
+
+    enable_primary_channels()
+
+    with pytest.raises(MarketplaceAuthError):
+        preview_marketplace_import("reverb", db_path=db_path)
+
+    def fake_urlopen(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        assert req.headers.get("Authorization") == "Bearer rev_secret_token_7890"
+        assert req.headers.get("Accept-version") == "3.0"
+        if url.endswith("/my/account"):
+            return MockHttpResponse(
+                200,
+                {"id": 42, "email": "alex@tonevault.io", "shop": {"id": 9001, "name": "Alex Gear Locker"}},
+            )
+        if "/my/listings" in url:
+            return MockHttpResponse(
+                200,
+                {
+                    "listings": [
+                        {
+                            "id": 1001,
+                            "sku": "REV-STRAT-DUP",
+                            "title": "1998 Fender American Vintage 62 Stratocaster",
+                            "make": "Fender",
+                            "model": "American Vintage '62 Stratocaster",
+                            "serial_number": "V114892",
+                            "condition": {"display_name": "Very Good"},
+                            "price": {"amount": "1750.00"},
+                            "inventory": 1,
+                            "state": {"slug": "live"},
+                        },
+                        {
+                            "id": 1002,
+                            "sku": "PDL-BOSS-CE2-79",
+                            "title": "1979 Boss CE-2 Chorus Pedal",
+                            "make": "Boss",
+                            "model": "CE-2",
+                            "condition": {"display_name": "Very Good"},
+                            "price": {"amount": "385.00"},
+                            "inventory": 1,
+                            "state": {"slug": "live"},
+                        },
+                        {
+                            "id": 1003,
+                            "sku": "SOLD-ITEM",
+                            "title": "Already Sold Amp",
+                            "price": {"amount": "900.00"},
+                            "inventory": 1,
+                            "state": {"slug": "ended"},
+                        },
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        auth_res = save_and_verify_credentials("reverb", {"access_token": "rev_secret_token_7890"}, db_path=db_path)
+        assert auth_res["authenticated"] is True
+        assert "Alex Gear Locker" in auth_res["account_label"]
+        assert auth_res["masked_token"] == "rev...7890"
+
+        preview = preview_marketplace_import("reverb", db_path=db_path)
+        assert preview["total_remote_listings"] == 2
+        assert preview["duplicates_flagged"] == 1
+        assert preview["unique_items"] == 1
+
+    decisions = [
+        {
+            "action": c["dedup"]["recommended_action"],
+            "candidate": c,
+            "target_item_id": c["dedup"]["matched_local_item"]["id"] if c["dedup"]["matched_local_item"] else None,
+        }
+        for c in preview["candidates"]
+    ]
+    commit_res = commit_marketplace_import("reverb", decisions, db_path=db_path)
+    assert commit_res["imported"] == 1
+    assert commit_res["skipped"] == 1
+
+    conn = get_connection(db_path)
+    assert conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 5
+
+    with pytest.raises(MarketplaceAuthError):
+        preview_marketplace_import("sweetwater", db_path=db_path)
+
+    csv_export = "title,sku,price,quantity,condition\nFender '65 Princeton Reverb Reissue,SW-PR,975,1,Mint\n"
+    sw_preview = preview_marketplace_import("sweetwater", raw_export_text=csv_export, db_path=db_path)
+    assert sw_preview["duplicates_flagged"] == 1
+
+
+def test_delete_sku_category_and_all_with_double_confirmation_and_order_preservation(
+    isolated_env, enable_primary_channels
+) -> None:
+    db_path, mats_dir = isolated_env
+    enable_primary_channels()
+    create_order_and_materials(
+        {
+            "item_id": "item-prophet-rev2",
+            "marketplace_id": "reverb",
+            "buyer_name": "Sam Vega",
+            "buyer_email": "sam@example.com",
+        },
+        db_path=db_path,
+        materials_dir=mats_dir,
+    )
+
+    res_sku = delete_inventory(scope="sku", sku="PDL-STRY-BIGSKY-01", db_path=db_path)
+    assert res_sku["deleted_count"] == 1
+
+    with pytest.raises(PermissionError):
+        delete_inventory(
+            scope="category",
+            category="Electric Guitars",
+            confirm_acknowledged=True,
+            confirm_phrase="WRONG",
+            db_path=db_path,
+        )
+
+    res_cat = delete_inventory(
+        scope="category",
+        category="Electric Guitars",
+        confirm_acknowledged=True,
+        confirm_phrase="DELETE CATEGORY ELECTRIC GUITARS",
+        db_path=db_path,
+    )
+    assert res_cat["deleted_count"] == 1
+
+    with pytest.raises(PermissionError):
+        delete_inventory(
+            scope="all",
+            confirm_acknowledged=False,
+            confirm_phrase="DELETE ALL INVENTORY",
+            db_path=db_path,
+        )
+
+    res_all = delete_inventory(
+        scope="all",
+        confirm_acknowledged=True,
+        confirm_phrase="DELETE ALL INVENTORY",
+        db_path=db_path,
+    )
+    assert res_all["deleted_count"] == 2
+
+    conn = get_connection(db_path)
+    assert conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0
+    ord_row = conn.execute("SELECT item_title_snapshot, item_sku_snapshot FROM orders").fetchone()
+    assert ord_row["item_sku_snapshot"] == "SYN-SEQ-REV2-8V"
+
+
+def test_channel_urls_listing_urls_bulk_edit_and_bulk_sku_delete(isolated_env, enable_primary_channels) -> None:
+    db_path, _ = isolated_env
+    enable_primary_channels()
+    dash = build_dashboard_state(db_path=db_path)
+
+    reverb_mp = next(m for m in dash["marketplaces"] if m["id"] == "reverb")
+    assert "reverb.com" in reverb_mp["auth"]["store_url"]
+    assert "api_settings" in reverb_mp["auth"]["api_portal_url"]
+
+    strat = next(i for i in dash["items"] if i["id"] == "item-fender-strat-62")
+    reverb_ch = next(c for c in strat["channels"] if c["marketplace_id"] == "reverb")
+    assert reverb_ch["listing_url"].startswith("https://reverb.com/item/")
+
+    res_bulk = bulk_update_items(
+        ["item-fender-strat-62", "item-princeton-reverb"],
+        {"origin_zip": "10001", "brand": "Fender Custom"},
+        db_path=db_path,
+    )
+    assert res_bulk["updated_count"] == 2
+    conn = get_connection(db_path)
+    for iid in ("item-fender-strat-62", "item-princeton-reverb"):
+        row = conn.execute("SELECT origin_zip, brand FROM items WHERE id = ?", (iid,)).fetchone()
+        assert row["origin_zip"] == "10001"
+        assert row["brand"] == "Fender Custom"
+
+    with pytest.raises(PermissionError):
+        delete_inventory(
+            scope="skus",
+            skus=["GTR-FEND-1998-SB", "AMP-FEND-65PRRI"],
+            confirm_acknowledged=False,
+            confirm_phrase="DELETE SELECTED INVENTORY",
+            db_path=db_path,
+        )
+
+    res_del = delete_inventory(
+        scope="skus",
+        skus=["GTR-FEND-1998-SB", "AMP-FEND-65PRRI"],
+        confirm_acknowledged=True,
+        confirm_phrase="DELETE SELECTED INVENTORY",
+        db_path=db_path,
+    )
+    assert res_del["deleted_count"] == 2
+
+
+def test_live_order_polling_awaiting_payment_and_outbound_put_sync(isolated_env, enable_primary_channels) -> None:
+    db_path, mats_dir = isolated_env
+    enable_primary_channels()
+    conn = get_connection(db_path)
+    item_id = "item-fender-strat-62"
+
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '105273711' WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (item_id,),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '335190812' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (item_id,),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '777888999' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (item_id,),
+    )
+
+    now = time.time()
+    for mp_id, tok, key, shop in (
+        ("reverb", "rev_tok", "", "9001"),
+        ("ebay", "eb_tok", "", ""),
+        ("etsy", "et_tok", "k:s", "555"),
+    ):
+        conn.execute(
+            """
+            INSERT INTO marketplace_credentials (
+                marketplace_id, auth_mode, access_token, api_key, shop_or_user_id, account_label, verified_at
+            ) VALUES (?, 'token', ?, ?, ?, ?, ?)
+            """,
+            (mp_id, tok, key, shop, f"{mp_id}-user", now),
+        )
+
+    outbound_calls = []
+    ebay_payment_state = {"status": "PENDING"}
+
+    def fake_urlopen(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        method = req.get_method()
+        body_str = req.data.decode("utf-8") if req.data else ""
+        if method in ("PUT", "POST") and ("/listings/" in url or ("/ws/api.dll" in url and "GetOrders" not in body_str)):
+            outbound_calls.append((method, url, body_str))
+            return MockHttpResponse(200, {"ok": True})
+        if "/my/orders/selling/all" in url:
+            return MockHttpResponse(200, {"orders": []})
+        if "/sell/fulfillment/v1/order" in url:
+            return MockHttpResponse(
+                200,
+                {
+                    "orders": [
+                        {
+                            "orderId": "EB-ORD-100",
+                            "orderPaymentStatus": ebay_payment_state["status"],
+                            "lineItems": [
+                                {
+                                    "lineItemId": "1",
+                                    "legacyItemId": "335190812",
+                                    "sku": "GTR-FEND-1998-SB",
+                                    "lineItemCost": {"value": "1750.00"},
+                                }
+                            ],
+                            "fulfillmentStartInstructions": [
+                                {
+                                    "shippingStep": {
+                                        "shipTo": {
+                                            "fullName": "Pat Lee",
+                                            "contactAddress": {
+                                                "addressLine1": "10 Main St",
+                                                "city": "Denver",
+                                                "stateOrProvince": "CO",
+                                                "postalCode": "80202",
+                                            },
+                                        }
+                                    }
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        if "/ws/api.dll" in url and "GetOrders" in body_str:
+            return MockHttpResponse(
+                200, "<GetOrdersResponse xmlns='urn:ebay:apis:eBLBaseComponents'><OrderArray></OrderArray></GetOrdersResponse>"
+            )
+        if "/receipts" in url:
+            return MockHttpResponse(200, {"results": []})
+        return MockHttpResponse(200, {})
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        res1 = poll_live_marketplace_orders(db_path=db_path, materials_dir=mats_dir)
+        assert len(res1["processed"]) == 1
+        assert res1["processed"][0]["action"] == "held_awaiting_payment"
+
+        put_urls = [u for _, u, _ in outbound_calls]
+        assert any("api.reverb.com/api/listings/105273711" in u for u in put_urls)
+        assert any("openapi.etsy.com/v3/application/shops/555/listings/777888999" in u for u in put_urls)
+        rev_call_body = next(b for _, u, b in outbound_calls if "105273711" in u)
+        assert '"inventory": 0' in rev_call_body
+
+        ebay_payment_state["status"] = "PAID"
+        res2 = poll_live_marketplace_orders(db_path=db_path, materials_dir=mats_dir)
+        assert res2["processed"][0]["action"] == "converted_awaiting_payment_to_sale"
+
+    item_row = conn.execute("SELECT reserved_quantity, sold_quantity FROM items WHERE id = ?", (item_id,)).fetchone()
+    assert item_row["reserved_quantity"] == 0
+    assert item_row["sold_quantity"] == 1
+
+
+def test_gross_sales_optimizer_and_reverb_ebay_offers(isolated_env, enable_primary_channels) -> None:
+    db_path, _ = isolated_env
+    enable_primary_channels()
+    conn = get_connection(db_path)
+    item_id = "item-princeton-reverb"
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '99112233' WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (item_id,),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '44556677' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (item_id,),
+    )
+    now = time.time()
+    conn.execute(
+        "INSERT INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('reverb', 'token', 'rtok', 'ReverbUser', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('ebay', 'token', 'etok', 'eBayUser', ?)",
+        (now,),
+    )
+
+    update_listing_engagement(
+        item_id,
+        "reverb",
+        watchers_count=6,
+        views_count=180,
+        days_listed_override=12.0,
+        hours_since_price_change_override=48.0,
+        db_path=db_path,
+    )
+    update_listing_engagement(
+        item_id,
+        "ebay",
+        watchers_count=5,
+        ebay_eligible_buyers=4,
+        days_listed_override=12.0,
+        hours_since_price_change_override=48.0,
+        db_path=db_path,
+    )
+
+    recs = evaluate_gross_sales_recommendations(db_path=db_path)
+    rev_rec = next(r for r in recs if r["item_id"] == item_id and r["marketplace_id"] == "reverb")
+    eb_rec = next(r for r in recs if r["item_id"] == item_id and r["marketplace_id"] == "ebay")
+    assert rev_rec["should_prompt"] is True
+    assert rev_rec["recommended"]["expected_gross_lift"] > 0.0
+    assert eb_rec["should_prompt"] is True
+    assert eb_rec["recommended"]["action_type"] == "ebay_send_offer"
+
+    with pytest.raises(ValueError):
+        dispatch_offer_or_price_drop(item_id, "reverb", "reverb_price_drop", discount_pct=3.0, db_path=db_path)
+
+    sent_requests = []
+
+    def fake_urlopen(req, timeout=15.0, **kwargs):
+        sent_requests.append((req.get_method(), req.full_url, req.data.decode("utf-8") if req.data else ""))
+        return MockHttpResponse(200, {"offerId": "EBY-OFF-1"})
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        res_drop = dispatch_offer_or_price_drop(
+            item_id, "reverb", "reverb_price_drop", discount_pct=5.0, db_path=db_path
+        )
+        assert res_drop["remote_result"]["pushed"] is True
+        assert res_drop["new_price"] == pytest.approx(926.25, abs=0.01)
+
+        res_offer = dispatch_offer_or_price_drop(
+            item_id, "ebay", "ebay_send_offer", discount_pct=10.0, db_path=db_path
+        )
+        assert res_offer["remote_result"]["pushed"] is True
+        assert any("send_offer_to_interested_buyers" in u for _, u, _ in sent_requests)

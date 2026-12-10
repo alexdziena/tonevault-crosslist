@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ToneVault Crosslist — Material 3 Multi-Channel Gear Console</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%235b4397'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-size='36'%3E%E2%99%AA%3C/text%3E%3C/svg%3E" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet" />
+
+  <script type="importmap">
+    {
+      "imports": {
+        "@material/web/": "https://esm.run/@material/web/",
+        "lit": "https://cdn.jsdelivr.net/npm/lit@3/index.js",
+        "lit/": "https://cdn.jsdelivr.net/npm/lit@3/"
+      }
+    }
+  </script>
+  <script type="module">
+    import '@material/web/all.js';
+    import { styles as typescaleStyles } from '@material/web/typography/md-typescale-styles.js';
+    document.adoptedStyleSheets.push(typescaleStyles.styleSheet);
+  </script>
+
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- M3 Navigation Rail -->
+    <aside class="nav-rail" aria-label="Primary navigation">
+      <div class="brand-mark" title="ToneVault Crosslist">
+        <span class="material-symbols-rounded">music_note</span>
+      </div>
+
+      <button class="rail-item active" data-tab="marketplaces">
+        <span class="rail-pill"><span class="material-symbols-rounded">storefront</span></span>
+        <span class="rail-label">Channels</span>
+      </button>
+      <button class="rail-item" data-tab="inventory">
+        <span class="rail-pill"><span class="material-symbols-rounded">inventory_2</span></span>
+        <span class="rail-label">Inventory</span>
+      </button>
+      <button class="rail-item" data-tab="consistency">
+        <span class="rail-pill"><span class="material-symbols-rounded">sync_lock</span></span>
+        <span class="rail-label">Paxos &amp; Carts</span>
+      </button>
+      <button class="rail-item" data-tab="shipping">
+        <span class="rail-pill"><span class="material-symbols-rounded">local_shipping</span></span>
+        <span class="rail-label">Shipping</span>
+      </button>
+      <button class="rail-item" data-tab="orders">
+        <span class="rail-pill"><span class="material-symbols-rounded">receipt_long</span></span>
+        <span class="rail-label">Orders</span>
+      </button>
+      <button class="rail-item" data-tab="offers">
+        <span class="rail-pill"><span class="material-symbols-rounded">local_offer</span></span>
+        <span class="rail-label">Offers</span>
+      </button>
+
+      <div class="rail-spacer"></div>
+
+      <md-icon-button id="btn-theme-toggle" title="Toggle Light / Dark Material 3 Theme">
+        <md-icon id="theme-icon">dark_mode</md-icon>
+      </md-icon-button>
+    </aside>
+
+    <!-- Main Content Area -->
+    <div class="main-column">
+      <header class="top-app-bar">
+        <div>
+          <div class="eyebrow">MATERIAL DESIGN 3 &bull; USED MUSICAL EQUIPMENT CROSSLISTER</div>
+          <h1 class="md-typescale-headline-small app-title" id="page-title">Marketplaces &amp; Commission Transparency</h1>
+        </div>
+        <div class="top-actions">
+          <div class="status-pill" id="quorum-pill">
+            <span class="dot"></span>
+            <span id="quorum-pill-text">Paxos 3/3 Quorum Active</span>
+          </div>
+          <md-filled-tonal-button id="btn-run-poller">
+            <md-icon slot="icon">sync</md-icon>
+            Poll &amp; Sweep Now
+          </md-filled-tonal-button>
+          <md-filled-button id="btn-open-new-item">
+            <md-icon slot="icon">add</md-icon>
+            Add Gear
+          </md-filled-button>
+        </div>
+      </header>
+
+      <!-- KPI Strip -->
+      <section class="kpi-strip" id="kpi-strip"></section>
+
+      <!-- Proactive Gross-Sales Offer / Price-Drop Prompt Banner -->
+      <div id="offer-prompt-banner" style="padding:10px 28px 0;"></div>
+
+      <!-- Tab Panels -->
+      <main class="workspace">
+        <section class="tab-panel active" id="panel-marketplaces"></section>
+        <section class="tab-panel" id="panel-inventory"></section>
+        <section class="tab-panel" id="panel-consistency"></section>
+        <section class="tab-panel" id="panel-shipping"></section>
+        <section class="tab-panel" id="panel-orders"></section>
+        <section class="tab-panel" id="panel-offers"></section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Fee Disclosure Confirmation Dialog (Required Before Enabling Any Marketplace) -->
+  <md-dialog id="fee-disclosure-dialog" class="wide-dialog">
+    <div slot="headline" id="disclosure-title">Marketplace Fee &amp; Hidden Cost Disclosure</div>
+    <div slot="content" id="disclosure-body" class="dialog-scroll"></div>
+    <div slot="actions">
+      <md-text-button id="btn-disclosure-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-disclosure-confirm">
+        <md-icon slot="icon">verified_user</md-icon>
+        Acknowledge Fees &amp; Enable
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Add / Edit Item Dialog -->
+  <md-dialog id="item-dialog" class="wide-dialog">
+    <div slot="headline" id="item-dialog-title">Add Musical Equipment</div>
+    <form slot="content" id="item-form" class="form-grid" method="dialog">
+      <input type="hidden" id="edit-item-id" />
+      <md-outlined-text-field label="Title" id="f-title" required class="span-2"></md-outlined-text-field>
+      <md-outlined-text-field label="SKU" id="f-sku" required></md-outlined-text-field>
+      <md-outlined-text-field label="Brand" id="f-brand" required></md-outlined-text-field>
+      <md-outlined-text-field label="Model" id="f-model" required></md-outlined-text-field>
+      <md-outlined-text-field label="Year" id="f-year"></md-outlined-text-field>
+
+      <label class="native-select-wrap">
+        <span>Category</span>
+        <select id="f-category">
+          <option>Electric Guitars</option>
+          <option>Acoustic Guitars</option>
+          <option>Basses</option>
+          <option>Amplifiers</option>
+          <option>Effects Pedals</option>
+          <option>Synths &amp; Keyboards</option>
+          <option>Pro Audio / Studio</option>
+          <option>Drums &amp; Percussion</option>
+        </select>
+      </label>
+
+      <label class="native-select-wrap">
+        <span>Condition</span>
+        <select id="f-condition">
+          <option>Mint</option>
+          <option>Excellent</option>
+          <option>Very Good</option>
+          <option>Good</option>
+          <option>Fair</option>
+          <option>Poor</option>
+        </select>
+      </label>
+
+      <md-outlined-text-field label="Finish / Color" id="f-finish"></md-outlined-text-field>
+      <md-outlined-text-field label="Serial Number" id="f-serial"></md-outlined-text-field>
+      <md-outlined-text-field label="Base Price ($)" id="f-price" type="number" step="0.01" required></md-outlined-text-field>
+      <md-outlined-text-field label="Quantity" id="f-qty" type="number" min="1" required></md-outlined-text-field>
+
+      <md-outlined-text-field label="Weight (lbs)" id="f-weight" type="number" step="0.1" required></md-outlined-text-field>
+      <md-outlined-text-field label="Length (in)" id="f-length" type="number" step="0.5" required></md-outlined-text-field>
+      <md-outlined-text-field label="Width (in)" id="f-width" type="number" step="0.5" required></md-outlined-text-field>
+      <md-outlined-text-field label="Height (in)" id="f-height" type="number" step="0.5" required></md-outlined-text-field>
+      <md-outlined-text-field label="Origin ZIP" id="f-origin-zip" value="37203"></md-outlined-text-field>
+      <md-outlined-text-field label="Description" id="f-description" type="textarea" rows="3" class="span-2"></md-outlined-text-field>
+    </form>
+    <div slot="actions">
+      <md-text-button id="btn-item-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-item-save">Save &amp; Propagate</md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Per-Marketplace Pricing Rule Dialog -->
+  <md-dialog id="pricing-dialog" class="wide-dialog">
+    <div slot="headline" id="pricing-dialog-title">Configure Channel Pricing</div>
+    <div slot="content" id="pricing-dialog-body" class="dialog-scroll"></div>
+    <div slot="actions">
+      <md-text-button id="btn-pricing-close">Close</md-text-button>
+    </div>
+  </md-dialog>
+
+  <!-- Simulate External Edit Dialog -->
+  <md-dialog id="ext-edit-dialog">
+    <div slot="headline">Simulate External Marketplace Edit</div>
+    <div slot="content" class="form-grid" style="min-width:380px;">
+      <input type="hidden" id="ext-item-id" />
+      <label class="native-select-wrap span-2">
+        <span>Marketplace Where Seller Edited Directly</span>
+        <select id="ext-marketplace-id"></select>
+      </label>
+      <md-outlined-text-field label="New Title" id="ext-title" class="span-2"></md-outlined-text-field>
+      <label class="native-select-wrap">
+        <span>New Condition</span>
+        <select id="ext-condition">
+          <option>Mint</option>
+          <option>Excellent</option>
+          <option>Very Good</option>
+          <option>Good</option>
+          <option>Fair</option>
+        </select>
+      </label>
+      <md-outlined-text-field label="New Finish / Color" id="ext-finish"></md-outlined-text-field>
+    </div>
+    <div slot="actions">
+      <md-text-button id="btn-ext-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-ext-submit">Queue Edit &amp; Run Poller</md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Complete Sale / Checkout Dialog -->
+  <md-dialog id="checkout-dialog" class="wide-dialog">
+    <div slot="headline">Complete Order &amp; Generate Fulfillment Materials</div>
+    <div slot="content" class="form-grid">
+      <input type="hidden" id="chk-reservation-id" />
+      <label class="native-select-wrap span-2">
+        <span>Item</span>
+        <select id="chk-item-id"></select>
+      </label>
+      <label class="native-select-wrap span-2">
+        <span>Marketplace</span>
+        <select id="chk-marketplace-id"></select>
+      </label>
+      <md-outlined-text-field label="Buyer Name" id="chk-buyer-name" value="Alex Mercer"></md-outlined-text-field>
+      <md-outlined-text-field label="Buyer Email" id="chk-buyer-email" value="alex.mercer@example.com"></md-outlined-text-field>
+      <md-outlined-text-field label="Street Address" id="chk-street" value="742 Sunset Blvd" class="span-2"></md-outlined-text-field>
+      <md-outlined-text-field label="City" id="chk-city" value="Los Angeles"></md-outlined-text-field>
+      <md-outlined-text-field label="State" id="chk-state" value="CA"></md-outlined-text-field>
+      <md-outlined-text-field label="Destination ZIP" id="chk-zip" value="90210"></md-outlined-text-field>
+    </div>
+    <div slot="actions">
+      <md-text-button id="btn-chk-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-chk-submit">
+        <md-icon slot="icon">receipt</md-icon>
+        Commit Sale &amp; Generate Materials
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Email Receipt Preview Dialog -->
+  <md-dialog id="email-preview-dialog" class="wide-dialog">
+    <div slot="headline">Email Receipt Preview (MIME HTML)</div>
+    <div slot="content" id="email-preview-body" class="dialog-scroll"></div>
+    <div slot="actions">
+      <md-text-button id="btn-email-close">Close</md-text-button>
+    </div>
+  </md-dialog>
+
+  <!-- Marketplace Account Authentication Dialog -->
+  <md-dialog id="auth-dialog" class="wide-dialog">
+    <div slot="headline" id="auth-dialog-title">Authenticate Marketplace Seller Account</div>
+    <div slot="content" id="auth-dialog-body" class="dialog-scroll"></div>
+    <div slot="actions">
+      <md-text-button id="btn-auth-close">Close</md-text-button>
+      <md-outlined-button id="btn-auth-disconnect" style="display:none;">Disconnect Account</md-outlined-button>
+      <md-filled-button id="btn-auth-save">
+        <md-icon slot="icon">verified_user</md-icon>
+        Verify &amp; Save Credentials
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Marketplace Import & Deduplication Verification Dialog -->
+  <md-dialog id="import-dialog" class="wide-dialog">
+    <div slot="headline">Import My For-Sale Listings from Marketplace</div>
+    <div slot="content" class="dialog-scroll">
+      <div class="form-grid" style="margin-bottom:12px;">
+        <label class="native-select-wrap span-2">
+          <span>Select Connected Marketplace</span>
+          <select id="imp-marketplace-id"></select>
+        </label>
+      </div>
+      <div id="import-auth-panel" style="margin-bottom:14px;"></div>
+      <div class="btn-row" style="margin-bottom:14px;">
+        <md-filled-tonal-button id="btn-import-scan">
+          <md-icon slot="icon">manage_search</md-icon>
+          Fetch My For-Sale Listings &amp; Scan Duplicates
+        </md-filled-tonal-button>
+      </div>
+      <div id="import-preview-container"></div>
+    </div>
+    <div slot="actions">
+      <md-text-button id="btn-import-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-import-commit" disabled>
+        <md-icon slot="icon">verified</md-icon>
+        Verify Deduplication &amp; Complete Import
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Bulk Edit Common Attributes Dialog -->
+  <md-dialog id="bulk-edit-dialog" class="wide-dialog">
+    <div slot="headline" id="bulk-edit-title">Bulk Edit Selected SKUs</div>
+    <div slot="content" id="bulk-edit-body" class="dialog-scroll"></div>
+    <div slot="actions">
+      <md-text-button id="btn-bulk-edit-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-bulk-edit-save">
+        <md-icon slot="icon">done_all</md-icon>
+        Apply &amp; Propagate to Marketplaces
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Single SKU Delete Confirmation Dialog -->
+  <md-dialog id="sku-delete-dialog">
+    <div slot="headline" style="color:var(--md-sys-color-error);font-weight:700;">Delete SKU from Inventory?</div>
+    <div slot="content" id="sku-delete-body"></div>
+    <div slot="actions">
+      <md-text-button id="btn-sku-del-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-sku-del-confirm" class="danger-filled-btn">
+        <md-icon slot="icon">delete_forever</md-icon>
+        Delete SKU
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- VERY INTENSE RED-LETTERED Double Confirmation Dialog (Category / All Inventory) -->
+  <md-dialog id="intense-delete-dialog" class="wide-dialog intense-danger-dialog">
+    <div slot="headline" class="intense-dialog-headline">
+      <span class="material-symbols-rounded" style="font-size:28px;">warning</span>
+      EXTREME DANGER: PERMANENT INVENTORY DELETION
+    </div>
+    <div slot="content" id="intense-delete-body" class="dialog-scroll"></div>
+    <div slot="actions">
+      <md-outlined-button id="btn-intense-del-cancel">ABORT &amp; KEEP INVENTORY</md-outlined-button>
+      <button type="button" id="btn-intense-del-confirm" class="nuclear-delete-btn" disabled>
+        <span class="material-symbols-rounded">delete_forever</span>
+        <span id="intense-del-btn-label">PERMANENTLY WIPE INVENTORY</span>
+      </button>
+    </div>
+  </md-dialog>
+
+  <!-- Update Engagement / Insights Dialog -->
+  <md-dialog id="engagement-dialog" class="wide-dialog">
+    <div slot="headline" id="eng-dialog-title">Update Listing Engagement &amp; Age</div>
+    <div slot="content" class="form-grid dialog-scroll">
+      <input type="hidden" id="eng-item-id" />
+      <input type="hidden" id="eng-mp-id" />
+      <md-outlined-text-field label="Watchers / Saves" id="eng-watchers" type="number" min="0"></md-outlined-text-field>
+      <md-outlined-text-field label="Views" id="eng-views" type="number" min="0"></md-outlined-text-field>
+      <md-outlined-text-field label="eBay Eligible Interested Buyers" id="eng-eligible" type="number" min="0"></md-outlined-text-field>
+      <md-outlined-text-field label="Days Listed" id="eng-days" type="number" step="0.5" min="0"></md-outlined-text-field>
+      <md-outlined-text-field label="Hours Since Last Price Change" id="eng-hours" type="number" step="1" min="0" class="span-2"></md-outlined-text-field>
+    </div>
+    <div slot="actions">
+      <md-text-button id="btn-eng-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-eng-save">Recalculate Optimal Offer</md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- M3 Snackbar -->
+  <div id="snackbar" class="snackbar" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

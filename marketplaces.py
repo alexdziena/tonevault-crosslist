@@ -1,0 +1,921 @@
+"""Marketplace catalog, full fee & hidden-fee calculator, and channel adapters."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from db import get_connection, log_sync_event, row_to_dict
+
+
+MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
+    {
+        "id": "reverb",
+        "name": "Reverb",
+        "domain": "reverb.com",
+        "is_primary": True,
+        "supports_shipping": True,
+        "supports_local_pickup": True,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 5.0,
+        "payment_processing_pct": 3.19,
+        "payment_processing_flat": 0.49,
+        "per_order_fee": 0.00,
+        "commission_cap": 500.00,
+        "fee_on_shipping": True,
+        "fee_on_tax": True,  # Payment processing applies to order total including tax
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Reverb webhooks support listings/update and order creation only. Public API does not expose "
+            "other buyers' carts; use order-created hooks or simulated/storefront cart webhooks."
+        ),
+        "hidden_fees": [
+            "5% selling fee applies to item price PLUS shipping charged to buyer (capped at $500).",
+            "3.19% + $0.49 Reverb Payments processing fee applies to total INCLUDING buyer sales tax (~2.99% for Preferred Sellers).",
+            "Optional Reverb Bump ad boost adds daily/sale percentage if enabled.",
+            "Cross-border bank (+1.0%) and currency conversion (+2.5%) fees apply on international payouts.",
+            "Security payout holds can occur on single orders over $2,500.",
+        ],
+        "extra_config": {"preferred_seller": False, "bump_pct": 0.0},
+    },
+    {
+        "id": "sweetwater",
+        "name": "Sweetwater Gear Exchange",
+        "domain": "sweetwater.com",
+        "is_primary": True,
+        "supports_shipping": True,
+        "supports_local_pickup": True,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 5.0,
+        "payment_processing_pct": 2.5,
+        "payment_processing_flat": 0.00,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": True,
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Sweetwater Gear Exchange does not publish a public buyer-cart webhook. "
+            "Sync relies on order/listing polling plus local/simulated cart holds."
+        ),
+        "hidden_fees": [
+            "Cash payout (ACH/PayPal/Venmo) charges 7.5% combined (5.0% seller fee + 2.5% transaction fee) on item + shipping.",
+            "Gift Card Loop: Choosing Sweetwater Gift Card payout waives 100% of fees (0% total commission).",
+            "Niche modular synth / boutique gear liquidity may be lower than Reverb.",
+        ],
+        "extra_config": {"gift_card_payout_pct": 0.0},
+    },
+    {
+        "id": "ebay",
+        "name": "eBay",
+        "domain": "ebay.com",
+        "is_primary": True,
+        "supports_shipping": True,
+        "supports_local_pickup": True,
+        "listing_fee_flat": 0.00,  # Free up to 250 listings/mo, $0.35 after
+        "commission_pct": 6.7,     # 6.7% Guitars & Basses; 13.6% other musical gear
+        "payment_processing_pct": 0.0,  # Bundled into eBay Managed Payments FVF
+        "payment_processing_flat": 0.0,
+        "per_order_fee": 0.40,     # $0.40 for orders > $10 ($0.30 <= $10)
+        "commission_cap": None,
+        "fee_on_shipping": True,
+        "fee_on_tax": True,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "checkout_hold_only",
+        "cart_feasibility_note": (
+            "eBay Notification API does not fire on anonymous cart additions. It supports checkout/unpaid "
+            "order holds and exposes WatchCount (non-exclusive interest metric)."
+        ),
+        "hidden_fees": [
+            "Category Trap: 6.7% FVF applies ONLY to Guitars & Basses (up to $7,500, 2.35% above). Amps, pedals, synths & drums pay 13.6%!",
+            "Final Value Fee + $0.40 per-order fee are charged on TOTAL order amount INCLUDING buyer shipping AND buyer sales tax.",
+            "First 250 listings/month are free; $0.35 insertion fee per listing thereafter.",
+            "Promoted Listings Standard charges an extra ad % if buyer clicks a promoted ad within 30 days.",
+        ],
+        "extra_config": {"guitar_fvf_pct": 6.7, "other_gear_fvf_pct": 13.6, "tier_threshold": 7500.0, "tier_above_pct": 2.35},
+    },
+    {
+        "id": "etsy",
+        "name": "Etsy",
+        "domain": "etsy.com",
+        "is_primary": True,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.20,  # $0.20 listing/renewal fee every 4 months or per sale
+        "commission_pct": 6.5,
+        "payment_processing_pct": 3.0,
+        "payment_processing_flat": 0.25,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": True,
+        "fee_on_tax": True,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "watcher_proxy_only",
+        "cart_feasibility_note": (
+            "Etsy Open API v3 offers order & listing webhooks only (no cart webhook). Storefront listings "
+            "display 'In X carts' count publicly as a heuristic proxy, not an API webhook."
+        ),
+        "hidden_fees": [
+            "$0.20 listing fee is NOT free—charged per listing and auto-renews every 4 months or per sold unit.",
+            "6.5% transaction fee applies to item price + shipping + gift wrap.",
+            "3.0% + $0.25 Etsy Payments processing fee applies to total INCLUDING buyer sales tax.",
+            "Offsite Ads Trap: 15% extra fee (12% mandatory if shop exceeds $10k/yr revenue) when buyer clicks an offsite Google/Meta ad.",
+        ],
+        "extra_config": {"offsite_ads_risk_pct": 15.0},
+    },
+    {
+        "id": "mercari",
+        "name": "Mercari",
+        "domain": "mercari.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 10.0,
+        "payment_processing_pct": 0.0,
+        "payment_processing_flat": 0.0,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": True,
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Mercari does not provide public cart-add webhooks. Inventory sync relies on order creation "
+            "or simulated webhook triggers."
+        ),
+        "hidden_fees": [
+            "10% flat selling fee applies to item price PLUS buyer-paid shipping (0% if seller pays shipping, though seller absorbs label cost).",
+            "Instant Pay withdrawal charges $2-$3 per transfer (standard ACH direct deposit is free).",
+            "Carrier dimensional-weight overage adjustments are deducted from seller balance if box size exceeds label specs.",
+        ],
+        "extra_config": {},
+    },
+    {
+        "id": "facebook",
+        "name": "Facebook Marketplace",
+        "domain": "facebook.com/marketplace",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": True,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 10.0,  # 10% min $0.80 shipped; 0% local pickup
+        "payment_processing_pct": 0.0,
+        "payment_processing_flat": 0.0,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": True,
+        "fee_on_tax": True,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Meta Commerce webhooks report order creation/cancellation only; buyer cart adds are not exposed."
+        ),
+        "hidden_fees": [
+            "Shipped orders via Meta Checkout charge 10% (minimum $0.80) on item + shipping + buyer sales tax.",
+            "Local pickup cash/Venmo/Zelle sales have 0% commission.",
+            "Shipped payouts are held up to 5 days after delivery confirmation.",
+        ],
+        "extra_config": {"min_shipped_fee": 0.80, "local_fee_pct": 0.0},
+    },
+    {
+        "id": "bonanza",
+        "name": "Bonanza",
+        "domain": "bonanza.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 11.0,
+        "payment_processing_pct": 3.49,
+        "payment_processing_flat": 0.49,
+        "per_order_fee": 0.25,
+        "commission_cap": None,
+        "fee_on_shipping": True,  # Shipping portion over $10
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Bonanza API supports inventory/order polling only; no real-time cart-add webhook exists."
+        ),
+        "hidden_fees": [
+            "11% base Final Value Fee on item + shipping portion over $10, plus $0.25 transaction fee.",
+            "External Stripe/PayPal processing adds ~3.49% + $0.49 per order.",
+            "Opting into Bonanza Advertising / Google Shopping increases commission to 14%–30%.",
+        ],
+        "extra_config": {"shipping_free_allowance": 10.0},
+    },
+    {
+        "id": "poshmark",
+        "name": "Poshmark",
+        "domain": "poshmark.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 20.0,  # 20% >= $15; $2.95 flat < $15
+        "payment_processing_pct": 0.0,
+        "payment_processing_flat": 0.0,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": False,
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Poshmark offers no public seller cart webhook; best suited for pedals, cables & studio accessories under 5 lbs."
+        ),
+        "hidden_fees": [
+            "20% flat commission on item price ($2.95 flat under $15) — best kept for small pedals/accessories.",
+            "Flat-rate USPS label covers up to 5 lbs ONLY; packages 6–10 lbs incur $4.50–$22.50+ seller-paid weight upgrades.",
+            "Does not support items over 10 lbs (unusable for heavy amps/guitars).",
+        ],
+        "extra_config": {"small_item_threshold": 15.0, "small_item_flat": 2.95, "max_weight_lbs": 10.0},
+    },
+    {
+        "id": "offerup",
+        "name": "OfferUp (Local Pickup)",
+        "domain": "offerup.com",
+        "is_primary": False,
+        "supports_shipping": False,
+        "supports_local_pickup": True,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 0.0,
+        "payment_processing_pct": 0.0,
+        "payment_processing_flat": 0.0,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": False,
+        "fee_on_tax": False,
+        "default_payout_mode": "local_cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "OfferUp discontinued nationwide shipping; local in-person pickup only with no public cart API."
+        ),
+        "hidden_fees": [
+            "0% commission on local in-person cash/peer-to-peer meetups.",
+            "Nationwide shipping was discontinued by OfferUp — local pickup only.",
+            "Optional Promote Plus / bump boosts charge extra if manually purchased.",
+        ],
+        "extra_config": {},
+    },
+]
+
+
+def _catalog_entry(marketplace_id: str) -> Dict[str, Any]:
+    for entry in MARKETPLACE_CATALOG:
+        if entry["id"] == marketplace_id:
+            return entry
+    return {}
+
+
+def calculate_marketplace_fees(
+    marketplace_row: Dict[str, Any],
+    item_price: float,
+    shipping_charged_to_buyer: float = 0.0,
+    estimated_tax_rate: float = 0.075,
+    category: str = "Electric Guitars",
+    payout_mode: Optional[str] = None,
+    include_optional_ad_risk: bool = False,
+) -> Dict[str, Any]:
+    """Compute exact itemized marketplace commission & hidden fees."""
+    mp_id = marketplace_row["id"]
+    catalog = _catalog_entry(mp_id)
+    extra = json.loads(marketplace_row.get("config_json") or "{}")
+    mode = payout_mode or marketplace_row.get("payout_mode") or "cash"
+
+    item_price = max(0.0, float(item_price))
+    shipping_charged = max(0.0, float(shipping_charged_to_buyer))
+    est_tax = round(item_price * max(0.0, estimated_tax_rate), 2)
+
+    listing_fee = float(marketplace_row.get("listing_fee_flat", 0.0))
+    commission_fee = 0.0
+    processing_fee = 0.0
+    per_order_fee = float(marketplace_row.get("per_order_fee", 0.0))
+    optional_ad_fee = 0.0
+    notes: List[str] = []
+
+    if mp_id == "sweetwater" and mode == "gift_card":
+        notes.append("Sweetwater Gift Card payout selected: 0% seller & transaction fees.")
+        return {
+            "marketplace_id": mp_id,
+            "payout_mode": mode,
+            "item_price": round(item_price, 2),
+            "shipping_charged": round(shipping_charged, 2),
+            "estimated_tax": est_tax,
+            "listing_fee": 0.0,
+            "commission_fee": 0.0,
+            "processing_fee": 0.0,
+            "per_order_fee": 0.0,
+            "optional_ad_fee": 0.0,
+            "total_fees": 0.0,
+            "effective_fee_pct": 0.0,
+            "net_before_shipping_cost": round(item_price + shipping_charged, 2),
+            "hidden_fees": catalog.get("hidden_fees", []),
+            "notes": notes,
+        }
+
+    if mp_id in ("offerup",) or (mp_id == "facebook" and mode == "local_cash"):
+        notes.append("Local cash pickup selected: 0% marketplace commission.")
+        return {
+            "marketplace_id": mp_id,
+            "payout_mode": "local_cash",
+            "item_price": round(item_price, 2),
+            "shipping_charged": 0.0,
+            "estimated_tax": 0.0,
+            "listing_fee": 0.0,
+            "commission_fee": 0.0,
+            "processing_fee": 0.0,
+            "per_order_fee": 0.0,
+            "optional_ad_fee": 0.0,
+            "total_fees": 0.0,
+            "effective_fee_pct": 0.0,
+            "net_before_shipping_cost": round(item_price, 2),
+            "hidden_fees": catalog.get("hidden_fees", []),
+            "notes": notes,
+        }
+
+    if mp_id == "ebay":
+        # Guitars & Basses get discounted 6.7% up to $7,500; other gear pays 13.6%
+        is_guitar = category in ("Electric Guitars", "Acoustic Guitars", "Basses", "Guitars & Basses")
+        rate = float(extra.get("guitar_fvf_pct", 6.7) if is_guitar else extra.get("other_gear_fvf_pct", 13.6))
+        threshold = float(extra.get("tier_threshold", 7500.0))
+        above_rate = float(extra.get("tier_above_pct", 2.35))
+        fee_base = item_price + shipping_charged + est_tax
+        if fee_base <= threshold:
+            commission_fee = fee_base * (rate / 100.0)
+        else:
+            commission_fee = threshold * (rate / 100.0) + (fee_base - threshold) * (above_rate / 100.0)
+        per_order_fee = 0.40 if (item_price + shipping_charged) > 10.0 else 0.30
+        notes.append(
+            f"eBay {'Guitars & Basses' if is_guitar else 'General Gear'} rate {rate:.1f}% applied to "
+            f"item + shipping + est. tax (${fee_base:.2f})."
+        )
+    elif mp_id == "poshmark":
+        if item_price < 15.0:
+            commission_fee = 2.95
+            notes.append("Poshmark flat $2.95 fee for items under $15.")
+        else:
+            commission_fee = item_price * 0.20
+            notes.append("Poshmark 20% fee on item price only (shipping excluded).")
+    elif mp_id == "bonanza":
+        shipping_over_10 = max(0.0, shipping_charged - float(extra.get("shipping_free_allowance", 10.0)))
+        fee_base = item_price + shipping_over_10
+        commission_fee = fee_base * (float(marketplace_row["commission_pct"]) / 100.0)
+        processing_base = item_price + shipping_charged
+        processing_fee = (
+            processing_base * (float(marketplace_row["payment_processing_pct"]) / 100.0)
+            + float(marketplace_row["payment_processing_flat"])
+        )
+        notes.append("Bonanza 11% FVF on item + shipping over $10, plus $0.25 + external processor fee.")
+    else:
+        comm_base = item_price + (shipping_charged if marketplace_row.get("fee_on_shipping") else 0.0)
+        if mp_id == "facebook":
+            comm_base += est_tax
+        commission_fee = comm_base * (float(marketplace_row["commission_pct"]) / 100.0)
+        cap = marketplace_row.get("commission_cap")
+        if cap is not None:
+            commission_fee = min(commission_fee, float(cap))
+        if mp_id == "facebook":
+            commission_fee = max(commission_fee, float(extra.get("min_shipped_fee", 0.80)))
+
+        proc_pct = float(marketplace_row.get("payment_processing_pct", 0.0))
+        proc_flat = float(marketplace_row.get("payment_processing_flat", 0.0))
+        if proc_pct > 0 or proc_flat > 0:
+            proc_base = item_price + (shipping_charged if marketplace_row.get("fee_on_shipping") else 0.0)
+            if marketplace_row.get("fee_on_tax"):
+                proc_base += est_tax
+            processing_fee = proc_base * (proc_pct / 100.0) + proc_flat
+
+        if mp_id == "etsy":
+            notes.append("Includes $0.20 listing fee + 6.5% transaction fee + 3%+$0.25 Etsy Payments on tax-inclusive total.")
+            if include_optional_ad_risk:
+                optional_ad_fee = (item_price + shipping_charged) * 0.15
+                notes.append("Includes 15% Etsy Offsite Ads worst-case trigger.")
+
+    commission_fee = round(commission_fee, 2)
+    processing_fee = round(processing_fee, 2)
+    per_order_fee = round(per_order_fee, 2)
+    listing_fee = round(listing_fee, 2)
+    optional_ad_fee = round(optional_ad_fee, 2)
+    total_fees = round(listing_fee + commission_fee + processing_fee + per_order_fee + optional_ad_fee, 2)
+    gross = item_price + shipping_charged
+    effective_pct = round((total_fees / gross) * 100.0, 2) if gross > 0 else 0.0
+
+    return {
+        "marketplace_id": mp_id,
+        "payout_mode": mode,
+        "item_price": round(item_price, 2),
+        "shipping_charged": round(shipping_charged, 2),
+        "estimated_tax": est_tax,
+        "listing_fee": listing_fee,
+        "commission_fee": commission_fee,
+        "processing_fee": processing_fee,
+        "per_order_fee": per_order_fee,
+        "optional_ad_fee": optional_ad_fee,
+        "total_fees": total_fees,
+        "effective_fee_pct": effective_pct,
+        "net_before_shipping_cost": round(gross - total_fees, 2),
+        "hidden_fees": catalog.get("hidden_fees", []),
+        "notes": notes,
+    }
+
+
+def get_marketplace_fee_disclosure(
+    marketplace_id: str,
+    sample_price: float = 500.0,
+    sample_shipping: float = 35.0,
+    category: str = "Electric Guitars",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Build complete pre-enablement commission + hidden fee disclosure payload."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Unknown marketplace: {marketplace_id}")
+    mp = row_to_dict(row)
+    cash_calc = calculate_marketplace_fees(
+        mp,
+        item_price=sample_price,
+        shipping_charged_to_buyer=sample_shipping,
+        category=category,
+        payout_mode="cash",
+    )
+    alt_calc = None
+    if marketplace_id == "sweetwater":
+        alt_calc = calculate_marketplace_fees(
+            mp,
+            item_price=sample_price,
+            shipping_charged_to_buyer=sample_shipping,
+            category=category,
+            payout_mode="gift_card",
+        )
+    elif marketplace_id == "facebook":
+        alt_calc = calculate_marketplace_fees(
+            mp,
+            item_price=sample_price,
+            shipping_charged_to_buyer=0.0,
+            category=category,
+            payout_mode="local_cash",
+        )
+    elif marketplace_id == "ebay":
+        alt_calc = calculate_marketplace_fees(
+            mp,
+            item_price=sample_price,
+            shipping_charged_to_buyer=sample_shipping,
+            category="Amplifiers",
+            payout_mode="cash",
+        )
+    elif marketplace_id == "etsy":
+        alt_calc = calculate_marketplace_fees(
+            mp,
+            item_price=sample_price,
+            shipping_charged_to_buyer=sample_shipping,
+            category=category,
+            payout_mode="cash",
+            include_optional_ad_risk=True,
+        )
+
+    return {
+        "marketplace": mp,
+        "sample_cash_breakdown": cash_calc,
+        "alternate_scenario_breakdown": alt_calc,
+    }
+
+
+def _map_condition_to_channel(marketplace_id: str, condition: str) -> str:
+    reverb_map = {
+        "Mint": "Mint (reverb:mint)",
+        "Excellent": "Excellent (reverb:excellent)",
+        "Very Good": "Very Good (reverb:very-good)",
+        "Good": "Good (reverb:good)",
+        "Fair": "Fair (reverb:fair)",
+        "Poor": "Poor (reverb:poor)",
+    }
+    ebay_map = {
+        "Mint": "Open box / Mint (ebay:1500)",
+        "Excellent": "Used - Like New (ebay:2750)",
+        "Very Good": "Used - Very Good (ebay:3000)",
+        "Good": "Used - Good (ebay:4000)",
+        "Fair": "Used - Acceptable (ebay:5000)",
+        "Poor": "For parts or not working (ebay:7000)",
+    }
+    if marketplace_id == "reverb":
+        return reverb_map.get(condition, condition)
+    if marketplace_id == "ebay":
+        return ebay_map.get(condition, condition)
+    return condition
+
+
+def _snapshot_for_item(item: Dict[str, Any], marketplace_id: str, qty: int, price: float) -> Dict[str, Any]:
+    return {
+        "title": item["title"],
+        "description": item["description"],
+        "brand": item["brand"],
+        "model": item["model"],
+        "category": item["category"],
+        "condition": item["condition"],
+        "channel_condition": _map_condition_to_channel(marketplace_id, item["condition"]),
+        "year": item["year"],
+        "finish_color": item["finish_color"],
+        "serial_number": item["serial_number"],
+        "quantity": max(0, int(qty)),
+        "price": round(float(price), 2),
+    }
+
+
+def build_marketplace_listing_url(
+    marketplace_id: str,
+    external_listing_id: str,
+    explicit_url: str = "",
+) -> str:
+    """Return the live listing URL on a given marketplace."""
+    if explicit_url and explicit_url.strip():
+        return explicit_url.strip()
+    ext = (external_listing_id or "").strip()
+    if not ext or ext.endswith("-PENDING"):
+        return ""
+    templates = {
+        "reverb": f"https://reverb.com/item/{ext}",
+        "ebay": f"https://www.ebay.com/itm/{ext}",
+        "etsy": f"https://www.etsy.com/listing/{ext}",
+        "sweetwater": f"https://www.sweetwater.com/used/listings/{ext}",
+        "mercari": f"https://www.mercari.com/us/item/{ext}/",
+        "facebook": f"https://www.facebook.com/marketplace/item/{ext}/",
+        "bonanza": f"https://www.bonanza.com/listings/{ext}",
+        "poshmark": f"https://poshmark.com/listing/{ext}",
+        "offerup": f"https://offerup.com/item/detail/{ext}",
+    }
+    return templates.get(marketplace_id, "")
+
+
+def push_listing_to_marketplace(
+    item: Dict[str, Any],
+    marketplace_id: str,
+    available_qty: int,
+    resolved_price: float,
+    fencing_token: int,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Push inventory + attribute state to a marketplace adapter respecting fencing tokens."""
+    conn = get_connection(db_path)
+    existing = conn.execute(
+        "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
+        (item["id"], marketplace_id),
+    ).fetchone()
+
+    now = time.time()
+    qty_to_publish = max(0, int(available_qty))
+    status = "active" if qty_to_publish > 0 else "out_of_stock_held"
+    snapshot = _snapshot_for_item(item, marketplace_id, qty_to_publish, resolved_price)
+
+    if existing:
+        existing_dict = row_to_dict(existing)
+        if fencing_token < existing_dict["last_fencing_token"]:
+            log_sync_event(
+                "fencing_reject",
+                f"Rejected stale sync (token {fencing_token} < {existing_dict['last_fencing_token']}) on {marketplace_id}",
+                item_id=item["id"],
+                marketplace_id=marketplace_id,
+                fencing_token=fencing_token,
+                db_path=db_path,
+            )
+            return {"status": "rejected_stale_token", "listing": existing_dict}
+
+        listing_url = existing_dict.get("listing_url") or build_marketplace_listing_url(
+            marketplace_id, existing_dict.get("external_listing_id", "")
+        )
+        conn.execute(
+            """
+            UPDATE item_marketplace_listings
+            SET status = ?, resolved_price = ?, synced_quantity = ?,
+                synced_attribute_revision = ?, last_fencing_token = ?,
+                listing_url = ?, remote_snapshot_json = ?, last_synced_at = ?
+            WHERE id = ?
+            """,
+            (
+                status,
+                round(resolved_price, 2),
+                qty_to_publish,
+                item["attribute_revision"],
+                fencing_token,
+                listing_url,
+                json.dumps(snapshot),
+                now,
+                existing_dict["id"],
+            ),
+        )
+    else:
+        ext_seed = hashlib.sha1(f"{marketplace_id}:{item['sku']}".encode()).hexdigest()[:10].upper()
+        ext_id = f"{marketplace_id[:3].upper()}-{ext_seed}"
+        listing_id = f"lst-{marketplace_id}-{item['id']}"
+        listing_url = build_marketplace_listing_url(marketplace_id, ext_id)
+        conn.execute(
+            """
+            INSERT INTO item_marketplace_listings (
+                id, item_id, marketplace_id, external_listing_id, status,
+                pricing_mode, resolved_price, synced_quantity,
+                synced_attribute_revision, last_fencing_token,
+                listing_url, remote_snapshot_json, last_synced_at
+            ) VALUES (?, ?, ?, ?, ?, 'match_base', ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                listing_id,
+                item["id"],
+                marketplace_id,
+                ext_id,
+                status,
+                round(resolved_price, 2),
+                qty_to_publish,
+                item["attribute_revision"],
+                fencing_token,
+                listing_url,
+                json.dumps(snapshot),
+                now,
+            ),
+        )
+
+    updated = conn.execute(
+        "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
+        (item["id"], marketplace_id),
+    ).fetchone()
+    updated_dict = row_to_dict(updated)
+
+    # Trigger live outbound PUT/POST inventory quantity sync when quantity changes on an authenticated channel
+    if existing and int(existing_dict.get("synced_quantity", -1)) != qty_to_publish:
+        from live_sync import push_live_quantity_to_marketplace
+
+        push_res = push_live_quantity_to_marketplace(
+            marketplace_id=marketplace_id,
+            external_listing_id=updated_dict.get("external_listing_id", ""),
+            sku=item["sku"],
+            quantity=qty_to_publish,
+            item_id=item["id"],
+            db_path=db_path,
+        )
+    else:
+        push_res = {"pushed": False, "reason": "initial_or_unchanged"}
+
+    return {"status": "synced", "listing": updated_dict, "live_push": push_res}
+
+
+def sync_item_across_enabled_marketplaces(
+    item_id: str,
+    fencing_token: Optional[int] = None,
+    reason: str = "sync",
+    db_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Recompute prices & available inventory and propagate to all enabled marketplaces."""
+    from pricing import resolve_all_marketplace_prices
+
+    conn = get_connection(db_path)
+    item_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not item_row:
+        return []
+    item = row_to_dict(item_row)
+    available_qty = max(0, int(item["total_quantity"]) - int(item["reserved_quantity"]) - int(item["sold_quantity"]))
+
+    if fencing_token is None:
+        cur = conn.execute(
+            """
+            INSERT INTO paxos_log (ballot, operation, item_id, payload_json, quorum_votes, status, created_at)
+            VALUES (0, ?, ?, ?, 3, 'sync_token', ?)
+            """,
+            (f"SYNC:{reason}", item_id, json.dumps({"reason": reason}), time.time()),
+        )
+        fencing_token = int(cur.lastrowid)
+
+    enabled_mps = conn.execute("SELECT id, name FROM marketplaces WHERE enabled = 1").fetchall()
+    prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
+    results = []
+    for mp in enabled_mps:
+        mp_id = mp["id"]
+        price = prices.get(mp_id, item["base_price"])
+        res = push_listing_to_marketplace(
+            item=item,
+            marketplace_id=mp_id,
+            available_qty=available_qty,
+            resolved_price=price,
+            fencing_token=fencing_token,
+            db_path=db_path,
+        )
+        results.append({"marketplace_id": mp_id, "marketplace_name": mp["name"], **res})
+
+    log_sync_event(
+        "cross_marketplace_sync",
+        f"Propagated qty={available_qty}, rev={item['attribute_revision']} to {len(results)} active marketplaces ({reason})",
+        item_id=item_id,
+        fencing_token=fencing_token,
+        details={"available_qty": available_qty, "reason": reason, "channels": [r["marketplace_id"] for r in results]},
+        db_path=db_path,
+    )
+    return results
+
+
+def toggle_marketplace(
+    marketplace_id: str,
+    enabled: bool,
+    accepted_fee_disclosure: bool = False,
+    payout_mode: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Enable or disable a marketplace; enabling requires explicit fee disclosure acknowledgment."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Unknown marketplace: {marketplace_id}")
+
+    if enabled and not accepted_fee_disclosure and not row["fee_disclosure_accepted"]:
+        raise PermissionError(
+            "Fee disclosure must be reviewed and acknowledged before enabling this marketplace."
+        )
+
+    new_payout = payout_mode or row["payout_mode"]
+    conn.execute(
+        """
+        UPDATE marketplaces
+        SET enabled = ?,
+            fee_disclosure_accepted = CASE WHEN ? = 1 THEN 1 ELSE fee_disclosure_accepted END,
+            payout_mode = ?
+        WHERE id = ?
+        """,
+        (1 if enabled else 0, 1 if accepted_fee_disclosure else 0, new_payout, marketplace_id),
+    )
+
+    items = conn.execute("SELECT id FROM items").fetchall()
+    if enabled:
+        for item_row in items:
+            sync_item_across_enabled_marketplaces(item_row["id"], reason=f"enabled_{marketplace_id}", db_path=db_path)
+    else:
+        conn.execute(
+            "UPDATE item_marketplace_listings SET status = 'channel_disabled', synced_quantity = 0 WHERE marketplace_id = ?",
+            (marketplace_id,),
+        )
+
+    log_sync_event(
+        "marketplace_toggle",
+        f"{'Enabled' if enabled else 'Disabled'} {row['name']} (payout={new_payout})",
+        marketplace_id=marketplace_id,
+        details={"enabled": enabled, "payout_mode": new_payout},
+        db_path=db_path,
+    )
+    updated = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
+    return row_to_dict(updated)
+
+
+SYNCABLE_ATTRIBUTES = (
+    "title",
+    "description",
+    "brand",
+    "model",
+    "category",
+    "condition",
+    "year",
+    "finish_color",
+    "serial_number",
+    "weight_lbs",
+    "length_in",
+    "width_in",
+    "height_in",
+    "base_price",
+    "total_quantity",
+    "origin_zip",
+    "seller_name",
+    "seller_email",
+)
+
+
+def update_item_attributes(
+    item_id: str,
+    updates: Dict[str, Any],
+    source: str = "app",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Update canonical item attributes and propagate changes across all listed marketplaces."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Item not found: {item_id}")
+    item = row_to_dict(row)
+
+    filtered: Dict[str, Any] = {}
+    for key in SYNCABLE_ATTRIBUTES:
+        if key in updates and updates[key] is not None:
+            filtered[key] = updates[key]
+
+    if "total_quantity" in filtered:
+        min_required = int(item["reserved_quantity"]) + int(item["sold_quantity"])
+        if int(filtered["total_quantity"]) < min_required:
+            raise ValueError(
+                f"Cannot reduce total_quantity below active reserved+sold ({min_required})."
+            )
+
+    if not filtered:
+        return item
+
+    new_rev = int(item["attribute_revision"]) + 1
+    now = time.time()
+    set_clauses = [f"{k} = ?" for k in filtered] + ["attribute_revision = ?", "updated_at = ?"]
+    values = list(filtered.values()) + [new_rev, now, item_id]
+    conn.execute(f"UPDATE items SET {', '.join(set_clauses)} WHERE id = ?", values)
+
+    log_sync_event(
+        "attribute_update",
+        f"Updated {', '.join(filtered.keys())} from {source} (rev {new_rev})",
+        item_id=item_id,
+        marketplace_id=None if source == "app" else source,
+        details={"source": source, "fields": filtered, "revision": new_rev},
+        db_path=db_path,
+    )
+
+    sync_item_across_enabled_marketplaces(item_id, reason=f"attr_update_{source}", db_path=db_path)
+    updated_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    return row_to_dict(updated_row)
+
+
+def simulate_external_marketplace_edit(
+    item_id: str,
+    marketplace_id: str,
+    updates: Dict[str, Any],
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Simulate an external edit made directly on a marketplace so the poller picks it up."""
+    conn = get_connection(db_path)
+    listing = conn.execute(
+        "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
+        (item_id, marketplace_id),
+    ).fetchone()
+    if not listing:
+        raise ValueError(f"Item {item_id} is not listed on {marketplace_id}. Enable the marketplace first.")
+
+    snapshot = json.loads(listing["remote_snapshot_json"] or "{}")
+    for key in ("title", "description", "condition", "finish_color", "brand", "model", "year"):
+        if key in updates and updates[key] is not None:
+            snapshot[key] = updates[key]
+    snapshot["_external_dirty"] = True
+    snapshot["_external_edited_at"] = time.time()
+
+    conn.execute(
+        "UPDATE item_marketplace_listings SET remote_snapshot_json = ? WHERE id = ?",
+        (json.dumps(snapshot), listing["id"]),
+    )
+    log_sync_event(
+        "external_marketplace_change_queued",
+        f"External edit detected in remote snapshot on {marketplace_id}; awaiting poller sweep",
+        item_id=item_id,
+        marketplace_id=marketplace_id,
+        details={"updates": updates},
+        db_path=db_path,
+    )
+    return {"queued": True, "snapshot": snapshot}
+
+
+def poll_marketplaces_for_attribute_changes(db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Poll enabled marketplaces for external attribute changes and propagate them globally."""
+    conn = get_connection(db_path)
+    now = time.time()
+    enabled_mps = conn.execute("SELECT * FROM marketplaces WHERE enabled = 1").fetchall()
+    detected: List[Dict[str, Any]] = []
+
+    for mp in enabled_mps:
+        mp_id = mp["id"]
+        conn.execute("UPDATE marketplaces SET last_polled_at = ? WHERE id = ?", (now, mp_id))
+        listings = conn.execute(
+            "SELECT * FROM item_marketplace_listings WHERE marketplace_id = ? AND status != 'channel_disabled'",
+            (mp_id,),
+        ).fetchall()
+        for lst in listings:
+            snapshot = json.loads(lst["remote_snapshot_json"] or "{}")
+            if not snapshot.get("_external_dirty"):
+                continue
+
+            item_row = conn.execute("SELECT * FROM items WHERE id = ?", (lst["item_id"],)).fetchone()
+            if not item_row:
+                continue
+            item = row_to_dict(item_row)
+            diffs: Dict[str, Any] = {}
+            for key in ("title", "description", "condition", "finish_color", "brand", "model", "year"):
+                if key in snapshot and snapshot[key] != item[key]:
+                    diffs[key] = snapshot[key]
+
+            snapshot.pop("_external_dirty", None)
+            conn.execute(
+                "UPDATE item_marketplace_listings SET remote_snapshot_json = ? WHERE id = ?",
+                (json.dumps(snapshot), lst["id"]),
+            )
+            if diffs:
+                update_item_attributes(item["id"], diffs, source=mp_id, db_path=db_path)
+                detected.append(
+                    {
+                        "item_id": item["id"],
+                        "source_marketplace": mp_id,
+                        "propagated_fields": diffs,
+                    }
+                )
+
+    return detected

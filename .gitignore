@@ -1,0 +1,21 @@
+# Python / Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local SQLite database (contains seller API tokens & local state)
+*.db
+*.db-shm
+*.db-wal
+
+# Generated fulfillment PDFs & email receipts
+generated_materials/
+
+# Playwright / test artifacts
+test-results/
+playwright-report/
+
+# macOS
+.DS_Store

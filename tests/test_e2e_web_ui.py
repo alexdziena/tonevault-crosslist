@@ -1,0 +1,229 @@
+"""End-to-end Playwright tests for the Material Design 3 web interface."""
+
+from __future__ import annotations
+
+import pytest
+from playwright.sync_api import Page, expect
+
+pytestmark = pytest.mark.e2e
+
+
+def _fill_md(page: Page, field_id: str, value: str) -> None:
+    """Fill a Material Web <md-outlined-text-field> via its inner Shadow DOM input/textarea."""
+    loc = page.locator(f"#{field_id}").locator("input, textarea").first
+    loc.fill(value)
+
+
+def _enable_channel_via_ui(page: Page, mp_id: str) -> None:
+    """Toggle a marketplace switch ON and accept its mandatory fee disclosure dialog."""
+    page.locator(f"md-switch.mp-toggle[data-mp='{mp_id}']").click()
+    dialog = page.locator("#fee-disclosure-dialog")
+    expect(dialog).to_be_visible()
+    page.locator("#btn-disclosure-confirm").click()
+    expect(dialog).not_to_be_visible()
+
+
+def test_e2e_channels_store_api_links_fee_disclosure_and_theme(ui_page: Page) -> None:
+    page = ui_page
+    expect(page.locator("#page-title")).to_contain_text("Marketplaces")
+
+    # All 9 marketplaces appear with Store Homepage & API portal links
+    expect(page.locator("#panel-marketplaces .m3-card")).to_have_count(9)
+    reverb_store = page.locator("#panel-marketplaces a[href*='reverb.com/my/selling']")
+    reverb_api = page.locator("#panel-marketplaces a[href*='reverb.com/my/api_settings']")
+    expect(reverb_store).to_be_visible()
+    expect(reverb_api).to_be_visible()
+
+    # Open Fee Disclosure via Simulate Fees and test recalculation
+    page.locator("md-outlined-button.btn-inspect-fees[data-mp='ebay']").click()
+    expect(page.locator("#fee-disclosure-dialog")).to_be_visible()
+    _fill_md(page, "sim-fee-price", "1000")
+    page.locator("#sim-fee-cat").select_option("Amplifiers")
+    page.locator("#btn-recalc-disclosure").click()
+    expect(page.locator("#disclosure-body")).to_contain_text("13.6%")
+    page.locator("#btn-disclosure-cancel").click()
+
+    # Enable Reverb & eBay via switch -> Fee Disclosure acceptance
+    _enable_channel_via_ui(page, "reverb")
+    _enable_channel_via_ui(page, "ebay")
+    expect(page.locator("#kpi-strip")).to_contain_text("2 / 9")
+
+    # Toggle Material 3 Light/Dark theme
+    page.locator("#btn-theme-toggle").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    page.locator("#btn-theme-toggle").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", "light")
+
+
+def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> None:
+    page = ui_page
+    _enable_channel_via_ui(page, "reverb")
+    _enable_channel_via_ui(page, "ebay")
+
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#panel-inventory .item-card")).to_have_count(4)
+
+    # Create new gear item via Add Gear modal
+    page.locator("#btn-open-new-item").click()
+    expect(page.locator("#item-dialog")).to_be_visible()
+    _fill_md(page, "f-title", "Boss DM-2W Waza Craft Analog Delay")
+    _fill_md(page, "f-sku", "PDL-BOSS-DM2W")
+    _fill_md(page, "f-brand", "Boss")
+    _fill_md(page, "f-model", "DM-2W")
+    page.locator("#f-category").select_option("Effects Pedals")
+    page.locator("#f-condition").select_option("Mint")
+    _fill_md(page, "f-price", "140")
+    _fill_md(page, "f-qty", "2")
+    page.locator("#btn-item-save").click()
+    expect(page.locator("#item-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-inventory .item-card")).to_have_count(5)
+
+    # Verify Live Listing links appear on active channel rows
+    first_card = page.locator("#panel-inventory .item-card").first
+    expect(first_card.locator("a.listing-link")).to_have_count(2)
+
+    # Configure % of Another Marketplace pricing on the newly created item
+    first_card.locator(".btn-config-pricing").click()
+    expect(page.locator("#pricing-dialog")).to_be_visible()
+    page.locator(".pr-mode[data-mp='ebay']").select_option("percent_of_marketplace")
+    page.locator(".pr-ref[data-mp='ebay']").select_option("reverb")
+    page.locator(".pr-pct[data-mp='ebay']").fill("110")
+    page.locator(".btn-save-pr[data-mp='ebay']").click()
+    expect(page.locator("#pricing-dialog")).to_contain_text("$154.00")
+    page.locator("#btn-pricing-close").click()
+
+    # Select All & Deselect All, then select 2 items for Bulk Edit
+    page.locator("#btn-select-all").click()
+    expect(page.locator("#selected-count-badge")).to_contain_text("5 SKUs selected")
+    page.locator("#btn-select-all").click()
+    expect(page.locator("#selected-count-badge")).to_contain_text("0 SKUs selected")
+
+    page.locator("md-checkbox.sku-select-cb").nth(0).click()
+    page.locator("md-checkbox.sku-select-cb").nth(1).click()
+    expect(page.locator("#selected-count-badge")).to_contain_text("2 SKUs selected")
+
+    page.locator("#btn-bulk-edit").click()
+    expect(page.locator("#bulk-edit-dialog")).to_be_visible()
+    expect(page.locator("#be-origin-zip")).to_have_value("37203")
+    page.locator("#be-origin-zip").fill("10001")
+    page.locator("#btn-bulk-edit-save").click()
+    expect(page.locator("#bulk-edit-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-inventory .item-card").nth(0)).to_contain_text("Origin: 10001")
+    expect(page.locator("#panel-inventory .item-card").nth(1)).to_contain_text("Origin: 10001")
+
+
+def test_e2e_import_dedup_and_intense_double_confirm_delete(ui_page: Page) -> None:
+    page = ui_page
+    _enable_channel_via_ui(page, "reverb")
+    _enable_channel_via_ui(page, "sweetwater")
+
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    page.locator("#btn-open-import").click()
+    expect(page.locator("#import-dialog")).to_be_visible()
+
+    # Reverb requires auth first (scan button disabled until authenticated)
+    expect(page.locator("#btn-import-scan").locator("button")).to_be_disabled()
+
+    # Switch to Sweetwater CSV export -> paste duplicate + unique item
+    page.locator("#imp-marketplace-id").select_option("sweetwater")
+    expect(page.locator("#btn-import-scan").locator("button")).to_be_enabled()
+    csv_text = (
+        "title,sku,price,quantity,condition,serial_number\n"
+        "Fender '65 Princeton Reverb Reissue,SW-DUP-PR,975,1,Mint,\n"
+        "EarthQuaker Devices Plumes Overdrive,EQD-PLUMES-01,89,1,Excellent,PL-104\n"
+    )
+    page.locator("#impauth-export-text").fill(csv_text)
+    page.locator("#btn-import-scan").click()
+    expect(page.locator("#import-preview-container")).to_contain_text("Duplicates Flagged: 1")
+    expect(page.locator("#import-preview-container")).to_contain_text("Unique Ready: 1")
+
+    page.locator("#btn-import-commit").click()
+    expect(page.locator("#import-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-inventory .item-card")).to_have_count(5)
+
+    # Test Bulk Delete intense red-lettered double-confirmation gating
+    page.locator("md-checkbox.sku-select-cb").nth(0).click()
+    page.locator("md-checkbox.sku-select-cb").nth(1).click()
+    page.locator("#btn-bulk-delete").click()
+    expect(page.locator("#intense-delete-dialog")).to_be_visible()
+    expect(page.locator("#btn-intense-del-confirm")).to_be_disabled()
+    expect(page.locator("#intense-phrase-input")).to_be_disabled()
+
+    page.locator("#intense-ack-checkbox").check()
+    expect(page.locator("#intense-phrase-input")).to_be_enabled()
+    page.locator("#intense-phrase-input").fill("DELETE SELECTED INVENTORY")
+    expect(page.locator("#btn-intense-del-confirm")).to_be_enabled()
+    page.locator("#btn-intense-del-confirm").click()
+    expect(page.locator("#intense-delete-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-inventory .item-card")).to_have_count(3)
+
+    # Test DELETE ALL INVENTORY intense red-lettered confirmation
+    page.locator("#btn-delete-all").click()
+    expect(page.locator("#intense-delete-dialog")).to_be_visible()
+    page.locator("#intense-ack-checkbox").check()
+    page.locator("#intense-phrase-input").fill("DELETE ALL INVENTORY")
+    page.locator("#btn-intense-del-confirm").click()
+    expect(page.locator("#panel-inventory")).to_contain_text("Inventory is empty.")
+
+
+@pytest.mark.allow_409_console
+def test_e2e_paxos_cart_hold_shipping_offers_and_orders(ui_page: Page) -> None:
+    page = ui_page
+    _enable_channel_via_ui(page, "reverb")
+    _enable_channel_via_ui(page, "ebay")
+
+    # 1. Paxos 60-min cart hold & expiry
+    page.locator("button.rail-item[data-tab='consistency']").click()
+    page.locator("#hold-item-id").select_option("item-fender-strat-62")
+    page.locator("#hold-mp-id").select_option("reverb")
+    page.locator("#btn-trigger-cart-hold").click()
+
+    expect(page.locator("#panel-consistency")).to_contain_text("active")
+    expect(page.locator("#kpi-strip")).to_contain_text("Active 60-Min Cart Holds")
+    page.locator(".btn-ff-hold").first.click()
+    expect(page.locator("#panel-consistency")).to_contain_text("expired")
+
+    # Concurrent 2-buyer race on 1-unit item -> 1 allowed, 1 blocked
+    page.locator("#btn-concurrent-race").click()
+    expect(page.locator("#snackbar")).to_contain_text("1 succeeded, 1 blocked")
+
+    # 2. Shipping Optimizer
+    page.locator("button.rail-item[data-tab='shipping']").click()
+    page.locator("#btn-compare-shipping").click()
+    expect(page.locator("#panel-shipping")).to_contain_text("LOWEST VERIFIED")
+    expect(page.locator("#panel-shipping")).to_contain_text("Pirate Ship")
+
+    # 3. Offers & Gross-Sales Prompt Banner
+    page.locator("button.rail-item[data-tab='offers']").click()
+    page.locator(".btn-edit-eng[data-item='item-princeton-reverb'][data-mp='reverb']").click()
+    expect(page.locator("#engagement-dialog")).to_be_visible()
+    _fill_md(page, "eng-watchers", "6")
+    _fill_md(page, "eng-days", "12")
+    _fill_md(page, "eng-hours", "48")
+    page.locator("#btn-eng-save").click()
+    expect(page.locator("#engagement-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-offers")).to_contain_text("STATISTICALLY OPTIMAL")
+
+    # Check prompt banner appears on Inventory tab and routes back to Offers
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#offer-prompt-banner")).to_contain_text("Gross-Sales Optimizer Prompt")
+    page.locator("#btn-banner-open-offers").click()
+    expect(page.locator("#panel-offers")).to_be_visible()
+
+    # 4. Orders & Printable Materials + Email Receipt Preview
+    page.locator("button.rail-item[data-tab='orders']").click()
+    page.locator("#btn-new-order").click()
+    expect(page.locator("#checkout-dialog")).to_be_visible()
+    page.locator("#chk-item-id").select_option("item-prophet-rev2")
+    page.locator("#chk-marketplace-id").select_option("reverb")
+    page.locator("#btn-chk-submit").click()
+    expect(page.locator("#checkout-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-orders")).to_contain_text("Label PDF")
+    expect(page.locator("#panel-orders")).to_contain_text("Insert PDF")
+    expect(page.locator("#panel-orders")).to_contain_text("Receipt PDF")
+
+    page.locator(".btn-preview-email").first.click()
+    expect(page.locator("#email-preview-dialog")).to_be_visible()
+    email_frame = page.frame_locator("#email-preview-body iframe")
+    expect(email_frame.locator("body")).to_contain_text("Order Confirmation")
+    page.locator("#btn-email-close").click()

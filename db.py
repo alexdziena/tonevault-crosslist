@@ -1,0 +1,540 @@
+"""SQLite persistence layer with WAL mode and strict consistency tables."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+DEFAULT_DB_PATH = Path(os.environ.get("CROSSLIST_DB_PATH") or (Path(__file__).resolve().parent / "gear_crosslist.db"))
+
+_LOCAL = threading.local()
+
+
+def get_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
+    """Return a thread-local SQLite connection configured for strict concurrency."""
+    target = str(db_path or DEFAULT_DB_PATH)
+    cache: Dict[str, sqlite3.Connection] = getattr(_LOCAL, "conns", {})
+    conn = cache.get(target)
+    if conn is None:
+        conn = sqlite3.connect(target, timeout=30.0, isolation_level=None, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        cache[target] = conn
+        _LOCAL.conns = cache
+    return conn
+
+
+def close_connections() -> None:
+    """Close any thread-local connections (primarily for test teardown)."""
+    cache: Dict[str, sqlite3.Connection] = getattr(_LOCAL, "conns", {})
+    for conn in cache.values():
+        try:
+            conn.close()
+        except Exception:
+            pass
+    _LOCAL.conns = {}
+
+
+def init_db(db_path: Optional[Path] = None) -> None:
+    """Create schema and seed realistic musical gear inventory + marketplaces."""
+    conn = get_connection(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS marketplaces (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            domain TEXT NOT NULL,
+            is_primary INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            fee_disclosure_accepted INTEGER NOT NULL DEFAULT 0,
+            supports_shipping INTEGER NOT NULL DEFAULT 1,
+            supports_local_pickup INTEGER NOT NULL DEFAULT 0,
+            listing_fee_flat REAL NOT NULL DEFAULT 0.0,
+            commission_pct REAL NOT NULL DEFAULT 0.0,
+            payment_processing_pct REAL NOT NULL DEFAULT 0.0,
+            payment_processing_flat REAL NOT NULL DEFAULT 0.0,
+            per_order_fee REAL NOT NULL DEFAULT 0.0,
+            commission_cap REAL,
+            fee_on_shipping INTEGER NOT NULL DEFAULT 1,
+            fee_on_tax INTEGER NOT NULL DEFAULT 0,
+            payout_mode TEXT NOT NULL DEFAULT 'cash',
+            cart_feasibility TEXT NOT NULL,
+            cart_feasibility_note TEXT NOT NULL,
+            poll_interval_sec INTEGER NOT NULL DEFAULT 30,
+            last_polled_at REAL,
+            config_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS items (
+            id TEXT PRIMARY KEY,
+            sku TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            brand TEXT NOT NULL,
+            model TEXT NOT NULL,
+            category TEXT NOT NULL,
+            condition TEXT NOT NULL,
+            year TEXT NOT NULL DEFAULT '',
+            finish_color TEXT NOT NULL DEFAULT '',
+            serial_number TEXT NOT NULL DEFAULT '',
+            weight_lbs REAL NOT NULL DEFAULT 10.0,
+            length_in REAL NOT NULL DEFAULT 44.0,
+            width_in REAL NOT NULL DEFAULT 17.0,
+            height_in REAL NOT NULL DEFAULT 6.0,
+            base_price REAL NOT NULL,
+            total_quantity INTEGER NOT NULL CHECK(total_quantity >= 0),
+            reserved_quantity INTEGER NOT NULL DEFAULT 0 CHECK(reserved_quantity >= 0),
+            sold_quantity INTEGER NOT NULL DEFAULT 0 CHECK(sold_quantity >= 0),
+            attribute_revision INTEGER NOT NULL DEFAULT 1,
+            origin_zip TEXT NOT NULL DEFAULT '37203',
+            seller_name TEXT NOT NULL DEFAULT 'ToneVault Used Gear',
+            seller_email TEXT NOT NULL DEFAULT 'orders@tonevaultgear.local',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS item_marketplace_listings (
+            id TEXT PRIMARY KEY,
+            item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+            marketplace_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,
+            external_listing_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            pricing_mode TEXT NOT NULL DEFAULT 'match_base',
+            custom_price REAL,
+            ref_marketplace_id TEXT,
+            percent_of_ref REAL DEFAULT 100.0,
+            resolved_price REAL NOT NULL,
+            synced_quantity INTEGER NOT NULL DEFAULT 0,
+            synced_attribute_revision INTEGER NOT NULL DEFAULT 0,
+            last_fencing_token INTEGER NOT NULL DEFAULT 0,
+            listing_url TEXT NOT NULL DEFAULT '',
+            watchers_count INTEGER NOT NULL DEFAULT 0,
+            views_count INTEGER NOT NULL DEFAULT 0,
+            ebay_eligible_buyers INTEGER NOT NULL DEFAULT 0,
+            auto_offer_pct REAL NOT NULL DEFAULT 0.0,
+            last_price_changed_at REAL,
+            remote_snapshot_json TEXT NOT NULL DEFAULT '{}',
+            last_synced_at REAL,
+            UNIQUE(item_id, marketplace_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS cart_reservations (
+            id TEXT PRIMARY KEY,
+            item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+            marketplace_id TEXT NOT NULL REFERENCES marketplaces(id),
+            buyer_session TEXT NOT NULL,
+            quantity INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'active', -- active | converted | expired | released
+            fencing_token INTEGER NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            resolved_at REAL
+        );
+
+        CREATE TABLE IF NOT EXISTS paxos_acceptors (
+            acceptor_id TEXT PRIMARY KEY,
+            promised_ballot INTEGER NOT NULL DEFAULT 0,
+            accepted_ballot INTEGER NOT NULL DEFAULT 0,
+            accepted_value_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS paxos_log (
+            log_index INTEGER PRIMARY KEY AUTOINCREMENT,
+            ballot INTEGER NOT NULL,
+            operation TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            quorum_votes INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            item_id TEXT,
+            marketplace_id TEXT,
+            fencing_token INTEGER,
+            summary TEXT NOT NULL,
+            details_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS orders (
+            id TEXT PRIMARY KEY,
+            order_number TEXT NOT NULL UNIQUE,
+            item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
+            item_title_snapshot TEXT NOT NULL DEFAULT '',
+            item_sku_snapshot TEXT NOT NULL DEFAULT '',
+            item_snapshot_json TEXT NOT NULL DEFAULT '{}',
+            marketplace_id TEXT NOT NULL REFERENCES marketplaces(id),
+            buyer_name TEXT NOT NULL,
+            buyer_email TEXT NOT NULL,
+            ship_street TEXT NOT NULL,
+            ship_city TEXT NOT NULL,
+            ship_state TEXT NOT NULL,
+            ship_zip TEXT NOT NULL,
+            sale_price REAL NOT NULL,
+            buyer_shipping_paid REAL NOT NULL,
+            estimated_tax REAL NOT NULL DEFAULT 0.0,
+            marketplace_fee_total REAL NOT NULL,
+            marketplace_fee_breakdown_json TEXT NOT NULL,
+            shipping_carrier TEXT NOT NULL,
+            shipping_service TEXT NOT NULL,
+            shipping_provider TEXT NOT NULL,
+            shipping_cost REAL NOT NULL,
+            shipping_savings_vs_default REAL NOT NULL DEFAULT 0.0,
+            tracking_number TEXT NOT NULL,
+            net_payout REAL NOT NULL,
+            label_pdf_path TEXT NOT NULL,
+            insert_pdf_path TEXT NOT NULL,
+            receipt_pdf_path TEXT NOT NULL,
+            email_eml_path TEXT NOT NULL,
+            email_sent INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS marketplace_credentials (
+            marketplace_id TEXT PRIMARY KEY REFERENCES marketplaces(id) ON DELETE CASCADE,
+            auth_mode TEXT NOT NULL DEFAULT 'token',
+            access_token TEXT NOT NULL DEFAULT '',
+            refresh_token TEXT NOT NULL DEFAULT '',
+            api_key TEXT NOT NULL DEFAULT '',
+            api_secret TEXT NOT NULL DEFAULT '',
+            shop_or_user_id TEXT NOT NULL DEFAULT '',
+            account_label TEXT NOT NULL DEFAULT '',
+            use_sandbox INTEGER NOT NULL DEFAULT 0,
+            verified_at REAL,
+            raw_profile_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS external_orders_processed (
+            id TEXT PRIMARY KEY,
+            marketplace_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,
+            external_order_id TEXT NOT NULL,
+            order_state TEXT NOT NULL,
+            item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
+            reservation_id TEXT,
+            local_order_id TEXT,
+            raw_order_json TEXT NOT NULL DEFAULT '{}',
+            processed_at REAL NOT NULL,
+            UNIQUE(marketplace_id, external_order_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS offer_campaigns (
+            id TEXT PRIMARY KEY,
+            item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+            marketplace_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,
+            action_type TEXT NOT NULL, -- reverb_price_drop | reverb_direct_offer | ebay_send_offer | ebay_price_drop
+            old_price REAL NOT NULL,
+            new_price REAL NOT NULL,
+            discount_pct REAL NOT NULL,
+            expected_gross_lift REAL NOT NULL DEFAULT 0.0,
+            status TEXT NOT NULL DEFAULT 'dispatched',
+            remote_response_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL
+        );
+        """
+    )
+
+    # Migrate legacy item_marketplace_listings table columns
+    lst_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(item_marketplace_listings)").fetchall()}
+    for col_name, col_def in (
+        ("listing_url", "TEXT NOT NULL DEFAULT ''"),
+        ("watchers_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("views_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("ebay_eligible_buyers", "INTEGER NOT NULL DEFAULT 0"),
+        ("auto_offer_pct", "REAL NOT NULL DEFAULT 0.0"),
+        ("last_price_changed_at", "REAL"),
+    ):
+        if col_name not in lst_cols:
+            conn.execute(f"ALTER TABLE item_marketplace_listings ADD COLUMN {col_name} {col_def};")
+
+    # Migrate legacy orders table (where item_id was NOT NULL without ON DELETE SET NULL)
+    ord_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+    if "item_title_snapshot" not in ord_cols:
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.executescript(
+            """
+            ALTER TABLE orders RENAME TO orders_legacy;
+            CREATE TABLE orders (
+                id TEXT PRIMARY KEY,
+                order_number TEXT NOT NULL UNIQUE,
+                item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
+                item_title_snapshot TEXT NOT NULL DEFAULT '',
+                item_sku_snapshot TEXT NOT NULL DEFAULT '',
+                item_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                marketplace_id TEXT NOT NULL REFERENCES marketplaces(id),
+                buyer_name TEXT NOT NULL,
+                buyer_email TEXT NOT NULL,
+                ship_street TEXT NOT NULL,
+                ship_city TEXT NOT NULL,
+                ship_state TEXT NOT NULL,
+                ship_zip TEXT NOT NULL,
+                sale_price REAL NOT NULL,
+                buyer_shipping_paid REAL NOT NULL,
+                estimated_tax REAL NOT NULL DEFAULT 0.0,
+                marketplace_fee_total REAL NOT NULL,
+                marketplace_fee_breakdown_json TEXT NOT NULL,
+                shipping_carrier TEXT NOT NULL,
+                shipping_service TEXT NOT NULL,
+                shipping_provider TEXT NOT NULL,
+                shipping_cost REAL NOT NULL,
+                shipping_savings_vs_default REAL NOT NULL DEFAULT 0.0,
+                tracking_number TEXT NOT NULL,
+                net_payout REAL NOT NULL,
+                label_pdf_path TEXT NOT NULL,
+                insert_pdf_path TEXT NOT NULL,
+                receipt_pdf_path TEXT NOT NULL,
+                email_eml_path TEXT NOT NULL,
+                email_sent INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
+            INSERT INTO orders (
+                id, order_number, item_id, item_title_snapshot, item_sku_snapshot, item_snapshot_json,
+                marketplace_id, buyer_name, buyer_email, ship_street, ship_city, ship_state, ship_zip,
+                sale_price, buyer_shipping_paid, estimated_tax, marketplace_fee_total, marketplace_fee_breakdown_json,
+                shipping_carrier, shipping_service, shipping_provider, shipping_cost, shipping_savings_vs_default,
+                tracking_number, net_payout, label_pdf_path, insert_pdf_path, receipt_pdf_path, email_eml_path,
+                email_sent, created_at
+            )
+            SELECT
+                o.id, o.order_number, o.item_id,
+                COALESCE(i.title, ''), COALESCE(i.sku, ''), '{}',
+                o.marketplace_id, o.buyer_name, o.buyer_email, o.ship_street, o.ship_city, o.ship_state, o.ship_zip,
+                o.sale_price, o.buyer_shipping_paid, o.estimated_tax, o.marketplace_fee_total, o.marketplace_fee_breakdown_json,
+                o.shipping_carrier, o.shipping_service, o.shipping_provider, o.shipping_cost, o.shipping_savings_vs_default,
+                o.tracking_number, o.net_payout, o.label_pdf_path, o.insert_pdf_path, o.receipt_pdf_path, o.email_eml_path,
+                o.email_sent, o.created_at
+            FROM orders_legacy o
+            LEFT JOIN items i ON i.id = o.item_id;
+            DROP TABLE orders_legacy;
+            """
+        )
+        conn.execute("PRAGMA foreign_keys=ON;")
+
+    from marketplaces import MARKETPLACE_CATALOG
+
+    now = time.time()
+    # Seed 3 Paxos acceptors for durable 2-of-3 quorum consensus
+    for acc_id in ("acceptor-a", "acceptor-b", "acceptor-c"):
+        conn.execute(
+            "INSERT OR IGNORE INTO paxos_acceptors (acceptor_id) VALUES (?)",
+            (acc_id,),
+        )
+
+    # Seed marketplaces (all start disabled so user sees fees & toggles ON explicitly)
+    for mp in MARKETPLACE_CATALOG:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO marketplaces (
+                id, name, domain, is_primary, enabled, fee_disclosure_accepted,
+                supports_shipping, supports_local_pickup,
+                listing_fee_flat, commission_pct, payment_processing_pct,
+                payment_processing_flat, per_order_fee, commission_cap,
+                fee_on_shipping, fee_on_tax, payout_mode,
+                cart_feasibility, cart_feasibility_note, config_json
+            ) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                mp["id"],
+                mp["name"],
+                mp["domain"],
+                1 if mp["is_primary"] else 0,
+                1 if mp["supports_shipping"] else 0,
+                1 if mp["supports_local_pickup"] else 0,
+                mp["listing_fee_flat"],
+                mp["commission_pct"],
+                mp["payment_processing_pct"],
+                mp["payment_processing_flat"],
+                mp["per_order_fee"],
+                mp.get("commission_cap"),
+                1 if mp["fee_on_shipping"] else 0,
+                1 if mp["fee_on_tax"] else 0,
+                mp.get("default_payout_mode", "cash"),
+                mp["cart_feasibility"],
+                mp["cart_feasibility_note"],
+                json.dumps(mp.get("extra_config", {})),
+            ),
+        )
+
+    # Seed sample musical gear if items table is empty
+    count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+    if count == 0:
+        sample_items = [
+            {
+                "id": "item-fender-strat-62",
+                "sku": "GTR-FEND-1998-SB",
+                "title": "1998 Fender American Vintage '62 Stratocaster - 3-Color Sunburst",
+                "description": (
+                    "Clean 1998 Fender AVRI '62 Stratocaster in 3-Color Sunburst. "
+                    "Alder body, slim C maple neck with rosewood slab fretboard, original 57/62 pickups. "
+                    "Includes original brown G&G hardshell case and tremolo arm."
+                ),
+                "brand": "Fender",
+                "model": "American Vintage '62 Stratocaster",
+                "category": "Electric Guitars",
+                "condition": "Very Good",
+                "year": "1998",
+                "finish_color": "3-Color Sunburst",
+                "serial_number": "V114892",
+                "weight_lbs": 19.5,
+                "length_in": 45.0,
+                "width_in": 17.5,
+                "height_in": 6.0,
+                "base_price": 1750.00,
+                "total_quantity": 1,
+            },
+            {
+                "id": "item-strymon-bigsky",
+                "sku": "PDL-STRY-BIGSKY-01",
+                "title": "Strymon BigSky Multidimensional Reverberator Pedal w/ Box",
+                "description": (
+                    "Studio-grade 12-machine reverb workstation with MIDI, stereo I/O, and SHARC DSP. "
+                    "Velcro neatly removed from baseplate. Includes original box and 9V power supply."
+                ),
+                "brand": "Strymon",
+                "model": "BigSky",
+                "category": "Effects Pedals",
+                "condition": "Excellent",
+                "year": "2022",
+                "finish_color": "Blue",
+                "serial_number": "S22-88410",
+                "weight_lbs": 2.8,
+                "length_in": 10.0,
+                "width_in": 7.5,
+                "height_in": 4.0,
+                "base_price": 365.00,
+                "total_quantity": 2,
+            },
+            {
+                "id": "item-princeton-reverb",
+                "sku": "AMP-FEND-65PRRI",
+                "title": "Fender '65 Princeton Reverb Reissue 15W 1x10 Tube Combo Amp",
+                "description": (
+                    "Classic blackface 15W all-tube combo with Jensen C10R speaker, tube-driven spring reverb "
+                    "and vibrato. Freshly biased JJ 6V6GT power tubes. Two-button footswitch included."
+                ),
+                "brand": "Fender",
+                "model": "'65 Princeton Reverb Reissue",
+                "category": "Amplifiers",
+                "condition": "Mint",
+                "year": "2023",
+                "finish_color": "Black Tolex",
+                "serial_number": "B-792044",
+                "weight_lbs": 38.0,
+                "length_in": 23.5,
+                "width_in": 20.0,
+                "height_in": 13.5,
+                "base_price": 975.00,
+                "total_quantity": 1,
+            },
+            {
+                "id": "item-prophet-rev2",
+                "sku": "SYN-SEQ-REV2-8V",
+                "title": "Sequential Prophet Rev2 8-Voice Polyphonic Analog Synthesizer",
+                "description": (
+                    "8-voice analog polysynth with 61 semi-weighted keys, Curtis filters, and dual-layer split/stack. "
+                    "Home studio use only in smoke-free room."
+                ),
+                "brand": "Sequential",
+                "model": "Prophet Rev2 8-Voice",
+                "category": "Synths & Keyboards",
+                "condition": "Excellent",
+                "year": "2021",
+                "finish_color": "Black / Walnut",
+                "serial_number": "REV2-04192",
+                "weight_lbs": 27.0,
+                "length_in": 40.0,
+                "width_in": 17.0,
+                "height_in": 7.5,
+                "base_price": 1495.00,
+                "total_quantity": 1,
+            },
+        ]
+
+        for item in sample_items:
+            conn.execute(
+                """
+                INSERT INTO items (
+                    id, sku, title, description, brand, model, category, condition,
+                    year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
+                    base_price, total_quantity, reserved_quantity, sold_quantity,
+                    attribute_revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)
+                """,
+                (
+                    item["id"],
+                    item["sku"],
+                    item["title"],
+                    item["description"],
+                    item["brand"],
+                    item["model"],
+                    item["category"],
+                    item["condition"],
+                    item["year"],
+                    item["finish_color"],
+                    item["serial_number"],
+                    item["weight_lbs"],
+                    item["length_in"],
+                    item["width_in"],
+                    item["height_in"],
+                    item["base_price"],
+                    item["total_quantity"],
+                    now,
+                    now,
+                ),
+            )
+
+        conn.execute(
+            """
+            INSERT INTO sync_events (event_type, summary, details_json, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                "system_init",
+                "Initialized ToneVault Gear Crosslister with 3-Acceptor Paxos Inventory Quorum & 9 Marketplaces",
+                json.dumps({"acceptors": 3, "quorum": 2}),
+                now,
+            ),
+        )
+
+
+def log_sync_event(
+    event_type: str,
+    summary: str,
+    item_id: Optional[str] = None,
+    marketplace_id: Optional[str] = None,
+    fencing_token: Optional[int] = None,
+    details: Optional[Dict[str, Any]] = None,
+    db_path: Optional[Path] = None,
+) -> None:
+    """Record an auditable sync, consensus, or polling event."""
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO sync_events (event_type, item_id, marketplace_id, fencing_token, summary, details_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            event_type,
+            item_id,
+            marketplace_id,
+            fencing_token,
+            summary,
+            json.dumps(details or {}),
+            time.time(),
+        ),
+    )
+
+
+def row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    return dict(row) if row is not None else {}

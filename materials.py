@@ -1,0 +1,414 @@
+"""Fulfillment material generators: PDF 1.4 shipping labels, inserts, receipts, and MIME emails."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import html
+import os
+import smtplib
+import textwrap
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+MATERIALS_DIR = Path(
+    os.environ.get("CROSSLIST_MATERIALS_DIR") or (Path(__file__).resolve().parent / "generated_materials")
+)
+
+
+def _pdf_escape(text: str) -> str:
+    safe = (
+        str(text)
+        .encode("latin-1", "replace")
+        .decode("latin-1")
+        .replace("\\", "\\\\")
+        .replace("(", "\\(")
+        .replace(")", "\\)")
+    )
+    return safe
+
+
+class SimplePDFBuilder:
+    """Minimal pure-Python PDF 1.4 writer with vector graphics, barcodes, and Type1 Helvetica."""
+
+    def __init__(self, width: int = 612, height: int = 792):
+        self.width = width
+        self.height = height
+        self.cmds: List[str] = []
+
+    def rect(self, x: float, y: float, w: float, h: float, fill_rgb: Optional[Tuple[float, float, float]] = None,
+             stroke_rgb: Optional[Tuple[float, float, float]] = None, line_width: float = 1.0) -> None:
+        self.cmds.append("q")
+        if line_width != 1.0:
+            self.cmds.append(f"{line_width:.2f} w")
+        if fill_rgb is not None:
+            self.cmds.append(f"{fill_rgb[0]:.3f} {fill_rgb[1]:.3f} {fill_rgb[2]:.3f} rg")
+        if stroke_rgb is not None:
+            self.cmds.append(f"{stroke_rgb[0]:.3f} {stroke_rgb[1]:.3f} {stroke_rgb[2]:.3f} RG")
+        self.cmds.append(f"{x:.2f} {y:.2f} {w:.2f} {h:.2f} re")
+        if fill_rgb is not None and stroke_rgb is not None:
+            self.cmds.append("B")
+        elif fill_rgb is not None:
+            self.cmds.append("f")
+        else:
+            self.cmds.append("S")
+        self.cmds.append("Q")
+
+    def line(self, x1: float, y1: float, x2: float, y2: float, width: float = 0.8,
+             rgb: Tuple[float, float, float] = (0.15, 0.15, 0.18)) -> None:
+        self.cmds.append(
+            f"q {width:.2f} w {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} RG {x1:.2f} {y1:.2f} m {x2:.2f} {y2:.2f} l S Q"
+        )
+
+    def text(self, x: float, y: float, content: str, size: int = 10, bold: bool = False,
+             rgb: Tuple[float, float, float] = (0.08, 0.09, 0.11)) -> None:
+        font = "/F2" if bold else "/F1"
+        self.cmds.append(
+            f"BT {font} {size} Tf {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} rg 1 0 0 1 {x:.2f} {y:.2f} Tm ({_pdf_escape(content)}) Tj ET"
+        )
+
+    def wrapped_text(self, x: float, y: float, content: str, max_chars: int = 76, line_height: int = 14,
+                     size: int = 10, bold: bool = False, rgb: Tuple[float, float, float] = (0.15, 0.16, 0.18)) -> float:
+        lines: List[str] = []
+        for para in str(content).splitlines():
+            lines.extend(textwrap.wrap(para, width=max_chars) or [""])
+        cur_y = y
+        for ln in lines:
+            self.text(x, cur_y, ln, size=size, bold=bold, rgb=rgb)
+            cur_y -= line_height
+        return cur_y
+
+    def barcode(self, x: float, y: float, w: float, h: float, code_value: str) -> None:
+        """Render a crisp high-contrast deterministic bar pattern for the tracking number."""
+        bits = "".join(f"{ord(c):08b}" for c in code_value)
+        digest = hashlib.sha256(code_value.encode()).hexdigest()
+        pattern = "1010" + bits + "".join(f"{int(ch, 16):04b}" for ch in digest[:16]) + "1010"
+        bar_unit = w / max(1, len(pattern))
+        cur_x = x
+        self.cmds.append("q 0 0 0 rg")
+        for bit in pattern:
+            if bit == "1":
+                self.cmds.append(f"{cur_x:.2f} {y:.2f} {max(0.8, bar_unit):.2f} {h:.2f} re f")
+            cur_x += bar_unit
+        self.cmds.append("Q")
+
+    def build(self) -> bytes:
+        stream_bytes = "\n".join(self.cmds).encode("latin-1", "replace")
+        objs = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            (
+                f"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {self.width} {self.height}] "
+                f"/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj\n"
+            ).encode("ascii"),
+            b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
+            (
+                f"6 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+                + stream_bytes
+                + b"\nendstream\nendobj\n"
+            ),
+        ]
+        out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offsets = [0]
+        for obj in objs:
+            offsets.append(len(out))
+            out.extend(obj)
+        xref_pos = len(out)
+        out.extend(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+        out.extend(b"0000000000 65535 f \n")
+        for off in offsets[1:]:
+            out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        out.extend(
+            f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+        )
+        return bytes(out)
+
+
+def _category_care_tips(category: str) -> str:
+    tips = {
+        "Electric Guitars": (
+            "Climate Acclimation: If shipped through cold or hot weather, let the case sit sealed indoors for "
+            "12-24 hours before opening to prevent finish checking. Tuning stability settles within 24 hours."
+        ),
+        "Acoustic Guitars": (
+            "Humidity & Acclimation: Keep box/case sealed for 24 hours to acclimate gradually. Maintain 45-55% "
+            "relative humidity for solid-wood acoustic tops."
+        ),
+        "Basses": (
+            "Neck & Setup Note: Allow 12-24 hours of indoor acclimation before adjusting truss rod or string tension."
+        ),
+        "Amplifiers": (
+            "Tube & Speaker Check: Before powering on, verify all vacuum tubes are firmly seated in their sockets "
+            "and confirm speaker impedance load is properly connected."
+        ),
+        "Effects Pedals": (
+            "Power Polarity Warning: Verify voltage (9V/12V/18V) and center-negative polarity before connecting power."
+        ),
+        "Synths & Keyboards": (
+            "Power & Firmware: Allow cold hardware to reach room temperature to avoid internal condensation before powering on."
+        ),
+    }
+    return tips.get(
+        category,
+        "Inspection Note: Please inspect your instrument/gear upon arrival and contact us immediately if transit damage occurred.",
+    )
+
+
+def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], marketplace_name: str,
+                             base_dir: Optional[Path] = None) -> Dict[str, str]:
+    """Generate label.pdf, insert.pdf, receipt.pdf, and receipt.eml for a completed order."""
+    root = base_dir or MATERIALS_DIR
+    order_dir = root / order["order_number"]
+    order_dir.mkdir(parents=True, exist_ok=True)
+
+    date_str = dt.datetime.fromtimestamp(order["created_at"]).strftime("%Y-%m-%d %H:%M")
+
+    # 1. 4x6" Thermal Shipping Label PDF (288 x 432 pt)
+    label_pdf = SimplePDFBuilder(width=288, height=432)
+    label_pdf.rect(10, 10, 268, 412, stroke_rgb=(0.1, 0.1, 0.1), line_width=1.4)
+    label_pdf.rect(10, 362, 268, 60, fill_rgb=(0.10, 0.12, 0.16))
+    label_pdf.text(20, 398, f"{order['shipping_carrier'].upper()} - {order['shipping_service'][:28]}",
+                   size=11, bold=True, rgb=(1, 1, 1))
+    label_pdf.text(20, 376, f"Via {order['shipping_provider']} | Wt: {item['weight_lbs']:.1f} lb | "
+                            f"{item['length_in']:.0f}x{item['width_in']:.0f}x{item['height_in']:.0f}\"",
+                   size=8, rgb=(0.86, 0.90, 0.96))
+
+    label_pdf.text(20, 342, "SHIP FROM:", size=7, bold=True, rgb=(0.35, 0.35, 0.40))
+    label_pdf.text(20, 329, item.get("seller_name", "ToneVault Used Gear"), size=9, bold=True)
+    label_pdf.text(20, 317, f"Nashville, TN {item.get('origin_zip', '37203')}", size=9)
+    label_pdf.line(16, 305, 272, 305, width=0.8)
+
+    label_pdf.text(20, 288, "SHIP TO:", size=8, bold=True, rgb=(0.35, 0.35, 0.40))
+    label_pdf.text(20, 270, order["buyer_name"], size=12, bold=True)
+    label_pdf.text(20, 254, order["ship_street"], size=10)
+    label_pdf.text(20, 238, f"{order['ship_city']}, {order['ship_state']} {order['ship_zip']}", size=11, bold=True)
+    label_pdf.line(16, 222, 272, 222, width=1.2)
+
+    label_pdf.text(20, 204, f"ORDER #: {order['order_number']}", size=9, bold=True)
+    label_pdf.text(20, 190, f"SKU: {item['sku']}  |  CHANNEL: {marketplace_name}", size=8)
+    label_pdf.text(20, 176, f"ITEM: {item['title'][:38]}", size=8)
+
+    label_pdf.rect(18, 52, 252, 108, stroke_rgb=(0.15, 0.15, 0.15), line_width=0.9)
+    label_pdf.text(26, 144, "CARRIER TRACKING #", size=8, bold=True)
+    label_pdf.barcode(26, 76, 236, 58, order["tracking_number"])
+    label_pdf.text(32, 60, order["tracking_number"], size=10, bold=True)
+    label_pdf.text(20, 24, f"Printed {date_str} | Optimized Shipping Rate: ${order['shipping_cost']:.2f}", size=7)
+
+    label_path = order_dir / "shipping_label.pdf"
+    label_path.write_bytes(label_pdf.build())
+
+    # 2. Packing / Shipping Insert PDF (Letter 612 x 792)
+    insert_pdf = SimplePDFBuilder(width=612, height=792)
+    insert_pdf.rect(36, 680, 540, 76, fill_rgb=(0.15, 0.18, 0.28))
+    insert_pdf.text(56, 724, item.get("seller_name", "ToneVault Used Gear"), size=20, bold=True, rgb=(1, 1, 1))
+    insert_pdf.text(56, 700, f"Thank you for your gear purchase via {marketplace_name}!", size=11, rgb=(0.86, 0.90, 1.0))
+
+    insert_pdf.text(40, 646, "PACKING SLIP & INSTRUMENT CARE INSERT", size=14, bold=True)
+    insert_pdf.line(40, 636, 572, 636, width=1.2)
+    insert_pdf.text(40, 612, f"Order Number: {order['order_number']}", size=11, bold=True)
+    insert_pdf.text(330, 612, f"Date: {date_str}", size=11)
+    insert_pdf.text(40, 592, f"Buyer: {order['buyer_name']}", size=11)
+    insert_pdf.text(330, 592, f"Tracking: {order['tracking_number']}", size=10)
+
+    insert_pdf.rect(40, 446, 532, 126, fill_rgb=(0.96, 0.97, 0.99), stroke_rgb=(0.80, 0.83, 0.90))
+    insert_pdf.text(56, 548, "GEAR INCLUDED IN THIS SHIPMENT", size=10, bold=True, rgb=(0.24, 0.29, 0.45))
+    insert_pdf.text(56, 526, item["title"][:68], size=12, bold=True)
+    insert_pdf.text(56, 504, f"Brand / Model: {item['brand']} {item['model']} ({item['year'] or 'Used'})", size=10)
+    insert_pdf.text(56, 486, f"Condition: {item['condition']}   |   Finish: {item['finish_color'] or 'Standard'}", size=10)
+    insert_pdf.text(56, 468, f"Serial Number: {item['serial_number'] or 'N/A'}   |   SKU: {item['sku']}", size=10)
+
+    insert_pdf.rect(40, 290, 532, 134, fill_rgb=(0.98, 0.96, 0.92), stroke_rgb=(0.86, 0.78, 0.62))
+    insert_pdf.text(56, 400, "PRE-PLAYING CHECKLIST & CARE NOTES", size=11, bold=True, rgb=(0.45, 0.28, 0.08))
+    insert_pdf.wrapped_text(56, 376, _category_care_tips(item["category"]), max_chars=74, line_height=16, size=10)
+    insert_pdf.text(56, 310, "Bench Tested Prior to Dispatch: Electronics, controls, hardware & packaging verified.",
+                    size=9, bold=True, rgb=(0.30, 0.30, 0.32))
+
+    insert_pdf.text(40, 240, f"Questions or support? Reply to {item.get('seller_email', 'orders@tonevaultgear.local')}",
+                    size=10)
+    insert_pdf.text(40, 220, "Keep this slip alongside your serial number for insurance and studio inventory records.",
+                    size=9, rgb=(0.40, 0.42, 0.45))
+
+    insert_path = order_dir / "shipping_insert.pdf"
+    insert_path.write_bytes(insert_pdf.build())
+
+    # 3. Itemized Sales Receipt PDF (Letter 612 x 792)
+    fee_bd = order["marketplace_fee_breakdown"]
+    receipt_pdf = SimplePDFBuilder(width=612, height=792)
+    receipt_pdf.rect(36, 690, 540, 66, fill_rgb=(0.20, 0.16, 0.32))
+    receipt_pdf.text(56, 728, "OFFICIAL SALES RECEIPT", size=18, bold=True, rgb=(1, 1, 1))
+    receipt_pdf.text(56, 706, f"{item.get('seller_name', 'ToneVault Used Gear')} | Order {order['order_number']}",
+                     size=10, rgb=(0.88, 0.86, 0.96))
+
+    receipt_pdf.text(40, 660, f"Order Date: {date_str}", size=10)
+    receipt_pdf.text(320, 660, f"Marketplace: {marketplace_name}", size=10, bold=True)
+    receipt_pdf.text(40, 642, f"Buyer: {order['buyer_name']} ({order['buyer_email']})", size=10)
+    receipt_pdf.text(40, 624, f"Ship To: {order['ship_street']}, {order['ship_city']}, {order['ship_state']} {order['ship_zip']}",
+                     size=10)
+    receipt_pdf.line(40, 608, 572, 608)
+
+    receipt_pdf.text(40, 586, "ITEMIZED CHARGES", size=11, bold=True)
+    receipt_pdf.text(40, 562, item["title"][:62], size=10, bold=True)
+    receipt_pdf.text(490, 562, f"${order['sale_price']:,.2f}", size=10, bold=True)
+    receipt_pdf.text(40, 542, f"Buyer Shipping Paid ({order['shipping_carrier']} {order['shipping_service']})", size=10)
+    receipt_pdf.text(490, 542, f"${order['buyer_shipping_paid']:,.2f}", size=10)
+    receipt_pdf.text(40, 522, "Estimated Marketplace Collected Sales Tax (pass-through)", size=10)
+    receipt_pdf.text(490, 522, f"${order['estimated_tax']:,.2f}", size=10)
+
+    total_buyer_paid = order["sale_price"] + order["buyer_shipping_paid"] + order["estimated_tax"]
+    receipt_pdf.line(40, 504, 572, 504)
+    receipt_pdf.text(40, 484, "TOTAL BUYER PAYMENT", size=11, bold=True)
+    receipt_pdf.text(490, 484, f"${total_buyer_paid:,.2f}", size=11, bold=True)
+
+    receipt_pdf.rect(40, 260, 532, 198, fill_rgb=(0.96, 0.96, 0.98), stroke_rgb=(0.82, 0.82, 0.88))
+    receipt_pdf.text(56, 434, "SELLER ACCOUNTING & FEE TRANSPARENCY", size=11, bold=True, rgb=(0.24, 0.20, 0.42))
+    receipt_pdf.text(56, 410, f"Listing Fee:", size=10)
+    receipt_pdf.text(470, 410, f"-${fee_bd.get('listing_fee', 0.0):,.2f}", size=10)
+    receipt_pdf.text(56, 390, f"Marketplace Commission ({marketplace_name}):", size=10)
+    receipt_pdf.text(470, 390, f"-${fee_bd.get('commission_fee', 0.0):,.2f}", size=10)
+    receipt_pdf.text(56, 370, "Payment Processing + Per-Order Fee:", size=10)
+    proc_total = fee_bd.get("processing_fee", 0.0) + fee_bd.get("per_order_fee", 0.0)
+    receipt_pdf.text(470, 370, f"-${proc_total:,.2f}", size=10)
+    receipt_pdf.text(56, 350, f"Optimized Shipping Label ({order['shipping_provider']}):", size=10)
+    receipt_pdf.text(470, 350, f"-${order['shipping_cost']:,.2f}", size=10)
+    receipt_pdf.text(56, 330, "Shipping Savings vs Marketplace Default:", size=9, rgb=(0.08, 0.45, 0.22))
+    receipt_pdf.text(470, 330, f"+${order['shipping_savings_vs_default']:,.2f}", size=9, rgb=(0.08, 0.45, 0.22))
+    receipt_pdf.line(56, 312, 556, 312)
+    receipt_pdf.text(56, 286, "NET SELLER PAYOUT", size=12, bold=True)
+    receipt_pdf.text(465, 286, f"${order['net_payout']:,.2f}", size=12, bold=True)
+
+    receipt_pdf.text(40, 224, f"Tracking Number: {order['tracking_number']}", size=10)
+    receipt_pdf.text(40, 206, f"Serial Number: {item['serial_number'] or 'N/A'} | SKU: {item['sku']}", size=10)
+
+    receipt_path = order_dir / "receipt.pdf"
+    receipt_path.write_bytes(receipt_pdf.build())
+
+    # 4. Email Receipt (.eml MIME multipart + optional SMTP delivery)
+    email_html = render_email_receipt_html(order, item, marketplace_name, date_str)
+    email_text = (
+        f"Receipt for Order {order['order_number']} ({marketplace_name})\n"
+        f"Date: {date_str}\n"
+        f"Buyer: {order['buyer_name']}\n"
+        f"Item: {item['title']} (SKU: {item['sku']}, S/N: {item['serial_number'] or 'N/A'})\n"
+        f"Item Price: ${order['sale_price']:,.2f}\n"
+        f"Shipping ({order['shipping_carrier']} {order['shipping_service']}): ${order['buyer_shipping_paid']:,.2f}\n"
+        f"Estimated Tax: ${order['estimated_tax']:,.2f}\n"
+        f"Total Paid: ${total_buyer_paid:,.2f}\n"
+        f"Tracking Number: {order['tracking_number']}\n\n"
+        f"Seller Net Payout: ${order['net_payout']:,.2f} "
+        f"(Marketplace fees: ${order['marketplace_fee_total']:,.2f}, Label cost: ${order['shipping_cost']:,.2f})\n"
+    )
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Order Receipt {order['order_number']} - {item['title'][:50]}"
+    msg["From"] = item.get("seller_email", "orders@tonevaultgear.local")
+    msg["To"] = order["buyer_email"]
+    msg.set_content(email_text)
+    msg.add_alternative(email_html, subtype="html")
+
+    eml_path = order_dir / "receipt.eml"
+    eml_path.write_bytes(msg.as_bytes())
+
+    return {
+        "label_pdf_path": str(label_path),
+        "insert_pdf_path": str(insert_path),
+        "receipt_pdf_path": str(receipt_path),
+        "email_eml_path": str(eml_path),
+        "email_html": email_html,
+    }
+
+
+def render_email_receipt_html(order: Dict[str, Any], item: Dict[str, Any], marketplace_name: str,
+                              date_str: Optional[str] = None) -> str:
+    """Render clean HTML for the email receipt (used in .eml and browser preview)."""
+    if date_str is None:
+        date_str = dt.datetime.fromtimestamp(order["created_at"]).strftime("%Y-%m-%d %H:%M")
+    total_paid = order["sale_price"] + order["buyer_shipping_paid"] + order["estimated_tax"]
+    return f"""<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:24px;background:#F5F3FA;font-family:Roboto,Arial,sans-serif;color:#1D1B20;">
+  <div style="max-width:600px;margin:0 auto;background:#FFFFFF;border-radius:16px;overflow:hidden;border:1px solid #E6E0E9;">
+    <div style="background:#4F378B;color:#FFFFFF;padding:24px 28px;">
+      <div style="font-size:12px;letter-spacing:0.8px;text-transform:uppercase;opacity:0.85;">{html.escape(marketplace_name)} Order Confirmation</div>
+      <h1 style="margin:6px 0 0;font-size:22px;font-weight:600;">Receipt #{html.escape(order['order_number'])}</h1>
+    </div>
+    <div style="padding:24px 28px;">
+      <p style="margin-top:0;">Hi {html.escape(order['buyer_name'])},</p>
+      <p>Thank you for purchasing from <strong>{html.escape(item.get('seller_name', 'ToneVault Used Gear'))}</strong>. Your gear is packed and your shipping label has been generated.</p>
+      <div style="background:#F7F2FA;border-radius:12px;padding:16px;margin:18px 0;">
+        <div style="font-weight:600;font-size:15px;">{html.escape(item['title'])}</div>
+        <div style="font-size:13px;color:#49454F;margin-top:4px;">
+          Condition: {html.escape(item['condition'])} &bull; Serial: {html.escape(item['serial_number'] or 'N/A')} &bull; SKU: {html.escape(item['sku'])}
+        </div>
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:14px;">
+        <tr><td style="padding:6px 0;color:#49454F;">Item Price</td><td style="text-align:right;">${order['sale_price']:,.2f}</td></tr>
+        <tr><td style="padding:6px 0;color:#49454F;">Shipping ({html.escape(order['shipping_carrier'])} {html.escape(order['shipping_service'])})</td><td style="text-align:right;">${order['buyer_shipping_paid']:,.2f}</td></tr>
+        <tr><td style="padding:6px 0;color:#49454F;">Estimated Sales Tax</td><td style="text-align:right;">${order['estimated_tax']:,.2f}</td></tr>
+        <tr style="border-top:1px solid #CAC4D0;font-weight:700;"><td style="padding:10px 0;">Total Paid</td><td style="text-align:right;">${total_paid:,.2f}</td></tr>
+      </table>
+      <div style="margin-top:18px;padding:14px;border:1px solid #CAC4D0;border-radius:12px;font-size:13px;">
+        <strong>Tracking Number:</strong> {html.escape(order['tracking_number'])}<br>
+        <strong>Ship To:</strong> {html.escape(order['ship_street'])}, {html.escape(order['ship_city'])}, {html.escape(order['ship_state'])} {html.escape(order['ship_zip'])}<br>
+        <strong>Order Date:</strong> {html.escape(date_str)}
+      </div>
+    </div>
+  </div>
+</body>
+</html>"""
+
+
+def render_printable_html(kind: str, order: Dict[str, Any], item: Dict[str, Any], marketplace_name: str) -> str:
+    """Render printable browser HTML for label, packing insert, or receipt."""
+    date_str = dt.datetime.fromtimestamp(order["created_at"]).strftime("%Y-%m-%d %H:%M")
+    if kind == "email":
+        return render_email_receipt_html(order, item, marketplace_name, date_str)
+    if kind == "label":
+        bars = "".join(
+            f'<span style="display:inline-block;height:56px;width:{2 if int(h,16)%2 else 4}px;background:#111;margin-right:2px;"></span>'
+            for h in hashlib.sha256(order["tracking_number"].encode()).hexdigest()[:36]
+        )
+        return f"""<!DOCTYPE html><html><head><title>Label {html.escape(order['order_number'])}</title>
+<style>body{{font-family:Roboto,Arial,sans-serif;padding:20px;background:#f4f4f6}}.label{{width:4in;min-height:6in;background:#fff;border:2px solid #111;padding:16px;box-sizing:border-box}}@media print{{body{{padding:0;background:#fff}}.no-print{{display:none}}}}</style>
+</head><body><button class="no-print" onclick="window.print()" style="margin-bottom:12px;padding:8px 16px;">Print 4x6 Label</button>
+<div class="label"><div style="background:#111;color:#fff;padding:10px;font-weight:700">{html.escape(order['shipping_carrier'])} - {html.escape(order['shipping_service'])}</div>
+<p style="font-size:12px"><strong>FROM:</strong> {html.escape(item.get('seller_name','ToneVault Used Gear'))}, Nashville TN {html.escape(item.get('origin_zip','37203'))}</p><hr>
+<p style="font-size:16px"><strong>SHIP TO:</strong><br>{html.escape(order['buyer_name'])}<br>{html.escape(order['ship_street'])}<br>{html.escape(order['ship_city'])}, {html.escape(order['ship_state'])} {html.escape(order['ship_zip'])}</p><hr>
+<p style="font-size:12px">Order: {html.escape(order['order_number'])} | SKU: {html.escape(item['sku'])} | Wt: {item['weight_lbs']} lbs</p>
+<div style="border:1px solid #222;padding:12px;text-align:center;margin-top:20px"><div style="font-size:11px;font-weight:700;margin-bottom:6px">TRACKING #</div>{bars}<div style="font-family:monospace;font-weight:700;margin-top:6px">{html.escape(order['tracking_number'])}</div></div>
+</div></body></html>"""
+    if kind == "insert":
+        return f"""<!DOCTYPE html><html><head><title>Packing Insert {html.escape(order['order_number'])}</title>
+<style>body{{font-family:Roboto,Arial,sans-serif;max-width:720px;margin:24px auto;padding:24px;border:1px solid #ddd}}@media print{{.no-print{{display:none}}}}</style>
+</head><body><button class="no-print" onclick="window.print()" style="margin-bottom:12px;padding:8px 16px;">Print Packing Insert</button>
+<h1>{html.escape(item.get('seller_name','ToneVault Used Gear'))}</h1>
+<p>Order <strong>{html.escape(order['order_number'])}</strong> via {html.escape(marketplace_name)} &bull; {html.escape(date_str)}</p><hr>
+<h2>{html.escape(item['title'])}</h2>
+<p>Condition: <strong>{html.escape(item['condition'])}</strong> &bull; Serial #: <strong>{html.escape(item['serial_number'] or 'N/A')}</strong></p>
+<div style="background:#fdf6ea;border:1px solid #e0c9a6;padding:16px;border-radius:8px;margin-top:16px">
+<strong>Gear Care & Acclimation Note:</strong><br>{html.escape(_category_care_tips(item['category']))}</div></body></html>"""
+    # receipt
+    return render_email_receipt_html(order, item, marketplace_name, date_str)
+
+
+def try_send_smtp_email(eml_path: str) -> Dict[str, Any]:
+    """Send stored .eml via SMTP if SMTP_HOST is configured; otherwise report local EML ready."""
+    host = os.environ.get("SMTP_HOST", "").strip()
+    if not host:
+        return {
+            "sent": False,
+            "mode": "eml_saved_locally",
+            "message": "SMTP_HOST not configured; MIME email receipt saved to disk and ready for preview/download.",
+        }
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    user = os.environ.get("SMTP_USER", "").strip()
+    password = os.environ.get("SMTP_PASS", "").strip()
+    raw = Path(eml_path).read_bytes()
+    with smtplib.SMTP(host, port, timeout=10) as server:
+        server.starttls()
+        if user and password:
+            server.login(user, password)
+        server.sendmail(user or "orders@tonevaultgear.local", [], raw)
+    return {"sent": True, "mode": "smtp", "message": f"Dispatched via {host}:{port}"}

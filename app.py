@@ -1,0 +1,791 @@
+"""Main web server, REST API, and background Paxos TTL sweeper & attribute poller."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import threading
+import time
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Optional
+from urllib.parse import parse_qs, urlparse
+
+from db import get_connection, init_db, log_sync_event, row_to_dict
+from inventory_ops import bulk_update_items, commit_marketplace_import, delete_inventory, preview_marketplace_import
+from live_sync import poll_live_marketplace_orders
+from marketplace_auth import (
+    MarketplaceAuthError,
+    build_oauth_authorize_url,
+    clear_marketplace_credentials,
+    exchange_oauth_code,
+    get_auth_status_for_marketplace,
+    save_and_verify_credentials,
+)
+from marketplaces import (
+    build_marketplace_listing_url,
+    calculate_marketplace_fees,
+    get_marketplace_fee_disclosure,
+    poll_marketplaces_for_attribute_changes,
+    simulate_external_marketplace_edit,
+    sync_item_across_enabled_marketplaces,
+    toggle_marketplace,
+    update_item_attributes,
+)
+from materials import generate_order_materials, render_printable_html, try_send_smtp_email
+from offers_engine import (
+    dispatch_offer_or_price_drop,
+    evaluate_gross_sales_recommendations,
+    refresh_ebay_eligible_offers,
+    update_listing_engagement,
+)
+from paxos_consensus import (
+    CART_GRACE_PERIOD_SECONDS,
+    InsufficientInventoryError,
+    ReservationStateError,
+    commit_sale_consensus,
+    expire_stale_cart_reservations,
+    fast_forward_reservation,
+    get_paxos_status,
+    reserve_cart_item,
+    release_cart_reservation,
+)
+from pricing import CircularPricingError, resolve_all_marketplace_prices, update_marketplace_pricing_rule
+from shipping_optimizer import compare_shipping_options
+
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Assemble full hydrated state for the Material Design 3 frontend."""
+    conn = get_connection(db_path)
+    mps = [row_to_dict(r) for r in conn.execute("SELECT * FROM marketplaces ORDER BY is_primary DESC, name ASC").fetchall()]
+    for mp in mps:
+        mp["config"] = json.loads(mp.pop("config_json") or "{}")
+        mp["disclosure"] = get_marketplace_fee_disclosure(mp["id"], db_path=db_path)
+        mp["auth"] = get_auth_status_for_marketplace(mp["id"], db_path=db_path)
+
+    items = [row_to_dict(r) for r in conn.execute("SELECT * FROM items ORDER BY updated_at DESC").fetchall()]
+    mp_by_id = {m["id"]: m for m in mps}
+
+    for item in items:
+        item["available_quantity"] = max(
+            0, int(item["total_quantity"]) - int(item["reserved_quantity"]) - int(item["sold_quantity"])
+        )
+        resolved = resolve_all_marketplace_prices(item["id"], db_path=db_path)
+        listings_rows = conn.execute(
+            "SELECT * FROM item_marketplace_listings WHERE item_id = ?",
+            (item["id"],),
+        ).fetchall()
+        listings_map = {r["marketplace_id"]: row_to_dict(r) for r in listings_rows}
+        channels = []
+        for mp in mps:
+            mp_id = mp["id"]
+            lst = listings_map.get(mp_id)
+            price = resolved.get(mp_id, float(item["base_price"]))
+            fee_calc = calculate_marketplace_fees(
+                mp,
+                item_price=price,
+                shipping_charged_to_buyer=0.0,
+                category=item["category"],
+            )
+            channels.append(
+                {
+                    "marketplace_id": mp_id,
+                    "marketplace_name": mp["name"],
+                    "domain": mp["domain"],
+                    "enabled": bool(mp["enabled"]),
+                    "status": lst["status"] if lst else ("pending_sync" if mp["enabled"] else "channel_disabled"),
+                    "external_listing_id": lst["external_listing_id"] if lst else None,
+                    "pricing_mode": lst["pricing_mode"] if lst else "match_base",
+                    "custom_price": lst["custom_price"] if lst else None,
+                    "ref_marketplace_id": lst["ref_marketplace_id"] if lst else None,
+                    "percent_of_ref": lst["percent_of_ref"] if lst else 100.0,
+                    "resolved_price": price,
+                    "synced_quantity": lst["synced_quantity"] if lst else 0,
+                    "synced_attribute_revision": lst["synced_attribute_revision"] if lst else 0,
+                    "last_fencing_token": lst["last_fencing_token"] if lst else 0,
+                    "listing_url": (
+                        lst.get("listing_url") or build_marketplace_listing_url(mp_id, lst.get("external_listing_id") or "")
+                    )
+                    if (lst and lst["status"] != "channel_disabled")
+                    else "",
+                    "watchers_count": int(lst.get("watchers_count") or 0) if lst else 0,
+                    "views_count": int(lst.get("views_count") or 0) if lst else 0,
+                    "ebay_eligible_buyers": int(lst.get("ebay_eligible_buyers") or 0) if lst else 0,
+                    "auto_offer_pct": float(lst.get("auto_offer_pct") or 0.0) if lst else 0.0,
+                    "estimated_fees": fee_calc,
+                }
+            )
+        item["channels"] = channels
+        item["shipping_preview"] = compare_shipping_options(
+            weight_lbs=float(item["weight_lbs"]),
+            length_in=float(item["length_in"]),
+            width_in=float(item["width_in"]),
+            height_in=float(item["height_in"]),
+            origin_zip=item["origin_zip"],
+            dest_zip="90210",
+            marketplace_id="reverb",
+            declared_value=float(item["base_price"]),
+        )
+
+    paxos = get_paxos_status(db_path=db_path)
+    events = [
+        row_to_dict(r)
+        for r in conn.execute("SELECT * FROM sync_events ORDER BY id DESC LIMIT 40").fetchall()
+    ]
+    for ev in events:
+        ev["details"] = json.loads(ev.pop("details_json") or "{}")
+
+    orders = [
+        row_to_dict(r)
+        for r in conn.execute(
+            """
+            SELECT o.*,
+                   COALESCE(i.title, o.item_title_snapshot, '(Deleted Item)') AS item_title,
+                   COALESCE(i.sku, o.item_sku_snapshot, 'DELETED') AS item_sku,
+                   m.name AS marketplace_name
+            FROM orders o
+            LEFT JOIN items i ON i.id = o.item_id
+            JOIN marketplaces m ON m.id = o.marketplace_id
+            ORDER BY o.created_at DESC
+            """
+        ).fetchall()
+    ]
+    for o in orders:
+        o["marketplace_fee_breakdown"] = json.loads(o.pop("marketplace_fee_breakdown_json") or "{}")
+
+    offer_recs = evaluate_gross_sales_recommendations(db_path=db_path)
+    offer_campaigns = [
+        row_to_dict(r)
+        for r in conn.execute(
+            """
+            SELECT oc.*, i.sku, i.title, m.name AS marketplace_name
+            FROM offer_campaigns oc
+            JOIN items i ON i.id = oc.item_id
+            JOIN marketplaces m ON m.id = oc.marketplace_id
+            ORDER BY oc.created_at DESC LIMIT 30
+            """
+        ).fetchall()
+    ]
+
+    return {
+        "server_time": time.time(),
+        "cart_grace_period_seconds": CART_GRACE_PERIOD_SECONDS,
+        "marketplaces": mps,
+        "items": items,
+        "paxos": paxos,
+        "sync_events": events,
+        "orders": orders,
+        "offer_recommendations": offer_recs,
+        "offer_campaigns": offer_campaigns,
+    }
+
+
+def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Insert a new musical gear item and sync to any currently enabled marketplaces."""
+    conn = get_connection(db_path)
+    now = time.time()
+    item_id = f"item-{uuid.uuid4().hex[:10]}"
+    sku = (payload.get("sku") or f"GEAR-{uuid.uuid4().hex[:6].upper()}").strip()
+    title = (payload.get("title") or "").strip()
+    if not title:
+        raise ValueError("Item title is required.")
+    base_price = float(payload.get("base_price") or 0)
+    if base_price <= 0:
+        raise ValueError("base_price must be > 0.")
+    total_qty = int(payload.get("total_quantity") or 1)
+    if total_qty < 1:
+        raise ValueError("total_quantity must be >= 1.")
+
+    conn.execute(
+        """
+        INSERT INTO items (
+            id, sku, title, description, brand, model, category, condition,
+            year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
+            base_price, total_quantity, reserved_quantity, sold_quantity,
+            attribute_revision, origin_zip, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)
+        """,
+        (
+            item_id,
+            sku,
+            title,
+            payload.get("description") or f"Used {title} in verified working condition.",
+            payload.get("brand") or "Custom",
+            payload.get("model") or "Standard",
+            payload.get("category") or "Electric Guitars",
+            payload.get("condition") or "Very Good",
+            str(payload.get("year") or ""),
+            payload.get("finish_color") or "",
+            payload.get("serial_number") or "",
+            float(payload.get("weight_lbs") or 10.0),
+            float(payload.get("length_in") or 44.0),
+            float(payload.get("width_in") or 17.0),
+            float(payload.get("height_in") or 6.0),
+            base_price,
+            total_qty,
+            payload.get("origin_zip") or "37203",
+            now,
+            now,
+        ),
+    )
+    sync_item_across_enabled_marketplaces(item_id, reason="item_created", db_path=db_path)
+    log_sync_event("item_created", f"Created {sku}: {title}", item_id=item_id, db_path=db_path)
+    return row_to_dict(conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone())
+
+
+def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] = None,
+                               materials_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Execute sale via Paxos consensus, optimize shipping, and generate PDFs + email receipt."""
+    conn = get_connection(db_path)
+    item_id = payload["item_id"]
+    marketplace_id = payload["marketplace_id"]
+    reservation_id = payload.get("reservation_id")
+
+    item_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    mp_row = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
+    if not item_row or not mp_row:
+        raise ValueError("Valid item_id and marketplace_id are required.")
+    item = row_to_dict(item_row)
+    mp = row_to_dict(mp_row)
+
+    # Atomic Paxos sale commit BEFORE creating order/labels
+    commit_sale_consensus(
+        item_id=item_id,
+        marketplace_id=marketplace_id,
+        quantity=1,
+        reservation_id=reservation_id,
+        db_path=db_path,
+    )
+
+    prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
+    sale_price = float(payload.get("sale_price") or prices.get(marketplace_id, item["base_price"]))
+    ship_zip = str(payload.get("ship_zip") or "90210").strip()
+
+    ship_opt = compare_shipping_options(
+        weight_lbs=float(item["weight_lbs"]),
+        length_in=float(item["length_in"]),
+        width_in=float(item["width_in"]),
+        height_in=float(item["height_in"]),
+        origin_zip=item["origin_zip"],
+        dest_zip=ship_zip,
+        marketplace_id=marketplace_id,
+        declared_value=sale_price,
+    )
+    best_ship = ship_opt["recommended"]
+    buyer_shipping_paid = float(
+        payload.get("buyer_shipping_paid")
+        if payload.get("buyer_shipping_paid") is not None
+        else (0.0 if marketplace_id == "offerup" else best_ship["cost"])
+    )
+
+    fee_calc = calculate_marketplace_fees(
+        mp,
+        item_price=sale_price,
+        shipping_charged_to_buyer=buyer_shipping_paid,
+        category=item["category"],
+        payout_mode=payload.get("payout_mode") or mp["payout_mode"],
+    )
+
+    order_id = f"ord-{uuid.uuid4().hex[:10]}"
+    order_number = f"TV-{int(time.time()) % 1000000:06d}-{uuid.uuid4().hex[:4].upper()}"
+    tracking_seed = hashlib.sha1(order_number.encode()).hexdigest()[:14].upper()
+    prefix = "1Z999AA1" if best_ship["carrier"] == "UPS" else ("94001118" if best_ship["carrier"] == "USPS" else "7890")
+    tracking_number = f"{prefix}{tracking_seed[:12]}"
+
+    net_payout = round(sale_price + buyer_shipping_paid - fee_calc["total_fees"] - best_ship["cost"], 2)
+    now = time.time()
+
+    order_dict = {
+        "id": order_id,
+        "order_number": order_number,
+        "item_id": item_id,
+        "marketplace_id": marketplace_id,
+        "buyer_name": payload.get("buyer_name") or "Alex Mercer",
+        "buyer_email": payload.get("buyer_email") or "buyer@example.com",
+        "ship_street": payload.get("ship_street") or "742 Sunset Blvd",
+        "ship_city": payload.get("ship_city") or "Los Angeles",
+        "ship_state": payload.get("ship_state") or "CA",
+        "ship_zip": ship_zip,
+        "sale_price": round(sale_price, 2),
+        "buyer_shipping_paid": round(buyer_shipping_paid, 2),
+        "estimated_tax": fee_calc["estimated_tax"],
+        "marketplace_fee_total": fee_calc["total_fees"],
+        "marketplace_fee_breakdown": fee_calc,
+        "shipping_carrier": best_ship["carrier"],
+        "shipping_service": best_ship["service"],
+        "shipping_provider": best_ship["provider"],
+        "shipping_cost": best_ship["cost"],
+        "shipping_savings_vs_default": max(0.0, ship_opt["savings_vs_marketplace_default"]),
+        "tracking_number": tracking_number,
+        "net_payout": net_payout,
+        "created_at": now,
+    }
+
+    mats = generate_order_materials(order_dict, item, mp["name"], base_dir=materials_dir)
+    smtp_res = try_send_smtp_email(mats["email_eml_path"])
+
+    conn.execute(
+        """
+        INSERT INTO orders (
+            id, order_number, item_id, item_title_snapshot, item_sku_snapshot, item_snapshot_json,
+            marketplace_id, buyer_name, buyer_email,
+            ship_street, ship_city, ship_state, ship_zip,
+            sale_price, buyer_shipping_paid, estimated_tax,
+            marketplace_fee_total, marketplace_fee_breakdown_json,
+            shipping_carrier, shipping_service, shipping_provider, shipping_cost,
+            shipping_savings_vs_default, tracking_number, net_payout,
+            label_pdf_path, insert_pdf_path, receipt_pdf_path, email_eml_path, email_sent, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            order_id,
+            order_number,
+            item_id,
+            item["title"],
+            item["sku"],
+            json.dumps(item),
+            marketplace_id,
+            order_dict["buyer_name"],
+            order_dict["buyer_email"],
+            order_dict["ship_street"],
+            order_dict["ship_city"],
+            order_dict["ship_state"],
+            order_dict["ship_zip"],
+            order_dict["sale_price"],
+            order_dict["buyer_shipping_paid"],
+            order_dict["estimated_tax"],
+            order_dict["marketplace_fee_total"],
+            json.dumps(fee_calc),
+            order_dict["shipping_carrier"],
+            order_dict["shipping_service"],
+            order_dict["shipping_provider"],
+            order_dict["shipping_cost"],
+            order_dict["shipping_savings_vs_default"],
+            tracking_number,
+            net_payout,
+            mats["label_pdf_path"],
+            mats["insert_pdf_path"],
+            mats["receipt_pdf_path"],
+            mats["email_eml_path"],
+            1 if smtp_res["sent"] else 0,
+            now,
+        ),
+    )
+
+    log_sync_event(
+        "order_fulfilled",
+        (
+            f"Order {order_number} sold on {mp['name']} (${sale_price:.2f}). "
+            f"Best shipping: {best_ship['provider']} {best_ship['service']} (${best_ship['cost']:.2f}, "
+            f"saved ${order_dict['shipping_savings_vs_default']:.2f} vs default). Generated label/insert/receipt/email."
+        ),
+        item_id=item_id,
+        marketplace_id=marketplace_id,
+        details={"order_number": order_number, "net_payout": net_payout, "email_mode": smtp_res["mode"]},
+        db_path=db_path,
+    )
+
+    saved = row_to_dict(conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
+    saved["marketplace_fee_breakdown"] = fee_calc
+    saved["shipping_comparison"] = ship_opt
+    saved["email_status"] = smtp_res
+    saved["email_html"] = mats["email_html"]
+    return saved
+
+
+class CrosslistRequestHandler(BaseHTTPRequestHandler):
+    """REST + static file HTTP handler."""
+
+    server_version = "ToneVaultCrosslist/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Suppress noisy access logs during normal operation
+        pass
+
+    def _send_json(self, status: int, payload: Any) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_bytes(self, status: int, content_type: str, data: bytes, filename: Optional[str] = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        if filename:
+            self.send_header("Content-Disposition", f'inline; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        try:
+            if path == "/api/state":
+                return self._send_json(HTTPStatus.OK, build_dashboard_state())
+
+            m = re.fullmatch(r"/api/oauth/([^/]+)/callback", path)
+            if m:
+                code = qs.get("code", [""])[0]
+                state_tok = qs.get("state", [""])[0]
+                err = qs.get("error", [""])[0]
+                if err:
+                    html_err = f"<html><body style='font-family:sans-serif;padding:24px'><h2>OAuth Cancelled/Failed: {err}</h2><p>You can close this window.</p></body></html>"
+                    return self._send_bytes(HTTPStatus.BAD_REQUEST, "text/html; charset=utf-8", html_err.encode("utf-8"))
+                auth_res = exchange_oauth_code(state_tok, code)
+                html_ok = (
+                    "<html><body style='font-family:Roboto,sans-serif;padding:32px;background:#fdf7ff;color:#1d1b20'>"
+                    f"<h2>Authenticated {auth_res['marketplace_id']}!</h2>"
+                    f"<p>Signed in as <strong>{auth_res['account_label']}</strong>.</p>"
+                    "<script>if(window.opener){window.opener.postMessage({type:'oauth_complete'},'*');window.close();}</script>"
+                    "<p><a href='/'>Return to ToneVault Crosslist</a></p></body></html>"
+                )
+                return self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_ok.encode("utf-8"))
+
+            m = re.fullmatch(r"/api/marketplaces/([^/]+)/disclosure", path)
+            if m:
+                mp_id = m.group(1)
+                price = float(qs.get("price", ["500"])[0])
+                shipping = float(qs.get("shipping", ["35"])[0])
+                category = qs.get("category", ["Electric Guitars"])[0]
+                return self._send_json(
+                    HTTPStatus.OK,
+                    get_marketplace_fee_disclosure(mp_id, sample_price=price, sample_shipping=shipping, category=category),
+                )
+
+            m = re.fullmatch(r"/api/orders/([^/]+)/materials/(label|insert|receipt|email)\.(pdf|html|eml)", path)
+            if m:
+                order_id, kind, ext = m.group(1), m.group(2), m.group(3)
+                conn = get_connection()
+                ord_row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+                if not ord_row:
+                    return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Order not found"})
+                order = row_to_dict(ord_row)
+                order["marketplace_fee_breakdown"] = json.loads(order.pop("marketplace_fee_breakdown_json") or "{}")
+                item_row = conn.execute("SELECT * FROM items WHERE id = ?", (order["item_id"],)).fetchone() if order.get("item_id") else None
+                item = row_to_dict(item_row) if item_row else json.loads(order.get("item_snapshot_json") or "{}")
+                if not item:
+                    item = {
+                        "title": order.get("item_title_snapshot") or "Musical Gear",
+                        "sku": order.get("item_sku_snapshot") or "DELETED",
+                        "condition": "Used",
+                        "category": "Electric Guitars",
+                        "serial_number": "N/A",
+                        "weight_lbs": 10.0,
+                    }
+                mp = row_to_dict(conn.execute("SELECT * FROM marketplaces WHERE id = ?", (order["marketplace_id"],)).fetchone())
+
+                if ext == "pdf" and kind in ("label", "insert", "receipt"):
+                    pdf_path = Path(order[f"{kind}_pdf_path"])
+                    return self._send_bytes(
+                        HTTPStatus.OK,
+                        "application/pdf",
+                        pdf_path.read_bytes(),
+                        filename=f"{order['order_number']}_{kind}.pdf",
+                    )
+                if ext == "eml" and kind == "email":
+                    eml_path = Path(order["email_eml_path"])
+                    return self._send_bytes(
+                        HTTPStatus.OK,
+                        "message/rfc822",
+                        eml_path.read_bytes(),
+                        filename=f"{order['order_number']}_receipt.eml",
+                    )
+                if ext == "html":
+                    html_doc = render_printable_html(kind, order, item, mp["name"])
+                    return self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_doc.encode("utf-8"))
+
+            if path == "/favicon.ico":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.end_headers()
+                return
+
+            # Static files
+            rel = "index.html" if path == "/" else path.lstrip("/")
+            target = (STATIC_DIR / rel).resolve()
+            if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            ctype, _ = mimetypes.guess_type(str(target))
+            return self._send_bytes(HTTPStatus.OK, ctype or "application/octet-stream", target.read_bytes())
+
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        try:
+            body = self._read_json()
+
+            m = re.fullmatch(r"/api/marketplaces/([^/]+)/toggle", path)
+            if m:
+                mp_id = m.group(1)
+                res = toggle_marketplace(
+                    mp_id,
+                    enabled=bool(body.get("enabled")),
+                    accepted_fee_disclosure=bool(body.get("accepted_fee_disclosure", False)),
+                    payout_mode=body.get("payout_mode"),
+                )
+                return self._send_json(HTTPStatus.OK, {"marketplace": res, "state": build_dashboard_state()})
+
+            if path == "/api/items":
+                item = create_item_record(body)
+                return self._send_json(HTTPStatus.CREATED, {"item": item, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/marketplaces/([^/]+)/auth", path)
+            if m:
+                auth_res = save_and_verify_credentials(m.group(1), body)
+                return self._send_json(HTTPStatus.OK, {"auth": auth_res, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/oauth/([^/]+)/start", path)
+            if m:
+                mp_id = m.group(1)
+                host_hdr = self.headers.get("Host") or "127.0.0.1:8765"
+                default_cb = f"http://{host_hdr}/api/oauth/{mp_id}/callback"
+                url = build_oauth_authorize_url(
+                    marketplace_id=mp_id,
+                    client_id=body["client_id"],
+                    client_secret=body.get("client_secret", ""),
+                    redirect_uri=body.get("redirect_uri") or default_cb,
+                    use_sandbox=bool(body.get("use_sandbox", False)),
+                )
+                return self._send_json(HTTPStatus.OK, {"authorize_url": url})
+
+            if path == "/api/import/preview":
+                preview = preview_marketplace_import(
+                    marketplace_id=body["marketplace_id"],
+                    custom_listings=body.get("custom_listings"),
+                    raw_export_text=body.get("raw_export_text"),
+                )
+                return self._send_json(HTTPStatus.OK, preview)
+
+            if path == "/api/import/commit":
+                res = commit_marketplace_import(
+                    marketplace_id=body["marketplace_id"],
+                    decisions=body.get("decisions", []),
+                )
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
+            if path == "/api/inventory/delete":
+                res = delete_inventory(
+                    scope=body["scope"],
+                    sku=body.get("sku"),
+                    skus=body.get("skus"),
+                    category=body.get("category"),
+                    confirm_acknowledged=bool(body.get("confirm_acknowledged", False)),
+                    confirm_phrase=str(body.get("confirm_phrase") or ""),
+                )
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
+            if path == "/api/inventory/bulk-edit":
+                res = bulk_update_items(
+                    item_ids=body.get("item_ids", []),
+                    updates=body.get("updates", {}),
+                )
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/items/([^/]+)/simulate-external-edit", path)
+            if m:
+                item_id = m.group(1)
+                res = simulate_external_marketplace_edit(
+                    item_id=item_id,
+                    marketplace_id=body["marketplace_id"],
+                    updates=body.get("updates", {}),
+                )
+                polled = []
+                if body.get("poll_immediately", True):
+                    polled = poll_marketplaces_for_attribute_changes()
+                return self._send_json(HTTPStatus.OK, {"queued": res, "polled": polled, "state": build_dashboard_state()})
+
+            if path == "/api/poller/run":
+                detected = poll_marketplaces_for_attribute_changes()
+                expired = expire_stale_cart_reservations()
+                live_orders = poll_live_marketplace_orders()
+                ebay_offers = refresh_ebay_eligible_offers()
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "attribute_changes": detected,
+                        "expired_holds": expired,
+                        "live_orders": live_orders,
+                        "ebay_offers": ebay_offers,
+                        "state": build_dashboard_state(),
+                    },
+                )
+
+            if path == "/api/offers/dispatch":
+                res = dispatch_offer_or_price_drop(
+                    item_id=body["item_id"],
+                    marketplace_id=body["marketplace_id"],
+                    action_type=body["action_type"],
+                    discount_pct=float(body["discount_pct"]) if body.get("discount_pct") not in (None, "") else None,
+                    new_price=float(body["new_price"]) if body.get("new_price") not in (None, "") else None,
+                    message=str(body.get("message") or "Thanks for watching! Here is a special offer on this gear."),
+                )
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
+            if path == "/api/offers/engagement":
+                res = update_listing_engagement(
+                    item_id=body["item_id"],
+                    marketplace_id=body["marketplace_id"],
+                    watchers_count=body.get("watchers_count"),
+                    views_count=body.get("views_count"),
+                    ebay_eligible_buyers=body.get("ebay_eligible_buyers"),
+                    days_listed_override=body.get("days_listed_override"),
+                    hours_since_price_change_override=body.get("hours_since_price_change_override"),
+                )
+                return self._send_json(HTTPStatus.OK, {"listing": res, "state": build_dashboard_state()})
+
+            if path == "/api/inventory/cart-hold":
+                res = reserve_cart_item(
+                    item_id=body["item_id"],
+                    marketplace_id=body["marketplace_id"],
+                    buyer_session=body.get("buyer_session") or f"session-{uuid.uuid4().hex[:6]}",
+                    quantity=int(body.get("quantity") or 1),
+                    grace_seconds=int(body.get("grace_seconds") or CART_GRACE_PERIOD_SECONDS),
+                )
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/inventory/cart-hold/([^/]+)/release", path)
+            if m:
+                res = release_cart_reservation(m.group(1), reason="released")
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/inventory/cart-hold/([^/]+)/fast-forward", path)
+            if m:
+                res = fast_forward_reservation(m.group(1), seconds=int(body.get("seconds") or 3600))
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
+            if path == "/api/shipping/compare":
+                res = compare_shipping_options(
+                    weight_lbs=float(body.get("weight_lbs", 10.0)),
+                    length_in=float(body.get("length_in", 44.0)),
+                    width_in=float(body.get("width_in", 17.0)),
+                    height_in=float(body.get("height_in", 6.0)),
+                    origin_zip=str(body.get("origin_zip", "37203")),
+                    dest_zip=str(body.get("dest_zip", "90210")),
+                    marketplace_id=str(body.get("marketplace_id", "reverb")),
+                    declared_value=float(body.get("declared_value", 500.0)),
+                )
+                return self._send_json(HTTPStatus.OK, res)
+
+            if path == "/api/orders":
+                order = create_order_and_materials(body)
+                return self._send_json(HTTPStatus.CREATED, {"order": order, "state": build_dashboard_state()})
+
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
+
+        except MarketplaceAuthError as exc:
+            return self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc)})
+        except PermissionError as exc:
+            return self._send_json(HTTPStatus.PRECONDITION_REQUIRED, {"error": str(exc)})
+        except (InsufficientInventoryError, ReservationStateError) as exc:
+            return self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+        except (ValueError, CircularPricingError, KeyError) as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        m = re.fullmatch(r"/api/marketplaces/([^/]+)/auth", parsed.path)
+        if not m:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
+        clear_marketplace_credentials(m.group(1))
+        return self._send_json(HTTPStatus.OK, {"cleared": True, "state": build_dashboard_state()})
+
+    def do_PATCH(self) -> None:
+        parsed = urlparse(self.path)
+        m = re.fullmatch(r"/api/items/([^/]+)", parsed.path)
+        if not m:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
+        try:
+            body = self._read_json()
+            updated = update_item_attributes(m.group(1), body, source="app")
+            return self._send_json(HTTPStatus.OK, {"item": updated, "state": build_dashboard_state()})
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+    def do_PUT(self) -> None:
+        parsed = urlparse(self.path)
+        m = re.fullmatch(r"/api/items/([^/]+)/pricing/([^/]+)", parsed.path)
+        if not m:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
+        try:
+            body = self._read_json()
+            res = update_marketplace_pricing_rule(
+                item_id=m.group(1),
+                marketplace_id=m.group(2),
+                pricing_mode=body["pricing_mode"],
+                custom_price=float(body["custom_price"]) if body.get("custom_price") not in (None, "") else None,
+                ref_marketplace_id=body.get("ref_marketplace_id"),
+                percent_of_ref=float(body["percent_of_ref"]) if body.get("percent_of_ref") not in (None, "") else None,
+            )
+            return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+        except (ValueError, CircularPricingError, KeyError) as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+
+def start_background_workers(stop_event: threading.Event) -> threading.Thread:
+    """Run periodic 60-min cart lease expiration and marketplace attribute polling."""
+
+    def _loop() -> None:
+        tick = 0
+        while not stop_event.is_set():
+            try:
+                expire_stale_cart_reservations()
+                if tick % 5 == 0:
+                    poll_marketplaces_for_attribute_changes()
+                    poll_live_marketplace_orders()
+                if tick % 10 == 0:
+                    refresh_ebay_eligible_offers()
+            except Exception:
+                pass
+            tick += 1
+            stop_event.wait(3.0)
+
+    t = threading.Thread(target=_loop, name="crosslist-background-worker", daemon=True)
+    t.start()
+    return t
+
+
+def run_server(port: int = 8765) -> None:
+    init_db()
+    stop_event = threading.Event()
+    start_background_workers(stop_event)
+    server = ThreadingHTTPServer(("127.0.0.1", port), CrosslistRequestHandler)
+    print(f"ToneVault Material 3 Gear Crosslister running at http://127.0.0.1:{port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    run_server(int(os.environ.get("PORT", "8765")))

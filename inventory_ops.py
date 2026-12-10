@@ -1,0 +1,510 @@
+"""Marketplace inventory import with multi-signal deduplication and safe/double-confirmed deletion."""
+
+from __future__ import annotations
+
+import difflib
+import json
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from db import get_connection, log_sync_event, row_to_dict
+from marketplace_auth import (
+    AUTH_SPECS,
+    MarketplaceAuthError,
+    fetch_my_for_sale_listings,
+    get_auth_status_for_marketplace,
+    parse_seller_export_text,
+)
+from marketplaces import build_marketplace_listing_url, sync_item_across_enabled_marketplaces, update_item_attributes
+
+
+def _normalize(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _title_similarity(a: str, b: str) -> float:
+    na, nb = _normalize(a), _normalize(b)
+    if not na or not nb:
+        return 0.0
+    seq_ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+    tok_a, tok_b = set(na.split()), set(nb.split())
+    jaccard = len(tok_a & tok_b) / max(1, len(tok_a | tok_b))
+    return round(max(seq_ratio, jaccard), 3)
+
+
+def _detect_duplicate(
+    candidate: Dict[str, Any],
+    marketplace_id: str,
+    local_items: List[Dict[str, Any]],
+    existing_links: Dict[Tuple[str, str], Dict[str, Any]],
+    ext_id_index: Dict[str, str],
+) -> Dict[str, Any]:
+    """Compare a remote marketplace listing against all local items to detect duplicates."""
+    remote_id = str(candidate.get("remote_id") or "")
+    sku = str(candidate.get("sku") or "").strip().lower()
+    serial = str(candidate.get("serial_number") or "").strip().lower()
+    brand = _normalize(str(candidate.get("brand") or ""))
+    model = _normalize(str(candidate.get("model") or ""))
+    title = str(candidate.get("title") or "")
+
+    # 1. Exact external listing ID already synced
+    if remote_id and remote_id in ext_id_index:
+        matched_id = ext_id_index[remote_id]
+        matched = next((i for i in local_items if i["id"] == matched_id), None)
+        if matched:
+            return {
+                "match_status": "duplicate",
+                "match_confidence": 100,
+                "match_reason": f"Exact external listing ID match ({remote_id})",
+                "matched_local_item": matched,
+                "recommended_action": "skip",
+            }
+
+    # 2. Exact SKU match
+    if sku:
+        for it in local_items:
+            if it["sku"].strip().lower() == sku:
+                return {
+                    "match_status": "duplicate",
+                    "match_confidence": 100,
+                    "match_reason": f"Exact SKU match ({it['sku']})",
+                    "matched_local_item": it,
+                    "recommended_action": "merge_link"
+                    if (it["id"], marketplace_id) not in existing_links
+                    else "skip",
+                }
+
+    # 3. Exact non-empty Serial Number match
+    if serial:
+        for it in local_items:
+            if it["serial_number"].strip().lower() == serial:
+                return {
+                    "match_status": "duplicate",
+                    "match_confidence": 99,
+                    "match_reason": f"Exact serial number match (S/N {it['serial_number']})",
+                    "matched_local_item": it,
+                    "recommended_action": "skip",
+                }
+
+    # 4. Brand + Model + Fuzzy Title similarity
+    best_score = 0.0
+    best_item: Optional[Dict[str, Any]] = None
+    best_reason = ""
+    for it in local_items:
+        sim = _title_similarity(title, it["title"])
+        same_bm = (
+            bool(brand)
+            and bool(model)
+            and _normalize(it["brand"]) == brand
+            and (_normalize(it["model"]) == model or model in _normalize(it["model"]) or _normalize(it["model"]) in model)
+        )
+        score = sim + (0.20 if same_bm else 0.0)
+        if score > best_score:
+            best_score = score
+            best_item = it
+            best_reason = (
+                f"Same Brand/Model ({it['brand']} {it['model']}) & {int(sim * 100)}% title match"
+                if same_bm
+                else f"Fuzzy title similarity ({int(sim * 100)}%)"
+            )
+
+    if best_item and best_score >= 0.72:
+        conf = min(98, int(round(best_score * 100)))
+        return {
+            "match_status": "possible_duplicate",
+            "match_confidence": conf,
+            "match_reason": best_reason,
+            "matched_local_item": best_item,
+            "recommended_action": "skip",
+        }
+
+    return {
+        "match_status": "unique",
+        "match_confidence": 0,
+        "match_reason": "No matching SKU, serial number, or title in local inventory",
+        "matched_local_item": None,
+        "recommended_action": "import_as_new",
+    }
+
+
+def preview_marketplace_import(
+    marketplace_id: str,
+    custom_listings: Optional[List[Dict[str, Any]]] = None,
+    raw_export_text: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Authenticate as the seller, fetch their live for-sale listings, and check for duplicates."""
+    conn = get_connection(db_path)
+    mp_row = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
+    if not mp_row:
+        raise ValueError(f"Unknown marketplace: {marketplace_id}")
+    if not mp_row["enabled"]:
+        raise PermissionError(
+            f"{mp_row['name']} is not connected/enabled. Enable it on the Channels tab first."
+        )
+
+    auth_status = get_auth_status_for_marketplace(marketplace_id, db_path=db_path)
+    source_mode = "live_authenticated_api"
+
+    if custom_listings is not None:
+        raw_feed = custom_listings
+        source_mode = "custom_listings"
+    elif raw_export_text and raw_export_text.strip():
+        raw_feed = parse_seller_export_text(marketplace_id, raw_export_text)
+        source_mode = "seller_export_file"
+    else:
+        spec = AUTH_SPECS.get(marketplace_id, {})
+        if not spec.get("supports_live_api"):
+            raise MarketplaceAuthError(
+                f"{mp_row['name']} does not offer a public seller listing API. "
+                "Upload or paste your seller CSV/JSON export to scan duplicates and import."
+            )
+        if not auth_status["authenticated"]:
+            raise MarketplaceAuthError(
+                f"Not authenticated as you on {mp_row['name']}. Enter your seller credentials / OAuth token first."
+            )
+        raw_feed = fetch_my_for_sale_listings(marketplace_id, db_path=db_path)
+
+    local_items = [row_to_dict(r) for r in conn.execute("SELECT * FROM items").fetchall()]
+    links = [row_to_dict(r) for r in conn.execute("SELECT * FROM item_marketplace_listings").fetchall()]
+    existing_links = {(l["item_id"], l["marketplace_id"]): l for l in links}
+    ext_id_index = {l["external_listing_id"]: l["item_id"] for l in links if l.get("external_listing_id")}
+
+    candidates = []
+    dup_count = 0
+    for idx, entry in enumerate(raw_feed):
+        cand = {
+            "remote_id": str(entry.get("remote_id") or f"{marketplace_id[:3].upper()}-IMP-{idx + 1}"),
+            "sku": str(entry.get("sku") or f"IMP-{uuid.uuid4().hex[:6].upper()}").strip(),
+            "title": str(entry.get("title") or "").strip(),
+            "description": str(entry.get("description") or f"Imported from {mp_row['name']}"),
+            "brand": str(entry.get("brand") or "Unknown"),
+            "model": str(entry.get("model") or "Standard"),
+            "category": str(entry.get("category") or "Electric Guitars"),
+            "condition": str(entry.get("condition") or "Very Good"),
+            "year": str(entry.get("year") or ""),
+            "finish_color": str(entry.get("finish_color") or ""),
+            "serial_number": str(entry.get("serial_number") or ""),
+            "weight_lbs": float(entry.get("weight_lbs") or 10.0),
+            "length_in": float(entry.get("length_in") or 44.0),
+            "width_in": float(entry.get("width_in") or 17.0),
+            "height_in": float(entry.get("height_in") or 6.0),
+            "price": float(entry.get("price") or 100.0),
+            "quantity": max(1, int(entry.get("quantity") or 1)),
+            "watchers_count": int(entry.get("watchers_count") or 0),
+            "views_count": int(entry.get("views_count") or 0),
+            "url": str(entry.get("url") or ""),
+        }
+        dedup = _detect_duplicate(cand, marketplace_id, local_items, existing_links, ext_id_index)
+        if dedup["match_status"] != "unique":
+            dup_count += 1
+        candidates.append({**cand, "dedup": dedup})
+
+    return {
+        "marketplace_id": marketplace_id,
+        "marketplace_name": mp_row["name"],
+        "account_label": auth_status.get("account_label") or "",
+        "source_mode": source_mode,
+        "total_remote_listings": len(candidates),
+        "duplicates_flagged": dup_count,
+        "unique_items": len(candidates) - dup_count,
+        "candidates": candidates,
+    }
+
+
+def commit_marketplace_import(
+    marketplace_id: str,
+    decisions: List[Dict[str, Any]],
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Commit user-verified marketplace import decisions (import_as_new / merge_link / skip)."""
+    conn = get_connection(db_path)
+    mp_row = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
+    if not mp_row or not mp_row["enabled"]:
+        raise PermissionError(f"Marketplace {marketplace_id} must be connected/enabled before importing.")
+
+    imported = 0
+    merged = 0
+    skipped = 0
+    now = time.time()
+
+    for dec in decisions:
+        action = dec.get("action", "skip")
+        if action == "skip":
+            skipped += 1
+            continue
+
+        cand = dec.get("candidate") or {}
+        if action == "merge_link":
+            target_id = dec.get("target_item_id")
+            target = conn.execute("SELECT * FROM items WHERE id = ?", (target_id,)).fetchone()
+            if not target:
+                raise ValueError(f"Cannot merge/link: local item {target_id} not found.")
+            existing_lst = conn.execute(
+                "SELECT id FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
+                (target_id, marketplace_id),
+            ).fetchone()
+            remote_id = str(cand.get("remote_id") or f"{marketplace_id[:3].upper()}-LINKED")
+            listing_url = build_marketplace_listing_url(marketplace_id, remote_id, str(cand.get("url") or ""))
+            if existing_lst:
+                conn.execute(
+                    "UPDATE item_marketplace_listings SET external_listing_id = ?, listing_url = ? WHERE id = ?",
+                    (remote_id, listing_url, existing_lst["id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO item_marketplace_listings (
+                        id, item_id, marketplace_id, external_listing_id, status,
+                        pricing_mode, resolved_price, synced_quantity,
+                        synced_attribute_revision, last_fencing_token, listing_url
+                    ) VALUES (?, ?, ?, ?, 'active', 'match_base', ?, 0, 0, 0, ?)
+                    """,
+                    (f"lst-{marketplace_id}-{target_id}", target_id, marketplace_id, remote_id, float(target["base_price"]), listing_url),
+                )
+            sync_item_across_enabled_marketplaces(target_id, reason=f"import_merge_{marketplace_id}", db_path=db_path)
+            merged += 1
+            continue
+
+        if action == "import_as_new":
+            sku = str(cand.get("sku") or f"IMP-{uuid.uuid4().hex[:6].upper()}").strip()
+            # Ensure SKU uniqueness if user overrides a duplicate check intentionally
+            if conn.execute("SELECT 1 FROM items WHERE sku = ?", (sku,)).fetchone():
+                sku = f"{sku}-{uuid.uuid4().hex[:4].upper()}"
+
+            item_id = f"item-{uuid.uuid4().hex[:10]}"
+            price = max(0.01, float(cand.get("price") or 100.0))
+            qty = max(1, int(cand.get("quantity") or 1))
+            conn.execute(
+                """
+                INSERT INTO items (
+                    id, sku, title, description, brand, model, category, condition,
+                    year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
+                    base_price, total_quantity, reserved_quantity, sold_quantity,
+                    attribute_revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)
+                """,
+                (
+                    item_id,
+                    sku,
+                    cand.get("title") or "Imported Gear Item",
+                    cand.get("description") or f"Imported from {mp_row['name']}",
+                    cand.get("brand") or "Custom",
+                    cand.get("model") or "Standard",
+                    cand.get("category") or "Electric Guitars",
+                    cand.get("condition") or "Very Good",
+                    str(cand.get("year") or ""),
+                    cand.get("finish_color") or "",
+                    cand.get("serial_number") or "",
+                    float(cand.get("weight_lbs") or 10.0),
+                    float(cand.get("length_in") or 44.0),
+                    float(cand.get("width_in") or 17.0),
+                    float(cand.get("height_in") or 6.0),
+                    price,
+                    qty,
+                    now,
+                    now,
+                ),
+            )
+            remote_id = str(cand.get("remote_id") or f"{marketplace_id[:3].upper()}-{uuid.uuid4().hex[:8].upper()}")
+            listing_url = build_marketplace_listing_url(marketplace_id, remote_id, str(cand.get("url") or ""))
+            conn.execute(
+                """
+                INSERT INTO item_marketplace_listings (
+                    id, item_id, marketplace_id, external_listing_id, status,
+                    pricing_mode, resolved_price, synced_quantity,
+                    synced_attribute_revision, last_fencing_token, listing_url,
+                    watchers_count, views_count, last_price_changed_at
+                ) VALUES (?, ?, ?, ?, 'active', 'match_base', ?, ?, 1, 0, ?, ?, ?, ?)
+                """,
+                (
+                    f"lst-{marketplace_id}-{item_id}",
+                    item_id,
+                    marketplace_id,
+                    remote_id,
+                    price,
+                    qty,
+                    listing_url,
+                    int(cand.get("watchers_count") or 0),
+                    int(cand.get("views_count") or 0),
+                    now,
+                ),
+            )
+            sync_item_across_enabled_marketplaces(item_id, reason=f"imported_from_{marketplace_id}", db_path=db_path)
+            imported += 1
+
+    log_sync_event(
+        "marketplace_import",
+        f"Verified import from {mp_row['name']}: {imported} new, {merged} linked/merged, {skipped} duplicates skipped",
+        marketplace_id=marketplace_id,
+        details={"imported": imported, "merged": merged, "skipped": skipped},
+        db_path=db_path,
+    )
+    return {"marketplace_id": marketplace_id, "imported": imported, "merged": merged, "skipped": skipped}
+
+
+BULK_EDITABLE_FIELDS = (
+    "brand",
+    "model",
+    "category",
+    "condition",
+    "year",
+    "finish_color",
+    "origin_zip",
+    "seller_name",
+    "seller_email",
+    "weight_lbs",
+    "length_in",
+    "width_in",
+    "height_in",
+    "base_price",
+    "description",
+)
+
+
+def bulk_update_items(
+    item_ids: List[str],
+    updates: Dict[str, Any],
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Update shared/common attributes across multiple selected SKUs and propagate to channels."""
+    clean_ids = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
+    if not clean_ids:
+        raise ValueError("Select at least one SKU to bulk edit.")
+
+    filtered = {
+        k: updates[k]
+        for k in BULK_EDITABLE_FIELDS
+        if k in updates and updates[k] is not None and str(updates[k]).strip() != ""
+    }
+    if not filtered:
+        raise ValueError("Specify at least one common attribute value to update.")
+
+    # Validate numeric fields cleanly
+    for num_field in ("weight_lbs", "length_in", "width_in", "height_in", "base_price"):
+        if num_field in filtered:
+            val = float(filtered[num_field])
+            if val <= 0:
+                raise ValueError(f"{num_field} must be > 0.")
+            filtered[num_field] = val
+
+    updated_items = []
+    for item_id in clean_ids:
+        updated_items.append(update_item_attributes(item_id, filtered, source="app_bulk_edit", db_path=db_path))
+
+    log_sync_event(
+        "bulk_attribute_update",
+        f"Bulk updated {', '.join(filtered.keys())} across {len(updated_items)} SKU(s) and propagated to marketplaces.",
+        details={"item_ids": clean_ids, "fields": filtered},
+        db_path=db_path,
+    )
+    return {"updated_count": len(updated_items), "updated_fields": list(filtered.keys())}
+
+
+def delete_inventory(
+    scope: str,
+    sku: Optional[str] = None,
+    skus: Optional[List[str]] = None,
+    category: Optional[str] = None,
+    confirm_acknowledged: bool = False,
+    confirm_phrase: str = "",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Delete a specific SKU, multiple selected SKUs, a whole category, or ALL inventory."""
+    if scope not in ("sku", "skus", "category", "all"):
+        raise ValueError(f"Invalid deletion scope: {scope}")
+
+    conn = get_connection(db_path)
+
+    if scope == "sku":
+        if not sku:
+            raise ValueError("sku is required when scope='sku'.")
+        rows = conn.execute("SELECT * FROM items WHERE LOWER(sku) = LOWER(?)", (sku.strip(),)).fetchall()
+        if not rows:
+            raise ValueError(f"SKU not found: {sku}")
+    elif scope == "skus":
+        clean_skus = [str(s).strip() for s in (skus or []) if str(s).strip()]
+        if not clean_skus:
+            raise ValueError("skus list is required when scope='skus'.")
+        if len(clean_skus) > 1:
+            expected_phrase = "DELETE SELECTED INVENTORY"
+            if not confirm_acknowledged or confirm_phrase.strip().upper() != expected_phrase:
+                raise PermissionError(
+                    f"Double-confirmation required: check acknowledgment and type exact phrase '{expected_phrase}'."
+                )
+        placeholders = ",".join("?" for _ in clean_skus)
+        rows = conn.execute(
+            f"SELECT * FROM items WHERE LOWER(sku) IN ({placeholders})",
+            [s.lower() for s in clean_skus],
+        ).fetchall()
+        if not rows:
+            raise ValueError("None of the selected SKUs were found.")
+    elif scope == "category":
+        if not category:
+            raise ValueError("category is required when scope='category'.")
+        expected_phrase = f"DELETE CATEGORY {category.strip().upper()}"
+        if not confirm_acknowledged or confirm_phrase.strip().upper() != expected_phrase:
+            raise PermissionError(
+                f"Double-confirmation required: check acknowledgment and type exact phrase '{expected_phrase}'."
+            )
+        rows = conn.execute("SELECT * FROM items WHERE category = ?", (category.strip(),)).fetchall()
+        if not rows:
+            raise ValueError(f"No inventory found in category: {category}")
+    else:  # scope == "all"
+        expected_phrase = "DELETE ALL INVENTORY"
+        if not confirm_acknowledged or confirm_phrase.strip().upper() != expected_phrase:
+            raise PermissionError(
+                f"Double-confirmation required: check acknowledgment and type exact phrase '{expected_phrase}'."
+            )
+        rows = conn.execute("SELECT * FROM items").fetchall()
+        if not rows:
+            raise ValueError("Inventory is already empty.")
+
+    deleted_items = [row_to_dict(r) for r in rows]
+    deleted_ids = [d["id"] for d in deleted_items]
+    deleted_skus = [d["sku"] for d in deleted_items]
+
+    now = time.time()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for item in deleted_items:
+            # Preserve historical orders & generated materials cleanly before deleting item
+            conn.execute(
+                """
+                UPDATE orders
+                SET item_title_snapshot = CASE WHEN item_title_snapshot = '' THEN ? ELSE item_title_snapshot END,
+                    item_sku_snapshot = CASE WHEN item_sku_snapshot = '' THEN ? ELSE item_sku_snapshot END,
+                    item_snapshot_json = CASE WHEN item_snapshot_json = '{}' THEN ? ELSE item_snapshot_json END,
+                    item_id = NULL
+                WHERE item_id = ?
+                """,
+                (item["title"], item["sku"], json.dumps(item), item["id"]),
+            )
+            conn.execute(
+                """
+                INSERT INTO paxos_log (ballot, operation, item_id, payload_json, quorum_votes, status, created_at)
+                VALUES (0, 'DELETE_INVENTORY', ?, ?, 3, 'committed', ?)
+                """,
+                (item["id"], json.dumps({"scope": scope, "sku": item["sku"]}), now),
+            )
+            conn.execute("DELETE FROM items WHERE id = ?", (item["id"],))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+    log_sync_event(
+        "inventory_deleted",
+        f"Deleted {len(deleted_skus)} item(s) [scope={scope}]: {', '.join(deleted_skus[:6])}"
+        + ("..." if len(deleted_skus) > 6 else ""),
+        details={"scope": scope, "category": category, "deleted_skus": deleted_skus, "deleted_ids": deleted_ids},
+        db_path=db_path,
+    )
+    return {
+        "scope": scope,
+        "deleted_count": len(deleted_skus),
+        "deleted_skus": deleted_skus,
+    }

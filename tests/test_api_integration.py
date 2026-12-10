@@ -1,0 +1,305 @@
+"""REST API integration tests against a live isolated HTTP server."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+import pytest
+import requests
+
+from tests.conftest import MockHttpResponse
+
+pytestmark = pytest.mark.integration
+
+
+def _enable_channel(api_client: requests.Session, base_url: str, mp_id: str) -> dict:
+    resp = api_client.post(
+        f"{base_url}/api/marketplaces/{mp_id}/toggle",
+        json={"enabled": True, "accepted_fee_disclosure": True},
+    )
+    assert resp.status_code == 200
+    return resp.json()
+
+
+def test_state_and_fee_disclosure_gate(api_client: requests.Session, live_server_url: str) -> None:
+    state_resp = api_client.get(f"{live_server_url}/api/state")
+    assert state_resp.status_code == 200
+    data = state_resp.json()
+    assert len(data["marketplaces"]) == 9
+    assert len(data["items"]) == 4
+
+    disc = api_client.get(f"{live_server_url}/api/marketplaces/ebay/disclosure?price=1000&shipping=40&category=Amplifiers")
+    assert disc.status_code == 200
+    assert disc.json()["sample_cash_breakdown"]["total_fees"] > 100.0
+
+    # Must fail with 428 Precondition Required if fee disclosure not accepted
+    blocked = api_client.post(
+        f"{live_server_url}/api/marketplaces/reverb/toggle",
+        json={"enabled": True, "accepted_fee_disclosure": False},
+    )
+    assert blocked.status_code == 428
+
+    enabled = _enable_channel(api_client, live_server_url, "reverb")
+    assert enabled["marketplace"]["enabled"] == 1
+
+
+def test_crud_pricing_rules_and_bidirectional_poller_api(api_client: requests.Session, live_server_url: str) -> None:
+    _enable_channel(api_client, live_server_url, "reverb")
+    _enable_channel(api_client, live_server_url, "ebay")
+
+    # Create new item
+    created = api_client.post(
+        f"{live_server_url}/api/items",
+        json={
+            "title": "MXR Phase 90 Script Logo Pedal",
+            "sku": "PDL-MXR-PH90",
+            "brand": "MXR",
+            "model": "Phase 90",
+            "category": "Effects Pedals",
+            "condition": "Very Good",
+            "base_price": 195.0,
+            "total_quantity": 1,
+        },
+    )
+    assert created.status_code == 201
+    item_id = created.json()["item"]["id"]
+
+    # Patch attribute in app -> propagates to Reverb & eBay
+    patched = api_client.patch(f"{live_server_url}/api/items/{item_id}", json={"finish_color": "Script Orange"})
+    assert patched.status_code == 200
+    assert patched.json()["item"]["finish_color"] == "Script Orange"
+
+    # Put per-marketplace pricing rule (eBay = 110% of Reverb) + reject circular rule
+    put_ok = api_client.put(
+        f"{live_server_url}/api/items/{item_id}/pricing/ebay",
+        json={"pricing_mode": "percent_of_marketplace", "ref_marketplace_id": "reverb", "percent_of_ref": 110.0},
+    )
+    assert put_ok.status_code == 200
+    assert put_ok.json()["resolved_prices"]["ebay"] == pytest.approx(214.50, abs=0.01)
+
+    put_cycle = api_client.put(
+        f"{live_server_url}/api/items/{item_id}/pricing/reverb",
+        json={"pricing_mode": "percent_of_marketplace", "ref_marketplace_id": "ebay", "percent_of_ref": 95.0},
+    )
+    assert put_cycle.status_code == 400
+
+    # Simulate external edit on eBay -> poller propagates to Reverb
+    sim = api_client.post(
+        f"{live_server_url}/api/items/{item_id}/simulate-external-edit",
+        json={"marketplace_id": "ebay", "poll_immediately": True, "updates": {"condition": "Excellent"}},
+    )
+    assert sim.status_code == 200
+    assert len(sim.json()["polled"]) == 1
+    refreshed_item = next(i for i in sim.json()["state"]["items"] if i["id"] == item_id)
+    assert refreshed_item["condition"] == "Excellent"
+
+
+def test_http_concurrent_cart_hold_and_60_minute_expiry_api(api_client: requests.Session, live_server_url: str) -> None:
+    _enable_channel(api_client, live_server_url, "reverb")
+    _enable_channel(api_client, live_server_url, "ebay")
+    item_id = "item-fender-strat-62"
+
+    def send_hold(idx: int) -> int:
+        s = requests.Session()
+        s.trust_env = False
+        r = s.post(
+            f"{live_server_url}/api/inventory/cart-hold",
+            json={"item_id": item_id, "marketplace_id": "reverb" if idx % 2 == 0 else "ebay", "buyer_session": f"s-{idx}"},
+        )
+        return r.status_code
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        codes = list(pool.map(send_hold, range(6)))
+
+    assert codes.count(200) == 1
+    assert codes.count(409) == 5
+
+    state = api_client.get(f"{live_server_url}/api/state").json()
+    active_hold = next(r for r in state["paxos"]["reservations"] if r["status"] == "active")
+
+    # Fast-forward 60m expiry -> restores +1
+    ff = api_client.post(
+        f"{live_server_url}/api/inventory/cart-hold/{active_hold['id']}/fast-forward",
+        json={"seconds": 3600},
+    )
+    assert ff.status_code == 200
+    strat = next(i for i in ff.json()["state"]["items"] if i["id"] == item_id)
+    assert strat["available_quantity"] == 1
+
+
+def test_auth_oauth_import_bulk_ops_and_delete_api(api_client: requests.Session, live_server_url: str) -> None:
+    _enable_channel(api_client, live_server_url, "reverb")
+    _enable_channel(api_client, live_server_url, "sweetwater")
+
+    # Unauthenticated Reverb import returns 401
+    unauth = api_client.post(f"{live_server_url}/api/import/preview", json={"marketplace_id": "reverb"})
+    assert unauth.status_code == 401
+
+    # Mock Reverb auth + live listings + OAuth exchange
+    def fake_urlopen(req, timeout=15.0, **kwargs):
+        if "/oauth/token" in req.full_url:
+            return MockHttpResponse(200, {"access_token": "oauth_tok_1234", "refresh_token": "ref_1234"})
+        if req.full_url.endswith("/my/account"):
+            return MockHttpResponse(
+                200, {"id": 9, "email": "seller@tonevault.io", "shop": {"id": 88, "name": "Vault Guitars", "slug": "vault-guitars"}}
+            )
+        if "/my/listings" in req.full_url:
+            return MockHttpResponse(
+                200,
+                {
+                    "listings": [
+                        {
+                            "id": 555001,
+                            "sku": "REV-CUSTOM-1",
+                            "title": "1974 Gibson SG Standard Walnut",
+                            "make": "Gibson",
+                            "model": "SG Standard",
+                            "condition": {"display_name": "Good"},
+                            "price": {"amount": "1850.00"},
+                            "inventory": 1,
+                            "state": {"slug": "live"},
+                        }
+                    ]
+                },
+            )
+        return MockHttpResponse(200, {})
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        oauth_start = api_client.post(
+            f"{live_server_url}/api/oauth/reverb/start",
+            json={"client_id": "cid", "client_secret": "csec"},
+        )
+        assert oauth_start.status_code == 200
+        auth_url = oauth_start.json()["authorize_url"]
+        state_tok = auth_url.split("state=")[1].split("&")[0]
+
+        cb = api_client.get(f"{live_server_url}/api/oauth/reverb/callback?code=authcode&state={state_tok}")
+        assert cb.status_code == 200
+        assert "Vault Guitars" in cb.text
+
+        prev = api_client.post(f"{live_server_url}/api/import/preview", json={"marketplace_id": "reverb"})
+        assert prev.status_code == 200
+        cand = prev.json()["candidates"][0]
+        commit = api_client.post(
+            f"{live_server_url}/api/import/commit",
+            json={"marketplace_id": "reverb", "decisions": [{"action": "import_as_new", "candidate": cand}]},
+        )
+        assert commit.status_code == 200
+        assert commit.json()["imported"] == 1
+
+    # Clear auth
+    del_auth = api_client.delete(f"{live_server_url}/api/marketplaces/reverb/auth")
+    assert del_auth.status_code == 200
+
+    # Bulk edit two items
+    bulk = api_client.post(
+        f"{live_server_url}/api/inventory/bulk-edit",
+        json={"item_ids": ["item-fender-strat-62", "item-princeton-reverb"], "updates": {"origin_zip": "37212"}},
+    )
+    assert bulk.status_code == 200
+    assert bulk.json()["updated_count"] == 2
+
+    # Bulk delete requires double confirmation (428 without phrase, 200 with phrase)
+    del_fail = api_client.post(
+        f"{live_server_url}/api/inventory/delete",
+        json={"scope": "skus", "skus": ["GTR-FEND-1998-SB", "AMP-FEND-65PRRI"], "confirm_acknowledged": True, "confirm_phrase": "NOPE"},
+    )
+    assert del_fail.status_code == 428
+
+    del_ok = api_client.post(
+        f"{live_server_url}/api/inventory/delete",
+        json={
+            "scope": "skus",
+            "skus": ["GTR-FEND-1998-SB", "AMP-FEND-65PRRI"],
+            "confirm_acknowledged": True,
+            "confirm_phrase": "DELETE SELECTED INVENTORY",
+        },
+    )
+    assert del_ok.status_code == 200
+    assert del_ok.json()["deleted_count"] == 2
+
+
+def test_shipping_offers_and_order_materials_endpoints(api_client: requests.Session, live_server_url: str) -> None:
+    _enable_channel(api_client, live_server_url, "reverb")
+
+    # Shipping compare
+    ship = api_client.post(
+        f"{live_server_url}/api/shipping/compare",
+        json={
+            "weight_lbs": 19.5,
+            "length_in": 45.0,
+            "width_in": 17.5,
+            "height_in": 6.0,
+            "origin_zip": "37203",
+            "dest_zip": "90210",
+            "marketplace_id": "reverb",
+            "declared_value": 1750.0,
+        },
+    )
+    assert ship.status_code == 200
+    assert ship.json()["recommended"]["cost"] < ship.json()["marketplace_default"]["cost"]
+
+    # Engagement + Offers dispatch
+    eng = api_client.post(
+        f"{live_server_url}/api/offers/engagement",
+        json={
+            "item_id": "item-prophet-rev2",
+            "marketplace_id": "reverb",
+            "watchers_count": 7,
+            "days_listed_override": 14,
+            "hours_since_price_change_override": 48,
+        },
+    )
+    assert eng.status_code == 200
+    rec = next(
+        r
+        for r in eng.json()["state"]["offer_recommendations"]
+        if r["item_id"] == "item-prophet-rev2" and r["marketplace_id"] == "reverb"
+    )
+    assert rec["should_prompt"] is True
+
+    off = api_client.post(
+        f"{live_server_url}/api/offers/dispatch",
+        json={"item_id": "item-prophet-rev2", "marketplace_id": "reverb", "action_type": "reverb_price_drop", "discount_pct": 5},
+    )
+    assert off.status_code == 200
+    assert off.json()["discount_pct"] == 5.0
+
+    # Complete sale -> verify PDF, HTML, and .EML downloads
+    ord_resp = api_client.post(
+        f"{live_server_url}/api/orders",
+        json={
+            "item_id": "item-prophet-rev2",
+            "marketplace_id": "reverb",
+            "buyer_name": "Casey Studio",
+            "buyer_email": "casey@example.com",
+            "ship_street": "200 Broadway",
+            "ship_city": "Nashville",
+            "ship_state": "TN",
+            "ship_zip": "37201",
+        },
+    )
+    assert ord_resp.status_code == 201
+    order_id = ord_resp.json()["order"]["id"]
+
+    for kind in ("label", "insert", "receipt"):
+        pdf = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/{kind}.pdf")
+        assert pdf.status_code == 200
+        assert pdf.headers["Content-Type"] == "application/pdf"
+        assert pdf.content.startswith(b"%PDF-1.4")
+
+    eml = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/email.eml")
+    assert eml.status_code == 200
+    assert b"casey@example.com" in eml.content
+
+    email_html = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/email.html")
+    assert email_html.status_code == 200
+    assert "Casey Studio" in email_html.text
+
+    # Delete the sold item and verify order PDFs/receipts remain accessible
+    api_client.post(f"{live_server_url}/api/inventory/delete", json={"scope": "sku", "sku": "SYN-SEQ-REV2-8V"})
+    pdf_after = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/receipt.pdf")
+    assert pdf_after.status_code == 200
+    html_after = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/insert.html")
+    assert html_after.status_code == 200

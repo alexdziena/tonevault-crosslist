@@ -156,6 +156,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
                     "estimated_fees": fee_calc,
                 }
             )
+        item["is_demo"] = bool(item.get("is_demo"))
         item["channels"] = channels
         item["shipping_preview"] = compare_shipping_options(
             weight_lbs=float(item["weight_lbs"]),
@@ -243,8 +244,8 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             id, sku, title, description, brand, model, category, condition,
             year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
             base_price, total_quantity, reserved_quantity, sold_quantity,
-            attribute_revision, origin_zip, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)
+            attribute_revision, origin_zip, is_demo, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?)
         """,
         (
             item_id,
@@ -265,6 +266,7 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             base_price,
             total_qty,
             payload.get("origin_zip") or "37203",
+            1 if payload.get("is_demo") else 0,
             now,
             now,
         ),

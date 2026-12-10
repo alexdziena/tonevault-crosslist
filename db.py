@@ -97,6 +97,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             origin_zip TEXT NOT NULL DEFAULT '37203',
             seller_name TEXT NOT NULL DEFAULT 'ToneVault Used Gear',
             seller_email TEXT NOT NULL DEFAULT 'orders@tonevaultgear.local',
+            is_demo INTEGER NOT NULL DEFAULT 0,
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL
         );
@@ -246,6 +247,21 @@ def init_db(db_path: Optional[Path] = None) -> None:
         """
     )
 
+    # Migrate legacy items columns & tag pre-existing built-in demo seed items
+    item_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(items)").fetchall()}
+    if "is_demo" not in item_cols:
+        conn.execute("ALTER TABLE items ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;")
+    for demo_id in ("item-fender-strat-62", "item-strymon-bigsky", "item-princeton-reverb", "item-prophet-rev2"):
+        row = conn.execute("SELECT title, is_demo FROM items WHERE id = ?", (demo_id,)).fetchone()
+        if row:
+            cur_title = str(row["title"] or "")
+            new_title = cur_title if "[TEST/DEMO]" in cur_title else f"[TEST/DEMO] {cur_title}"
+            if not row["is_demo"] or new_title != cur_title:
+                conn.execute(
+                    "UPDATE items SET is_demo = 1, title = ? WHERE id = ?",
+                    (new_title, demo_id),
+                )
+
     # Migrate legacy marketplace_credentials columns
     cred_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(marketplace_credentials)").fetchall()}
     if "token_expires_at" not in cred_cols:
@@ -384,7 +400,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             {
                 "id": "item-fender-strat-62",
                 "sku": "GTR-FEND-1998-SB",
-                "title": "1998 Fender American Vintage '62 Stratocaster - 3-Color Sunburst",
+                "title": "[TEST/DEMO] 1998 Fender American Vintage '62 Stratocaster - 3-Color Sunburst",
                 "description": (
                     "Clean 1998 Fender AVRI '62 Stratocaster in 3-Color Sunburst. "
                     "Alder body, slim C maple neck with rosewood slab fretboard, original 57/62 pickups. "
@@ -403,11 +419,12 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 "height_in": 6.0,
                 "base_price": 1750.00,
                 "total_quantity": 1,
+                "is_demo": 1,
             },
             {
                 "id": "item-strymon-bigsky",
                 "sku": "PDL-STRY-BIGSKY-01",
-                "title": "Strymon BigSky Multidimensional Reverberator Pedal w/ Box",
+                "title": "[TEST/DEMO] Strymon BigSky Multidimensional Reverberator Pedal w/ Box",
                 "description": (
                     "Studio-grade 12-machine reverb workstation with MIDI, stereo I/O, and SHARC DSP. "
                     "Velcro neatly removed from baseplate. Includes original box and 9V power supply."
@@ -425,11 +442,12 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 "height_in": 4.0,
                 "base_price": 365.00,
                 "total_quantity": 2,
+                "is_demo": 1,
             },
             {
                 "id": "item-princeton-reverb",
                 "sku": "AMP-FEND-65PRRI",
-                "title": "Fender '65 Princeton Reverb Reissue 15W 1x10 Tube Combo Amp",
+                "title": "[TEST/DEMO] Fender '65 Princeton Reverb Reissue 15W 1x10 Tube Combo Amp",
                 "description": (
                     "Classic blackface 15W all-tube combo with Jensen C10R speaker, tube-driven spring reverb "
                     "and vibrato. Freshly biased JJ 6V6GT power tubes. Two-button footswitch included."
@@ -447,11 +465,12 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 "height_in": 13.5,
                 "base_price": 975.00,
                 "total_quantity": 1,
+                "is_demo": 1,
             },
             {
                 "id": "item-prophet-rev2",
                 "sku": "SYN-SEQ-REV2-8V",
-                "title": "Sequential Prophet Rev2 8-Voice Polyphonic Analog Synthesizer",
+                "title": "[TEST/DEMO] Sequential Prophet Rev2 8-Voice Polyphonic Analog Synthesizer",
                 "description": (
                     "8-voice analog polysynth with 61 semi-weighted keys, Curtis filters, and dual-layer split/stack. "
                     "Home studio use only in smoke-free room."
@@ -469,6 +488,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 "height_in": 7.5,
                 "base_price": 1495.00,
                 "total_quantity": 1,
+                "is_demo": 1,
             },
         ]
 
@@ -479,8 +499,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
                     id, sku, title, description, brand, model, category, condition,
                     year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
                     base_price, total_quantity, reserved_quantity, sold_quantity,
-                    attribute_revision, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)
+                    attribute_revision, is_demo, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)
                 """,
                 (
                     item["id"],
@@ -500,6 +520,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
                     item["height_in"],
                     item["base_price"],
                     item["total_quantity"],
+                    int(item.get("is_demo", 1)),
                     now,
                     now,
                 ),

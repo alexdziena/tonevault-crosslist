@@ -427,6 +427,7 @@ def test_live_order_polling_awaiting_payment_and_outbound_put_sync(isolated_env,
     enable_primary_channels()
     conn = get_connection(db_path)
     item_id = "item-fender-strat-62"
+    conn.execute("UPDATE items SET is_demo = 0 WHERE id = ?", (item_id,))
 
     conn.execute(
         "UPDATE item_marketplace_listings SET external_listing_id = '105273711' WHERE item_id = ? AND marketplace_id = 'reverb'",
@@ -536,6 +537,7 @@ def test_gross_sales_optimizer_and_reverb_ebay_offers(isolated_env, enable_prima
     enable_primary_channels()
     conn = get_connection(db_path)
     item_id = "item-princeton-reverb"
+    conn.execute("UPDATE items SET is_demo = 0 WHERE id = ?", (item_id,))
     conn.execute(
         "UPDATE item_marketplace_listings SET external_listing_id = '99112233' WHERE item_id = ? AND marketplace_id = 'reverb'",
         (item_id,),
@@ -971,10 +973,10 @@ def test_depop_partner_selling_api_oauth_refresh_sync_and_orders(isolated_env, e
         return MockHttpResponse(200, {})
 
     with patch("urllib.request.urlopen", side_effect=fake_depop_write):
-        r_sold = push_live_quantity_to_marketplace("depop", "7021251", "GTR-FEND-1998-SB", 0, db_path=db_path)
-        r_qty = push_live_quantity_to_marketplace("depop", "7021251", "GTR-FEND-1998-SB", 2, db_path=db_path)
+        r_sold = push_live_quantity_to_marketplace("depop", "7021251", "PDL-BOSS-CE2", 0, db_path=db_path)
+        r_qty = push_live_quantity_to_marketplace("depop", "7021251", "PDL-BOSS-CE2", 2, db_path=db_path)
         r_price = push_live_price_to_marketplace(
-            "depop", "7021251", "GTR-FEND-1998-SB", 1600.0, auto_offer_pct=10.0, db_path=db_path
+            "depop", "7021251", "PDL-BOSS-CE2", 1600.0, auto_offer_pct=10.0, db_path=db_path
         )
 
     assert r_sold["pushed"] is True
@@ -1031,6 +1033,121 @@ def test_depop_partner_selling_api_oauth_refresh_sync_and_orders(isolated_env, e
 
     assert any(p.get("action") == "committed_live_sale" and p.get("item_sku") == "PDL-STRY-BIGSKY-01" for p in poll_res["processed"])
     assert poll_res["errors"] == []
+
+
+def test_demo_items_titled_flagged_and_gated_from_live_pushes(isolated_env, enable_primary_channels) -> None:
+    """Verify seeded demo items carry [TEST/DEMO] titles + is_demo=True and are strictly blocked from live marketplace pushes."""
+    from app import build_dashboard_state, create_item_record
+    from db import init_db
+    from live_sync import push_live_price_to_marketplace, push_live_quantity_to_marketplace
+    from marketplaces import sync_item_across_enabled_marketplaces
+
+    db_path, _ = isolated_env
+    enable_primary_channels("reverb", "ebay", "etsy", "depop")
+    conn = get_connection(db_path)
+
+    # 1. All 4 seeded items have [TEST/DEMO] in title and is_demo=1 in DB + is_demo=True in dashboard state
+    rows = conn.execute("SELECT id, sku, title, is_demo FROM items").fetchall()
+    assert len(rows) == 4
+    for r in rows:
+        assert "[TEST/DEMO]" in r["title"]
+        assert r["is_demo"] == 1
+
+    dash = build_dashboard_state(db_path=db_path)
+    assert all(it["is_demo"] is True and "[TEST/DEMO]" in it["title"] for it in dash["items"])
+
+    # 2. Legacy migration test: strip prefix & clear is_demo, re-run init_db() -> automatically re-tagged
+    conn.execute("UPDATE items SET title = 'Legacy Demo Title', is_demo = 0 WHERE id = 'item-fender-strat-62'")
+    conn.commit()
+    init_db(db_path)
+    migrated = conn.execute("SELECT title, is_demo FROM items WHERE id = 'item-fender-strat-62'").fetchone()
+    assert migrated["is_demo"] == 1
+    assert migrated["title"] == "[TEST/DEMO] Legacy Demo Title"
+
+    # 3. Even with authenticated channels & real numeric external listing IDs, demo items make ZERO outbound HTTP calls
+    now = time.time()
+    for mp_id, tok, key, shop in (
+        ("reverb", "rev_tok", "", "9001"),
+        ("ebay", "eb_tok", "", ""),
+        ("etsy", "et_tok", "k:s", "555"),
+        ("depop", "dp_tok", "", "777"),
+    ):
+        conn.execute(
+            """
+            INSERT INTO marketplace_credentials (
+                marketplace_id, auth_mode, access_token, api_key, shop_or_user_id, account_label, verified_at
+            ) VALUES (?, 'token', ?, ?, ?, ?, ?)
+            """,
+            (mp_id, tok, key, shop, f"Seller {mp_id}", now),
+        )
+        conn.execute(
+            "UPDATE item_marketplace_listings SET external_listing_id = '99887766' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = ?",
+            (mp_id,),
+        )
+    conn.commit()
+
+    def forbid_network(*args, **kwargs):
+        raise AssertionError("Outbound live marketplace HTTP call must NEVER happen for is_demo items!")
+
+    with patch("urllib.request.urlopen", side_effect=forbid_network):
+        # Direct quantity pushes across all 4 live-write channels (checked by item_id, external_listing_id, and sku)
+        for mp_id in ("reverb", "ebay", "etsy", "depop"):
+            res_q = push_live_quantity_to_marketplace(
+                mp_id, "99887766", "GTR-FEND-1998-SB", 0, item_id="item-fender-strat-62", db_path=db_path
+            )
+            assert res_q == {"pushed": False, "reason": "demo_item_blocked"}
+
+            # Even without passing item_id, lookup by external_listing_id / SKU still blocks it
+            res_q_no_id = push_live_quantity_to_marketplace(mp_id, "99887766", "GTR-FEND-1998-SB", 1, db_path=db_path)
+            assert res_q_no_id == {"pushed": False, "reason": "demo_item_blocked"}
+
+            res_p = push_live_price_to_marketplace(
+                mp_id, "99887766", "GTR-FEND-1998-SB", 1500.0, item_id="item-fender-strat-62", db_path=db_path
+            )
+            assert res_p == {"pushed": False, "reason": "demo_item_blocked"}
+
+        # Offers engine (both Reverb price drop and eBay Negotiation API send_offer) blocked from hitting network
+        off_rev = dispatch_offer_or_price_drop(
+            "item-fender-strat-62", "reverb", "reverb_price_drop", discount_pct=10.0, db_path=db_path
+        )
+        assert off_rev["remote_result"] == {"pushed": False, "reason": "demo_item_blocked"}
+
+        off_eb = dispatch_offer_or_price_drop(
+            "item-fender-strat-62", "ebay", "ebay_send_offer", discount_pct=10.0, db_path=db_path
+        )
+        assert off_eb["remote_result"] == {"pushed": False, "reason": "demo_item_blocked"}
+
+        # Syncing inventory change across all enabled marketplaces also never calls network for demo item
+        conn.execute("UPDATE items SET reserved_quantity = 1 WHERE id = 'item-fender-strat-62'")
+        sync_results = sync_item_across_enabled_marketplaces("item-fender-strat-62", db_path=db_path)
+        assert all(r["live_push"].get("pushed") is False for r in sync_results)
+
+    # 4. Real user-created items default to is_demo=False and CAN push live updates normally
+    real_item = create_item_record(
+        {
+            "sku": "GTR-REAL-001",
+            "title": "2019 Gibson ES-335 Figured",
+            "brand": "Gibson",
+            "model": "ES-335",
+            "category": "Electric Guitars",
+            "condition": "Excellent",
+            "base_price": 2950.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    assert bool(real_item.get("is_demo")) is False
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '55443322' WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (real_item["id"],),
+    )
+    conn.commit()
+    with patch("urllib.request.urlopen", return_value=MockHttpResponse(200, {"ok": True})):
+        live_ok = push_live_quantity_to_marketplace(
+            "reverb", "55443322", "GTR-REAL-001", 0, item_id=real_item["id"], db_path=db_path
+        )
+    assert live_ok["pushed"] is True
+
 
 
 

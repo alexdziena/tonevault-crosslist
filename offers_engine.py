@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from db import get_connection, log_sync_event, row_to_dict
-from live_sync import _get_live_cred, _is_synthetic_local_id, push_live_price_to_marketplace
+from live_sync import _get_live_cred, _is_synthetic_local_id, is_demo_item, push_live_price_to_marketplace
 from marketplace_auth import MarketplaceAuthError, _http_request
 from pricing import update_marketplace_pricing_rule
 
@@ -383,36 +383,47 @@ def dispatch_offer_or_price_drop(
         )
 
     elif action_type == "ebay_send_offer":
-        cred = _get_live_cred("ebay", db_path=db_path)
-        if cred and not _is_synthetic_local_id(ext_id):
-            base = "https://api.sandbox.ebay.com" if cred.get("use_sandbox") else "https://api.ebay.com"
-            payload = {
-                "offeredItems": [
-                    {
-                        "listingId": str(ext_id),
-                        "price": {"value": f"{target_price:.2f}", "currency": "USD"},
-                        "quantity": 1,
-                    }
-                ],
-                "message": message[:2000],
-                "offerDuration": 4,
-            }
-            try:
-                status, raw = _http_request(
-                    f"{base}/sell/negotiation/v1/send_offer_to_interested_buyers",
-                    method="POST",
-                    headers={
-                        "Authorization": f"Bearer {cred['access_token']}",
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
-                    },
-                    body=json.dumps(payload).encode("utf-8"),
-                )
-                remote_res = {"pushed": True, "http_status": status, "response": json.loads(raw or "{}")}
-            except MarketplaceAuthError as exc:
-                remote_res = {"pushed": False, "error": str(exc)}
+        if is_demo_item(item_id=item_id, marketplace_id="ebay", external_listing_id=ext_id, sku=sku, db_path=db_path):
+            log_sync_event(
+                "demo_item_push_blocked",
+                f"Blocked live eBay send_offer for demo item (sku={sku or 'n/a'}, ext={ext_id or 'n/a'}).",
+                item_id=item_id,
+                marketplace_id="ebay",
+                details={"reason": "is_demo", "action_type": action_type},
+                db_path=db_path,
+            )
+            remote_res = {"pushed": False, "reason": "demo_item_blocked"}
         else:
-            remote_res = {"pushed": False, "reason": "ebay_not_authenticated_or_synthetic_id"}
+            cred = _get_live_cred("ebay", db_path=db_path)
+            if cred and not _is_synthetic_local_id(ext_id):
+                base = "https://api.sandbox.ebay.com" if cred.get("use_sandbox") else "https://api.ebay.com"
+                payload = {
+                    "offeredItems": [
+                        {
+                            "listingId": str(ext_id),
+                            "price": {"value": f"{target_price:.2f}", "currency": "USD"},
+                            "quantity": 1,
+                        }
+                    ],
+                    "message": message[:2000],
+                    "offerDuration": 4,
+                }
+                try:
+                    status, raw = _http_request(
+                        f"{base}/sell/negotiation/v1/send_offer_to_interested_buyers",
+                        method="POST",
+                        headers={
+                            "Authorization": f"Bearer {cred['access_token']}",
+                            "Content-Type": "application/json",
+                            "Accept": "application/json",
+                        },
+                        body=json.dumps(payload).encode("utf-8"),
+                    )
+                    remote_res = {"pushed": True, "http_status": status, "response": json.loads(raw or "{}")}
+                except MarketplaceAuthError as exc:
+                    remote_res = {"pushed": False, "error": str(exc)}
+            else:
+                remote_res = {"pushed": False, "reason": "ebay_not_authenticated_or_synthetic_id"}
 
     camp_id = f"off-{uuid.uuid4().hex[:10]}"
     conn.execute(

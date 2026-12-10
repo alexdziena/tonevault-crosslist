@@ -27,7 +27,8 @@ from shipping_optimizer import compare_shipping_options
 
 
 def _normalize(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+    cleaned = re.sub(r"^\s*\[test/demo\]\s*", "", (text or "").lower())
+    return re.sub(r"[^a-z0-9]+", " ", cleaned).strip()
 
 
 def _title_similarity(a: str, b: str) -> float:

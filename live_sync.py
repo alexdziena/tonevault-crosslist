@@ -36,6 +36,37 @@ def _depop_product_path(external_listing_id: str) -> str:
     return f"by-slug/{urllib.parse.quote(ext)}"
 
 
+def is_demo_item(
+    item_id: Optional[str] = None,
+    marketplace_id: Optional[str] = None,
+    external_listing_id: str = "",
+    sku: str = "",
+    db_path: Optional[Path] = None,
+) -> bool:
+    """Return True if the target item is flagged is_demo=1 in SQLite (gated from all live marketplace pushes)."""
+    conn = get_connection(db_path)
+    if item_id:
+        row = conn.execute("SELECT is_demo FROM items WHERE id = ?", (item_id,)).fetchone()
+        if row and int(row["is_demo"] or 0) == 1:
+            return True
+    if marketplace_id and external_listing_id:
+        row = conn.execute(
+            """
+            SELECT i.is_demo FROM items i
+            JOIN item_marketplace_listings l ON l.item_id = i.id
+            WHERE l.marketplace_id = ? AND l.external_listing_id = ?
+            """,
+            (marketplace_id, str(external_listing_id)),
+        ).fetchone()
+        if row and int(row["is_demo"] or 0) == 1:
+            return True
+    if sku:
+        row = conn.execute("SELECT is_demo FROM items WHERE LOWER(sku) = LOWER(?)", (sku.strip(),)).fetchone()
+        if row and int(row["is_demo"] or 0) == 1:
+            return True
+    return False
+
+
 def _get_live_cred(marketplace_id: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     conn = get_connection(db_path)
     mp = conn.execute("SELECT enabled FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
@@ -74,6 +105,23 @@ def push_live_quantity_to_marketplace(
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Send live outbound PUT/POST/PATCH inventory quantity update (0 = end/mark-as-sold) to authenticated channel."""
+    if is_demo_item(
+        item_id=item_id,
+        marketplace_id=marketplace_id,
+        external_listing_id=external_listing_id,
+        sku=sku,
+        db_path=db_path,
+    ):
+        log_sync_event(
+            "demo_item_push_blocked",
+            f"Blocked live {marketplace_id} quantity push for demo item (sku={sku or 'n/a'}, ext={external_listing_id or 'n/a'}).",
+            item_id=item_id,
+            marketplace_id=marketplace_id,
+            details={"reason": "is_demo", "attempted_qty": max(0, int(quantity))},
+            db_path=db_path,
+        )
+        return {"pushed": False, "reason": "demo_item_blocked"}
+
     if marketplace_id not in ("reverb", "ebay", "etsy", "depop"):
         return {"pushed": False, "reason": "no_public_write_api"}
 
@@ -293,7 +341,24 @@ def push_live_price_to_marketplace(
     auto_offer_pct: Optional[float] = None,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Push a live price drop (or auto-offer percentage) via official Reverb/eBay/Etsy APIs."""
+    """Push a live price drop (or auto-offer percentage) via official Reverb/eBay/Depop APIs."""
+    if is_demo_item(
+        item_id=item_id,
+        marketplace_id=marketplace_id,
+        external_listing_id=external_listing_id,
+        sku=sku,
+        db_path=db_path,
+    ):
+        log_sync_event(
+            "demo_item_push_blocked",
+            f"Blocked live {marketplace_id} price push for demo item (sku={sku or 'n/a'}, ext={external_listing_id or 'n/a'}).",
+            item_id=item_id,
+            marketplace_id=marketplace_id,
+            details={"reason": "is_demo", "attempted_price": round(float(new_price), 2)},
+            db_path=db_path,
+        )
+        return {"pushed": False, "reason": "demo_item_blocked"}
+
     cred = _get_live_cred(marketplace_id, db_path=db_path)
     if not cred:
         return {"pushed": False, "reason": "not_authenticated"}

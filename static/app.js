@@ -457,6 +457,7 @@ function renderInventory() {
                 <span style="font-size:18px;font-weight:700;">${esc(item.title)}</span>
               </label>
               <div class="item-meta">
+                ${item.is_demo ? '<span class="badge badge-warning">TEST/DEMO &bull; Live Push Blocked</span>' : ''}
                 <span class="badge badge-primary">${esc(item.category)}</span>
                 <span class="badge badge-secondary">SKU: ${esc(item.sku)}</span>
                 <span class="badge badge-secondary">${esc(item.condition)}</span>

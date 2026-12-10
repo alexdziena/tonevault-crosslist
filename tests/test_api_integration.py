@@ -29,6 +29,7 @@ def test_state_and_fee_disclosure_gate(api_client: requests.Session, live_server
     assert len(data["marketplaces"]) == 10
     assert any(m["id"] == "depop" for m in data["marketplaces"])
     assert len(data["items"]) == 4
+    assert all(it["is_demo"] is True and "[TEST/DEMO]" in it["title"] for it in data["items"])
 
     disc = api_client.get(f"{live_server_url}/api/marketplaces/ebay/disclosure?price=1000&shipping=40&category=Amplifiers")
     assert disc.status_code == 200

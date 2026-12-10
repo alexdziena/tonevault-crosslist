@@ -1544,6 +1544,13 @@ function buildAuthFieldsHtml(mp, prefix) {
          Sign in via ${esc(mp.name)} OAuth Browser
        </md-outlined-button>`
     : '';
+  const callbackHint =
+    spec.supports_oauth && mp.id !== 'ebay'
+      ? `<div style="font-size:12px;margin-top:8px;padding:6px 10px;border-radius:8px;background:var(--md-sys-color-surface-container-high);">
+           <strong>OAuth Callback URL</strong> (register in ${esc(mp.name)} app settings):
+           <code class="mono" style="user-select:all;">${esc(window.location.origin)}/api/oauth/${esc(mp.id)}/callback</code>
+         </div>`
+      : '';
 
   return `
     <div class="fee-box">
@@ -1554,6 +1561,7 @@ function buildAuthFieldsHtml(mp, prefix) {
           : `<span class="badge badge-warning">Not Authenticated</span>`}
       </div>
       <div style="font-size:12px;margin-top:6px;color:var(--md-sys-color-on-surface-variant);">${esc(spec.instructions)}</div>
+      ${callbackHint}
       <div class="form-grid" style="margin-top:10px;">${fieldInputs}</div>
       <div class="btn-row" style="margin-top:12px;">
         <md-filled-tonal-button id="${prefix}-btn-verify" type="button">
@@ -1612,9 +1620,14 @@ function wireAuthPanelHandlers(mp, prefix, onUpdated) {
   if (oauthBtn) {
     oauthBtn.onclick = async () => {
       const form = collectAuthFormPayload(mp, prefix);
-      const clientId = form.api_key || '';
+      const clientId = (form.api_key || '').trim();
+      const clientSecret = (form.api_secret || '').trim();
       if (!clientId) {
         showSnackbar(`Enter your ${mp.name} Client ID / Keystring first to start OAuth sign-in.`, true);
+        return;
+      }
+      if (mp.id === 'etsy' && !clientSecret && !clientId.includes(':')) {
+        showSnackbar('Enter your Etsy Shared Secret too (required for Etsy x-api-key verification).', true);
         return;
       }
       try {
@@ -1622,7 +1635,7 @@ function wireAuthPanelHandlers(mp, prefix, onUpdated) {
           method: 'POST',
           body: JSON.stringify({
             client_id: clientId,
-            client_secret: form.api_secret || '',
+            client_secret: clientSecret,
             redirect_uri: mp.id === 'ebay' ? (form.shop_or_user_id || '') : undefined,
             use_sandbox: !!form.use_sandbox,
           }),

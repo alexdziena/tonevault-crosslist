@@ -494,7 +494,17 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     safe_err = html.escape(err)
                     html_err = f"<html><body style='font-family:sans-serif;padding:24px'><h2>OAuth Cancelled/Failed: {safe_err}</h2><p>You can close this window.</p></body></html>"
                     return self._send_bytes(HTTPStatus.BAD_REQUEST, "text/html; charset=utf-8", html_err.encode("utf-8"))
-                auth_res = exchange_oauth_code(state_tok, code)
+                try:
+                    auth_res = exchange_oauth_code(state_tok, code)
+                except MarketplaceAuthError as exc:
+                    safe_msg = html.escape(str(exc))
+                    html_fail = (
+                        "<html><body style='font-family:Roboto,sans-serif;padding:32px;background:#fff5f5;color:#1d1b20'>"
+                        "<h2>OAuth Verification Failed</h2>"
+                        f"<p>{safe_msg}</p>"
+                        "<p><a href='/'>Return to ToneVault Crosslist</a></p></body></html>"
+                    )
+                    return self._send_bytes(HTTPStatus.UNAUTHORIZED, "text/html; charset=utf-8", html_fail.encode("utf-8"))
                 safe_mp = html.escape(str(auth_res["marketplace_id"]))
                 safe_label = html.escape(str(auth_res["account_label"]))
                 html_ok = (

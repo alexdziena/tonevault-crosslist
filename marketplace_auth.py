@@ -79,14 +79,16 @@ AUTH_SPECS: Dict[str, Dict[str, Any]] = {
         "default_store_url": "https://www.etsy.com/your/shops/me/dashboard",
         "api_portal_url": "https://www.etsy.com/developers/your-apps",
         "api_portal_label": "Etsy Developer Apps",
-        "title": "Etsy Open API v3 (OAuth2 + Keystring)",
+        "title": "Etsy Open API v3 (OAuth2 PKCE + Keystring & Shared Secret)",
         "instructions": (
-            "Enter your Etsy App Keystring:SharedSecret (x-api-key) and OAuth2 Bearer Token (scope: listings_r), "
-            "or start the OAuth PKCE flow with your Etsy Keystring."
+            "Enter your Etsy App Keystring and Shared Secret from Etsy Developer Portal (Your Apps). "
+            "Register the Callback URL shown below in your Etsy app settings, make sure your app status is Approved/Active, "
+            "then click Sign in via Etsy OAuth Browser (or paste an existing OAuth2 Bearer token)."
         ),
         "fields": [
-            {"key": "api_key", "label": "Etsy x-api-key (keystring:shared_secret)", "secret": True, "required": True},
-            {"key": "access_token", "label": "Etsy OAuth2 Access Token (Bearer)", "secret": True, "required": False},
+            {"key": "api_key", "label": "Etsy Keystring (Client ID)", "secret": False, "required": True},
+            {"key": "api_secret", "label": "Etsy Shared Secret (required for x-api-key)", "secret": True, "required": True},
+            {"key": "access_token", "label": "Etsy OAuth2 Access Token (Bearer — auto-filled by OAuth)", "secret": True, "required": False},
             {"key": "shop_or_user_id", "label": "Etsy Shop ID (auto-detected if blank)", "secret": False, "required": False},
         ],
     },
@@ -434,16 +436,34 @@ def save_and_verify_credentials(
             profile = {"UserID": user_id}
 
     elif marketplace_id == "etsy":
-        if not api_key or not access_token:
-            raise MarketplaceAuthError("Etsy requires both x-api-key (keystring:shared_secret) and OAuth2 Bearer access_token.")
-        _, raw_me = _http_request(
-            "https://openapi.etsy.com/v3/application/users/me",
-            headers={
-                "x-api-key": api_key,
-                "Authorization": f"Bearer {access_token}",
-                "Accept": "application/json",
-            },
-        )
+        keystring, shared_secret, full_x_api_key = _normalize_etsy_api_key(api_key, api_secret)
+        if not keystring or not shared_secret:
+            raise MarketplaceAuthError(
+                "Etsy requires both your Keystring and Shared Secret (as of Feb 2026, Etsy requires x-api-key in keystring:shared_secret format)."
+            )
+        if not access_token:
+            raise MarketplaceAuthError(
+                "Etsy requires an OAuth2 Bearer access token. Click 'Sign in via Etsy OAuth Browser' after entering your Keystring and Shared Secret."
+            )
+        api_key = full_x_api_key
+        api_secret = shared_secret
+        try:
+            _, raw_me = _http_request(
+                "https://openapi.etsy.com/v3/application/users/me",
+                headers={
+                    "x-api-key": api_key,
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/json",
+                },
+            )
+        except MarketplaceAuthError as exc:
+            msg = str(exc)
+            if "API key not found" in msg or "incorrect shared secret" in msg or "HTTP 403" in msg:
+                raise MarketplaceAuthError(
+                    f"{msg} — Verify: (1) Keystring and Shared Secret are copied from the same app in Etsy Developer Portal with no extra spaces, "
+                    "and (2) your Etsy app status is Approved/Active (newly created or Pending apps return this 403 until Etsy finishes provisioning them)."
+                ) from exc
+            raise
         me = json.loads(raw_me)
         user_id = me.get("user_id")
         if not shop_or_user_id and me.get("shop_id"):
@@ -545,6 +565,20 @@ def save_and_verify_credentials(
     return get_auth_status_for_marketplace(marketplace_id, db_path=db_path)
 
 
+def _normalize_etsy_api_key(api_key: str, api_secret: str = "") -> Tuple[str, str, str]:
+    """Normalize Etsy keystring + shared_secret into (keystring, shared_secret, 'keystring:shared_secret')."""
+    raw_key = (api_key or "").strip()
+    raw_secret = (api_secret or "").strip()
+    if ":" in raw_key:
+        ks, embedded_secret = [p.strip() for p in raw_key.split(":", 1)]
+        secret = raw_secret or embedded_secret
+    else:
+        ks = raw_key
+        secret = raw_secret
+    full = f"{ks}:{secret}" if (ks and secret) else ks
+    return ks, secret, full
+
+
 def build_oauth_authorize_url(
     marketplace_id: str,
     client_id: str,
@@ -557,10 +591,22 @@ def build_oauth_authorize_url(
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
 
+    stored_client_id = client_id.strip()
+    stored_client_secret = client_secret.strip()
+
+    if marketplace_id == "etsy":
+        ks, secret, full_key = _normalize_etsy_api_key(stored_client_id, stored_client_secret)
+        if not ks or not secret:
+            raise MarketplaceAuthError(
+                "Etsy requires both your Keystring and Shared Secret before starting OAuth (x-api-key must be keystring:shared_secret)."
+            )
+        stored_client_id = full_key
+        stored_client_secret = secret
+
     _OAUTH_STATES[state_tok] = {
         "marketplace_id": marketplace_id,
-        "client_id": client_id,
-        "client_secret": client_secret,
+        "client_id": stored_client_id,
+        "client_secret": stored_client_secret,
         "redirect_uri": redirect_uri,
         "verifier": verifier,
         "use_sandbox": use_sandbox,
@@ -571,12 +617,13 @@ def build_oauth_authorize_url(
         host = "sandbox.reverb.com" if use_sandbox else "reverb.com"
         q = urllib.parse.urlencode(
             {
-                "client_id": client_id,
+                "client_id": stored_client_id,
                 "redirect_uri": redirect_uri,
                 "response_type": "code",
                 "scope": "read_listings write_listings read_profile read_orders",
                 "state": state_tok,
-            }
+            },
+            quote_via=urllib.parse.quote,
         )
         return f"https://{host}/oauth/authorize?{q}"
 
@@ -584,26 +631,29 @@ def build_oauth_authorize_url(
         host = "auth.sandbox.ebay.com" if use_sandbox else "auth.ebay.com"
         q = urllib.parse.urlencode(
             {
-                "client_id": client_id,
+                "client_id": stored_client_id,
                 "redirect_uri": redirect_uri,  # eBay RuName
                 "response_type": "code",
                 "scope": "https://api.ebay.com/oauth/api_scope/sell.inventory https://api.ebay.com/oauth/api_scope/sell.account.readonly",
                 "state": state_tok,
-            }
+            },
+            quote_via=urllib.parse.quote,
         )
         return f"https://{host}/oauth2/authorize?{q}"
 
     if marketplace_id == "etsy":
+        ks, _, _ = _normalize_etsy_api_key(stored_client_id, stored_client_secret)
         q = urllib.parse.urlencode(
             {
                 "response_type": "code",
-                "client_id": client_id.split(":")[0],
+                "client_id": ks,
                 "redirect_uri": redirect_uri,
-                "scope": "listings_r listings_w shops_r",
+                "scope": "listings_r listings_w shops_r transactions_r",
                 "state": state_tok,
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
-            }
+            },
+            quote_via=urllib.parse.quote,
         )
         return f"https://www.etsy.com/oauth/connect?{q}"
 
@@ -680,7 +730,7 @@ def exchange_oauth_code(state_tok: str, code: str, db_path: Optional[Path] = Non
         )
 
     if mp_id == "etsy":
-        keystring = client_id.split(":")[0]
+        keystring, shared_secret, full_key = _normalize_etsy_api_key(client_id, client_secret)
         body = urllib.parse.urlencode(
             {
                 "grant_type": "authorization_code",
@@ -702,7 +752,8 @@ def exchange_oauth_code(state_tok: str, code: str, db_path: Optional[Path] = Non
             {
                 "access_token": tok["access_token"],
                 "refresh_token": tok.get("refresh_token", ""),
-                "api_key": client_id,
+                "api_key": full_key,
+                "api_secret": shared_secret,
             },
             db_path=db_path,
         )

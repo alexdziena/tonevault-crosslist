@@ -600,3 +600,62 @@ def test_gross_sales_optimizer_and_reverb_ebay_offers(isolated_env, enable_prima
         )
         assert res_offer["remote_result"]["pushed"] is True
         assert any("send_offer_to_interested_buyers" in u for _, u, _ in sent_requests)
+
+
+def test_etsy_oauth_pkce_keystring_shared_secret_and_diagnostics(isolated_env) -> None:
+    """Verify Etsy OAuth PKCE requires keystring+shared_secret, encodes scopes with %20, and surfaces actionable 403 hints."""
+    import urllib.error
+    import urllib.parse
+    from io import BytesIO
+    from marketplace_auth import build_oauth_authorize_url, exchange_oauth_code
+
+    db_path, _ = isolated_env
+
+    # Missing shared secret rejected before opening OAuth
+    with pytest.raises(MarketplaceAuthError, match="Keystring and Shared Secret"):
+        build_oauth_authorize_url("etsy", "onlykeystring", "", "https://tonevault.example.com/api/oauth/etsy/callback")
+
+    # Separate keystring + shared_secret builds %20-encoded scope URL with bare keystring as client_id
+    auth_url = build_oauth_authorize_url(
+        "etsy", "mykeystring", "mysharedsecret", "https://tonevault.example.com/api/oauth/etsy/callback"
+    )
+    assert "client_id=mykeystring" in auth_url
+    assert "mysharedsecret" not in auth_url
+    assert "scope=listings_r%20listings_w%20shops_r%20transactions_r" in auth_url
+    parsed_qs = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)
+    state_tok = parsed_qs["state"][0]
+
+    captured_headers = {}
+
+    def fake_etsy_ok(req, timeout=15.0, **kwargs):
+        if "oauth/token" in req.full_url:
+            return MockHttpResponse(200, {"access_token": "12345.et_tok", "refresh_token": "12345.et_ref"})
+        if "users/me" in req.full_url:
+            captured_headers["x-api-key"] = req.headers.get("X-api-key") or req.headers.get("x-api-key")
+            return MockHttpResponse(200, {"user_id": 12345, "shop_id": 67890, "login_name": "ToneShop"})
+        raise AssertionError(f"Unexpected Etsy URL: {req.full_url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_etsy_ok):
+        res = exchange_oauth_code(state_tok, "auth-code-123", db_path=db_path)
+    assert captured_headers["x-api-key"] == "mykeystring:mysharedsecret"
+    assert res["authenticated"] is True
+    assert "67890" in res["account_label"]
+
+    # Etsy 403 API key error includes actionable approval / keystring:shared_secret hint
+    def fake_etsy_403(req, timeout=15.0, **kwargs):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            403,
+            "Forbidden",
+            hdrs={},
+            fp=BytesIO(b'{"error":"API key not found or not active, or incorrect shared secret for API key."}'),
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_etsy_403):
+        with pytest.raises(MarketplaceAuthError, match="Approved/Active"):
+            save_and_verify_credentials(
+                "etsy",
+                {"api_key": "mykeystring", "api_secret": "wrongsecret", "access_token": "12345.tok"},
+                db_path=db_path,
+            )
+

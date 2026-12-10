@@ -20,7 +20,7 @@
 - `shipping_optimizer.py`: Independent rate shopping (Pirate Ship, Shippo, EasyPost) vs. marketplace defaults (including Depop) & retail counter, with DIM weight, Zone 1-8, and >48" surcharge alerts.
 - `materials.py`: Pure-Python PDF 1.4 generator (4×6" thermal shipping label with vector barcode, gear care insert, itemized receipt), printable HTML views, and MIME `.eml` email receipts.
 - `inventory_ops.py`: Deduplication preview/commit, `bulk_update_items`, `export_marketplace_listings` / `export_sweetwater_gx_csv` (CSV & JSON export for Sweetwater, Mercari, OfferUp, Poshmark, Depop with resolved channel pricing & CSV formula escaping), and `delete_inventory` (`sku`, `skus`, `category`, `all` with double-confirmation enforcement and order snapshot preservation).
-- `static/`: Material Design 3 (`@material/web`) SPA (`index.html`, `styles.css`, `app.js`).
+- `static/`: Material Design 3 (`@material/web`) SPA (`index.html`, `styles.css`, `app.js` with URL-hash + `localStorage` active-tab persistence across reloads).
 
 ## Active Invariants & Operational Notes
 - **Secrets Protection**: `gear_crosslist.db*` stores live seller OAuth/API tokens and MUST stay ignored via `.gitignore`.

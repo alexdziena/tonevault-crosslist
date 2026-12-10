@@ -22,6 +22,19 @@ const TAB_TITLES = {
   offers: 'Direct Offers, Price Drops & Gross-Sales Optimizer',
 };
 
+const VALID_TABS = new Set(Object.keys(TAB_TITLES));
+const ACTIVE_TAB_STORAGE_KEY = 'tonevault.activeTab';
+
+function getInitialTab() {
+  const hashTab = (window.location.hash || '').replace(/^#/, '').trim();
+  if (VALID_TABS.has(hashTab)) return hashTab;
+  try {
+    const saved = localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
+    if (saved && VALID_TABS.has(saved)) return saved;
+  } catch (_) {}
+  return 'marketplaces';
+}
+
 function esc(val) {
   return String(val ?? '')
     .replace(/&/g, '&amp;')
@@ -61,15 +74,22 @@ async function refreshState() {
   renderAll();
 }
 
-function switchTab(tab) {
-  state.activeTab = tab;
+function switchTab(tab, { updateHash = true } = {}) {
+  const target = VALID_TABS.has(tab) ? tab : 'marketplaces';
+  state.activeTab = target;
+  try {
+    localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, target);
+  } catch (_) {}
+  if (updateHash && window.location.hash !== `#${target}`) {
+    history.replaceState(null, '', `#${target}`);
+  }
   document.querySelectorAll('.rail-item').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.tab === tab);
+    btn.classList.toggle('active', btn.dataset.tab === target);
   });
   document.querySelectorAll('.tab-panel').forEach((panel) => {
-    panel.classList.toggle('active', panel.id === `panel-${tab}`);
+    panel.classList.toggle('active', panel.id === `panel-${target}`);
   });
-  document.getElementById('page-title').textContent = TAB_TITLES[tab] || 'Dashboard';
+  document.getElementById('page-title').textContent = TAB_TITLES[target] || 'Dashboard';
   renderAll();
 }
 
@@ -2179,4 +2199,12 @@ setInterval(() => {
   });
 }, 1000);
 
+window.addEventListener('hashchange', () => {
+  const hashTab = (window.location.hash || '').replace(/^#/, '').trim();
+  if (VALID_TABS.has(hashTab) && hashTab !== state.activeTab) {
+    switchTab(hashTab, { updateHash: false });
+  }
+});
+
+switchTab(getInitialTab(), { updateHash: true });
 refreshState().catch((err) => showSnackbar(err.message, true));

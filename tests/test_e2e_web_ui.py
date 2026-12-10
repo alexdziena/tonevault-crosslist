@@ -135,6 +135,18 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     assert depop_payload["marketplace_id"] == "depop"
     assert depop_payload["exported_count"] == 2
 
+    # Reloading stays on the last visited application page (Inventory), not Channels
+    page.reload()
+    expect(page.locator("#panel-inventory")).to_be_visible()
+    expect(page.locator("#panel-marketplaces")).not_to_be_visible()
+    expect(page.locator("#page-title")).to_contain_text("Inventory")
+
+    # Even navigating back to bare root URL without hash restores Inventory from localStorage
+    base_root = page.url.split("#")[0]
+    page.goto(base_root)
+    expect(page.locator("#panel-inventory")).to_be_visible()
+    expect(page.locator("#page-title")).to_contain_text("Inventory")
+
 
 def test_e2e_import_dedup_and_intense_double_confirm_delete(ui_page: Page) -> None:
     page = ui_page

@@ -474,6 +474,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         if filename:
             self.send_header("Content-Disposition", f'inline; filename="{filename}"')
         self.end_headers()
@@ -644,8 +645,17 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             target = (STATIC_DIR / rel).resolve()
             if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            raw_bytes = target.read_bytes()
+            if rel == "index.html":
+                html_text = raw_bytes.decode("utf-8")
+                for asset in ("styles.css", "app.js"):
+                    asset_path = STATIC_DIR / asset
+                    if asset_path.is_file():
+                        digest = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:10]
+                        html_text = html_text.replace(f'"/{asset}"', f'"/{asset}?v={digest}"')
+                raw_bytes = html_text.encode("utf-8")
             ctype, _ = mimetypes.guess_type(str(target))
-            return self._send_bytes(HTTPStatus.OK, ctype or "application/octet-stream", target.read_bytes())
+            return self._send_bytes(HTTPStatus.OK, ctype or "application/octet-stream", raw_bytes)
 
         except ValueError as exc:
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

@@ -421,3 +421,17 @@ def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
     assert ok.status_code == 200
     assert "marketplaces" in ok.json()
 
+    # 6. Static index.html injects content-hash cache-busting query params and sends no-store headers
+    monkeypatch.delenv("REQUIRE_CF_ACCESS_EMAIL", raising=False)
+    idx = api_client.get(f"{live_server_url}/")
+    assert idx.status_code == 200
+    assert "no-store" in idx.headers.get("Cache-Control", "")
+    assert "/app.js?v=" in idx.text
+    assert "/styles.css?v=" in idx.text
+    js_match = idx.text.split('"/app.js?v=')[1].split('"')[0]
+    js_res = api_client.get(f"{live_server_url}/app.js?v={js_match}")
+    assert js_res.status_code == 200
+    assert "no-store" in js_res.headers.get("Cache-Control", "")
+    assert "btn-publish-channel" in js_res.text
+
+

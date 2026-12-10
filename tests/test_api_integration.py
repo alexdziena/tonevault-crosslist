@@ -303,3 +303,82 @@ def test_shipping_offers_and_order_materials_endpoints(api_client: requests.Sess
     assert pdf_after.status_code == 200
     html_after = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/insert.html")
     assert html_after.status_code == 200
+
+
+@pytest.mark.integration
+def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
+    live_server_url: str,
+    api_client: requests.Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify /healthz, proxy/PUBLIC_BASE_URL OAuth callback URLs, XSS escaping, and Cloudflare Access gate."""
+    # 1. /healthz works with no auth headers
+    hz = api_client.get(f"{live_server_url}/healthz")
+    assert hz.status_code == 200
+    assert hz.json() == {"status": "ok"}
+
+    # 2. OAuth callback respects X-Forwarded-Proto: https behind Cloudflare Tunnel
+    r_fwd = api_client.post(
+        f"{live_server_url}/api/oauth/reverb/start",
+        headers={"X-Forwarded-Proto": "https", "Host": "tonevault.example.com"},
+        json={"client_id": "cid-1"},
+    )
+    assert r_fwd.status_code == 200
+    assert "redirect_uri=https%3A%2F%2Ftonevault.example.com%2Fapi%2Foauth%2Freverb%2Fcallback" in r_fwd.json()["authorize_url"]
+
+    # 3. PUBLIC_BASE_URL overrides forwarded headers
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://gear.myshop.io/")
+    r_pub = api_client.post(
+        f"{live_server_url}/api/oauth/reverb/start",
+        headers={"X-Forwarded-Proto": "http", "Host": "spoofed.evil.test"},
+        json={"client_id": "cid-2"},
+    )
+    assert r_pub.status_code == 200
+    assert "redirect_uri=https%3A%2F%2Fgear.myshop.io%2Fapi%2Foauth%2Freverb%2Fcallback" in r_pub.json()["authorize_url"]
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+
+    # 4. OAuth error callback escapes HTML to prevent reflected XSS
+    xss = api_client.get(f"{live_server_url}/api/oauth/reverb/callback?error=%3Cscript%3Ealert(1)%3C/script%3E")
+    assert xss.status_code == 400
+    assert "<script>" not in xss.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in xss.text
+
+    # 5. REQUIRE_CF_ACCESS_EMAIL blocks requests lacking valid Cloudflare Access headers across verbs
+    monkeypatch.setenv("REQUIRE_CF_ACCESS_EMAIL", "owner@example.com")
+    assert api_client.get(f"{live_server_url}/healthz").status_code == 200
+    assert api_client.get(f"{live_server_url}/api/state").status_code == 403
+    assert api_client.post(f"{live_server_url}/api/poller/run", json={}).status_code == 403
+    assert api_client.patch(f"{live_server_url}/api/items/item-fender-strat", json={"title": "x"}).status_code == 403
+    assert api_client.put(f"{live_server_url}/api/items/item-fender-strat/pricing/reverb", json={}).status_code == 403
+    assert api_client.delete(f"{live_server_url}/api/marketplaces/reverb/auth").status_code == 403
+
+    # Missing JWT or wrong email still rejected
+    assert (
+        api_client.get(
+            f"{live_server_url}/api/state",
+            headers={"Cf-Access-Authenticated-User-Email": "owner@example.com"},
+        ).status_code
+        == 403
+    )
+    assert (
+        api_client.get(
+            f"{live_server_url}/api/state",
+            headers={
+                "Cf-Access-Authenticated-User-Email": "intruder@example.com",
+                "Cf-Access-Jwt-Assertion": "eyJ.fake.jwt",
+            },
+        ).status_code
+        == 403
+    )
+
+    # Matching email (case-insensitive) + JWT assertion succeeds
+    ok = api_client.get(
+        f"{live_server_url}/api/state",
+        headers={
+            "Cf-Access-Authenticated-User-Email": "Owner@Example.com",
+            "Cf-Access-Jwt-Assertion": "eyJ.valid-at-edge.jwt",
+        },
+    )
+    assert ok.status_code == 200
+    assert "marketplaces" in ok.json()
+

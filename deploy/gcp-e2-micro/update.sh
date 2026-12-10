@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Pull latest verified commits from origin/main, back up SQLite first, restart, and verify /healthz.
+# Usage: sudo bash /opt/tonevault/deploy/gcp-e2-micro/update.sh
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Please run as root (e.g., sudo bash /opt/tonevault/deploy/gcp-e2-micro/update.sh)" >&2
+  exit 1
+fi
+
+APP_DIR="/opt/tonevault"
+
+echo "==> Taking pre-deploy SQLite backup"
+systemctl start tonevault-backup.service
+
+echo "==> Pulling latest main branch"
+sudo -u tonevault git -C "$APP_DIR" fetch origin main
+sudo -u tonevault git -C "$APP_DIR" pull --ff-only origin main
+chmod +x "$APP_DIR/deploy/gcp-e2-micro/"*.sh
+
+echo "==> Refreshing systemd units & restarting tonevault"
+cp "$APP_DIR/deploy/gcp-e2-micro/tonevault.service" /etc/systemd/system/tonevault.service
+cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.service" /etc/systemd/system/tonevault-backup.service
+cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.timer" /etc/systemd/system/tonevault-backup.timer
+systemctl daemon-reload
+systemctl restart tonevault.service
+
+echo "==> Checking /healthz"
+for _ in $(seq 1 15); do
+  if curl -fsS http://127.0.0.1:8765/healthz; then
+    echo ""
+    echo "Update complete."
+    exit 0
+  fi
+  sleep 1
+done
+
+echo "Health check failed! Check logs with: journalctl -u tonevault -n 50" >&2
+exit 1

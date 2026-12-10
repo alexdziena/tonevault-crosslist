@@ -31,3 +31,6 @@ python3 app.py
 .venv/bin/pytest -m integration
 .venv/bin/pytest -m e2e
 ```
+
+## Deploying (GCP `e2-micro` + Cloudflare Tunnel & Access)
+See [deploy/gcp-e2-micro/README.md](deploy/gcp-e2-micro/README.md) for the Always Free Ubuntu 24.04 VPS setup (`systemd`, daily WAL-safe SQLite backups, zero open inbound ports via `cloudflared`, and Cloudflare Access + `REQUIRE_CF_ACCESS_EMAIL` verification).

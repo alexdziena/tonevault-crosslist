@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import mimetypes
 import os
@@ -60,6 +61,30 @@ from shipping_optimizer import compare_shipping_options
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _resolve_public_base_url(headers: Any) -> str:
+    """Resolve external origin (preferring PUBLIC_BASE_URL, then X-Forwarded-Proto + Host)."""
+    configured = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+    forwarded_proto = (headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    scheme = forwarded_proto if forwarded_proto in ("http", "https") else "http"
+    host_hdr = (headers.get("Host") or "127.0.0.1:8765").strip()
+    return f"{scheme}://{host_hdr}"
+
+
+def _check_cf_access_authorized(headers: Any) -> bool:
+    """Optional defense-in-depth gate when running behind Cloudflare Tunnel + Cloudflare Access."""
+    allowed_raw = os.environ.get("REQUIRE_CF_ACCESS_EMAIL", "").strip()
+    if not allowed_raw:
+        return True
+    allowed_emails = {e.strip().lower() for e in allowed_raw.split(",") if e.strip()}
+    if not allowed_emails:
+        return True
+    email = (headers.get("Cf-Access-Authenticated-User-Email") or "").strip().lower()
+    jwt_assertion = (headers.get("Cf-Access-Jwt-Assertion") or "").strip()
+    return bool(jwt_assertion and email in allowed_emails)
 
 
 def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
@@ -435,12 +460,28 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
+    def _enforce_access_gate(self, path: str) -> bool:
+        if path == "/healthz":
+            return True
+        if not _check_cf_access_authorized(self.headers):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cloudflare Access authentication required."})
+            return False
+        return True
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
 
+        if not self._enforce_access_gate(path):
+            return
+
         try:
+            if path == "/healthz":
+                conn = get_connection()
+                conn.execute("SELECT 1").fetchone()
+                return self._send_json(HTTPStatus.OK, {"status": "ok"})
+
             if path == "/api/state":
                 return self._send_json(HTTPStatus.OK, build_dashboard_state())
 
@@ -450,13 +491,16 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 state_tok = qs.get("state", [""])[0]
                 err = qs.get("error", [""])[0]
                 if err:
-                    html_err = f"<html><body style='font-family:sans-serif;padding:24px'><h2>OAuth Cancelled/Failed: {err}</h2><p>You can close this window.</p></body></html>"
+                    safe_err = html.escape(err)
+                    html_err = f"<html><body style='font-family:sans-serif;padding:24px'><h2>OAuth Cancelled/Failed: {safe_err}</h2><p>You can close this window.</p></body></html>"
                     return self._send_bytes(HTTPStatus.BAD_REQUEST, "text/html; charset=utf-8", html_err.encode("utf-8"))
                 auth_res = exchange_oauth_code(state_tok, code)
+                safe_mp = html.escape(str(auth_res["marketplace_id"]))
+                safe_label = html.escape(str(auth_res["account_label"]))
                 html_ok = (
                     "<html><body style='font-family:Roboto,sans-serif;padding:32px;background:#fdf7ff;color:#1d1b20'>"
-                    f"<h2>Authenticated {auth_res['marketplace_id']}!</h2>"
-                    f"<p>Signed in as <strong>{auth_res['account_label']}</strong>.</p>"
+                    f"<h2>Authenticated {safe_mp}!</h2>"
+                    f"<p>Signed in as <strong>{safe_label}</strong>.</p>"
                     "<script>if(window.opener){window.opener.postMessage({type:'oauth_complete'},'*');window.close();}</script>"
                     "<p><a href='/'>Return to ToneVault Crosslist</a></p></body></html>"
                 )
@@ -537,6 +581,9 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
+        if not self._enforce_access_gate(path):
+            return
+
         try:
             body = self._read_json()
 
@@ -563,8 +610,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/oauth/([^/]+)/start", path)
             if m:
                 mp_id = m.group(1)
-                host_hdr = self.headers.get("Host") or "127.0.0.1:8765"
-                default_cb = f"http://{host_hdr}/api/oauth/{mp_id}/callback"
+                default_cb = f"{_resolve_public_base_url(self.headers)}/api/oauth/{mp_id}/callback"
                 url = build_oauth_authorize_url(
                     marketplace_id=mp_id,
                     client_id=body["client_id"],
@@ -711,6 +757,8 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
+        if not self._enforce_access_gate(parsed.path):
+            return
         m = re.fullmatch(r"/api/marketplaces/([^/]+)/auth", parsed.path)
         if not m:
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
@@ -719,6 +767,8 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self) -> None:
         parsed = urlparse(self.path)
+        if not self._enforce_access_gate(parsed.path):
+            return
         m = re.fullmatch(r"/api/items/([^/]+)", parsed.path)
         if not m:
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
@@ -731,6 +781,8 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         parsed = urlparse(self.path)
+        if not self._enforce_access_gate(parsed.path):
+            return
         m = re.fullmatch(r"/api/items/([^/]+)/pricing/([^/]+)", parsed.path)
         if not m:
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
@@ -772,12 +824,21 @@ def start_background_workers(stop_event: threading.Event) -> threading.Thread:
     return t
 
 
-def run_server(port: int = 8765) -> None:
+def run_server(port: int = 8765, host: str = "127.0.0.1") -> None:
+    import signal
+
     init_db()
     stop_event = threading.Event()
     start_background_workers(stop_event)
-    server = ThreadingHTTPServer(("127.0.0.1", port), CrosslistRequestHandler)
-    print(f"ToneVault Material 3 Gear Crosslister running at http://127.0.0.1:{port}", flush=True)
+    server = ThreadingHTTPServer((host, port), CrosslistRequestHandler)
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    print(f"ToneVault Material 3 Gear Crosslister running at http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -788,4 +849,6 @@ def run_server(port: int = 8765) -> None:
 
 
 if __name__ == "__main__":
-    run_server(int(os.environ.get("PORT", "8765")))
+    bind_host = os.environ.get("HOST", "127.0.0.1").strip() or "127.0.0.1"
+    bind_port = int(os.environ.get("PORT", "8765"))
+    run_server(port=bind_port, host=bind_host)

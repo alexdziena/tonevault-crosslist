@@ -1,0 +1,13 @@
+[Unit]
+Description=ToneVault Crosslist Daily SQLite Online Backup
+
+[Service]
+Type=oneshot
+User=tonevault
+Group=tonevault
+EnvironmentFile=/etc/tonevault/env
+ExecStart=/opt/tonevault/deploy/gcp-e2-micro/backup-db.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tonevault

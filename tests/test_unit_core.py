@@ -389,7 +389,24 @@ def test_channel_urls_listing_urls_bulk_edit_and_bulk_sku_delete(isolated_env, e
 
     strat = next(i for i in dash["items"] if i["id"] == "item-fender-strat-62")
     reverb_ch = next(c for c in strat["channels"] if c["marketplace_id"] == "reverb")
-    assert reverb_ch["listing_url"].startswith("https://reverb.com/item/")
+    # Synthetic local placeholder is NOT a live published remote listing
+    assert reverb_ch["is_live_remote"] is False
+    assert reverb_ch["status"] == "local_draft"
+    assert reverb_ch["external_listing_id"] is None
+    assert reverb_ch["listing_url"] == ""
+
+    # Once linked to a real remote Reverb listing ID, is_live_remote=True and listing_url is populated
+    conn_u = get_connection(db_path)
+    conn_u.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '76111042' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'reverb'"
+    )
+    conn_u.commit()
+    dash_live = build_dashboard_state(db_path=db_path)
+    strat_live = next(i for i in dash_live["items"] if i["id"] == "item-fender-strat-62")
+    reverb_live = next(c for c in strat_live["channels"] if c["marketplace_id"] == "reverb")
+    assert reverb_live["is_live_remote"] is True
+    assert reverb_live["external_listing_id"] == "76111042"
+    assert reverb_live["listing_url"] == "https://reverb.com/item/76111042"
 
     res_bulk = bulk_update_items(
         ["item-fender-strat-62", "item-princeton-reverb"],

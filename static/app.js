@@ -445,23 +445,30 @@ function renderInventory() {
               : ch.pricing_mode === 'fixed'
               ? `Fixed (${money(ch.custom_price)})`
               : `${ch.percent_of_ref}% of ${ch.ref_marketplace_id}`;
+          const statusBadge = !ch.enabled
+            ? '<span class="badge badge-secondary">Disabled</span>'
+            : ch.is_live_remote
+            ? '<span class="badge badge-success">Live on Channel</span>'
+            : '<span class="badge badge-warning">Not Published (Local Draft)</span>';
           const linkCell =
-            ch.enabled && ch.listing_url
+            ch.enabled && ch.is_live_remote && ch.listing_url
               ? `<a href="${esc(ch.listing_url)}" target="_blank" rel="noopener" class="listing-link">
                    Live Listing <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
                  </a>`
+              : ch.enabled
+              ? '<span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Not published yet</span>'
               : '<span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Not listed</span>';
           return `
             <tr>
               <td>
                 <strong>${esc(ch.marketplace_name)}</strong>
-                ${ch.enabled ? '<span class="badge badge-success">Active</span>' : '<span class="badge badge-warning">Disabled</span>'}
+                ${statusBadge}
               </td>
-              <td class="mono">${esc(ch.external_listing_id || '—')}</td>
+              <td class="mono">${ch.is_live_remote ? esc(ch.external_listing_id) : '—'}</td>
               <td>${linkCell}</td>
               <td><strong>${money(ch.resolved_price)}</strong><br><span style="font-size:11px;color:var(--md-sys-color-on-surface-variant);">${esc(ruleText)}</span></td>
               <td>${money(ch.estimated_fees.total_fees)} <span style="font-size:11px;">(${ch.estimated_fees.effective_fee_pct}%)</span></td>
-              <td><strong>${ch.enabled ? ch.synced_quantity : '—'}</strong></td>
+              <td><strong>${ch.enabled && ch.is_live_remote ? ch.synced_quantity : '—'}</strong></td>
               <td class="mono">rev ${ch.synced_attribute_revision} / tok ${ch.last_fencing_token}</td>
             </tr>
           `;
@@ -550,10 +557,6 @@ function renderInventory() {
         <div class="section-sub">Attribute changes in the app or polled from any marketplace propagate automatically across every active channel.</div>
       </div>
       <div class="btn-row">
-        <md-outlined-button id="btn-export-sweetwater-csv" ${items.length ? '' : 'disabled'}>
-          <md-icon slot="icon">file_download</md-icon>
-          Export Sweetwater GX CSV${selectedCount ? ` (${selectedCount})` : ''}
-        </md-outlined-button>
         <md-filled-tonal-button id="btn-open-import">
           <md-icon slot="icon">cloud_download</md-icon>
           Import from Marketplace
@@ -633,7 +636,6 @@ function renderInventory() {
     ${items.length ? html : `<div class="m3-card"><strong>Inventory is empty.</strong> Click <strong>Add Gear</strong> or <strong>Import from Marketplace</strong> to add musical equipment.</div>`}
   `;
 
-  document.getElementById('btn-export-sweetwater-csv').addEventListener('click', exportSweetwaterGxCsv);
   document.getElementById('btn-export-channel-csv').addEventListener('click', () => {
     const mpId = document.getElementById('export-channel-select').value;
     exportMarketplaceListings(mpId, 'csv');

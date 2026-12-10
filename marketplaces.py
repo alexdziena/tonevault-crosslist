@@ -623,8 +623,13 @@ def push_listing_to_marketplace(
             )
             return {"status": "rejected_stale_token", "listing": existing_dict}
 
-        listing_url = existing_dict.get("listing_url") or build_marketplace_listing_url(
-            marketplace_id, existing_dict.get("external_listing_id", "")
+        from live_sync import _is_synthetic_local_id
+
+        existing_ext = existing_dict.get("external_listing_id", "")
+        listing_url = (
+            existing_dict.get("listing_url") or build_marketplace_listing_url(marketplace_id, existing_ext)
+            if not _is_synthetic_local_id(existing_ext)
+            else ""
         )
         conn.execute(
             """
@@ -650,7 +655,7 @@ def push_listing_to_marketplace(
         ext_seed = hashlib.sha1(f"{marketplace_id}:{item['sku']}".encode()).hexdigest()[:10].upper()
         ext_id = f"{marketplace_id[:3].upper()}-{ext_seed}"
         listing_id = f"lst-{marketplace_id}-{item['id']}"
-        listing_url = build_marketplace_listing_url(marketplace_id, ext_id)
+        listing_url = ""
         conn.execute(
             """
             INSERT INTO item_marketplace_listings (

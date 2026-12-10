@@ -117,10 +117,14 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
             (item["id"],),
         ).fetchall()
         listings_map = {r["marketplace_id"]: row_to_dict(r) for r in listings_rows}
+        from live_sync import _is_synthetic_local_id
+
         channels = []
         for mp in mps:
             mp_id = mp["id"]
             lst = listings_map.get(mp_id)
+            ext_id = lst["external_listing_id"] if lst else None
+            is_live_remote = bool(lst and ext_id and not _is_synthetic_local_id(ext_id))
             price = resolved.get(mp_id, float(item["base_price"]))
             fee_calc = calculate_marketplace_fees(
                 mp,
@@ -134,8 +138,13 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
                     "marketplace_name": mp["name"],
                     "domain": mp["domain"],
                     "enabled": bool(mp["enabled"]),
-                    "status": lst["status"] if lst else ("pending_sync" if mp["enabled"] else "channel_disabled"),
-                    "external_listing_id": lst["external_listing_id"] if lst else None,
+                    "is_live_remote": is_live_remote,
+                    "status": (
+                        "channel_disabled"
+                        if not mp["enabled"]
+                        else (lst["status"] if (lst and is_live_remote) else "local_draft")
+                    ),
+                    "external_listing_id": ext_id if is_live_remote else None,
                     "pricing_mode": lst["pricing_mode"] if lst else "match_base",
                     "custom_price": lst["custom_price"] if lst else None,
                     "ref_marketplace_id": lst["ref_marketplace_id"] if lst else None,
@@ -145,9 +154,9 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
                     "synced_attribute_revision": lst["synced_attribute_revision"] if lst else 0,
                     "last_fencing_token": lst["last_fencing_token"] if lst else 0,
                     "listing_url": (
-                        lst.get("listing_url") or build_marketplace_listing_url(mp_id, lst.get("external_listing_id") or "")
+                        lst.get("listing_url") or build_marketplace_listing_url(mp_id, ext_id or "")
                     )
-                    if (lst and lst["status"] != "channel_disabled")
+                    if (lst and is_live_remote and mp["enabled"])
                     else "",
                     "watchers_count": int(lst.get("watchers_count") or 0) if lst else 0,
                     "views_count": int(lst.get("views_count") or 0) if lst else 0,

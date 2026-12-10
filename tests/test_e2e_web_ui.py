@@ -79,9 +79,11 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     expect(page.locator("#item-dialog")).not_to_be_visible()
     expect(page.locator("#panel-inventory .item-card")).to_have_count(5)
 
-    # Verify Live Listing links appear on active channel rows
+    # Newly created local items have NOT been published remotely -> show Not Published (Local Draft) and 0 fake Live Listing links
     first_card = page.locator("#panel-inventory .item-card").first
-    expect(first_card.locator("a.listing-link")).to_have_count(2)
+    expect(first_card.locator("a.listing-link")).to_have_count(0)
+    expect(first_card).to_contain_text("Not Published (Local Draft)")
+    expect(page.locator("#btn-export-sweetwater-csv")).to_have_count(0)
 
     # Configure % of Another Marketplace pricing on the newly created item
     first_card.locator(".btn-config-pricing").click()
@@ -112,10 +114,11 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     expect(page.locator("#panel-inventory .item-card").nth(0)).to_contain_text("Origin: 10001")
     expect(page.locator("#panel-inventory .item-card").nth(1)).to_contain_text("Origin: 10001")
 
-    # Export selected 2 SKUs to Sweetwater Gear Exchange Bulk Imports CSV
-    expect(page.locator("#btn-export-sweetwater-csv")).to_contain_text("Export Sweetwater GX CSV (2)")
+    # Export selected 2 SKUs to Sweetwater Gear Exchange Bulk Imports CSV via unified dropdown
+    page.locator("#export-channel-select").select_option("sweetwater")
+    expect(page.locator("#btn-export-channel-csv")).to_contain_text("Export CSV (2)")
     with page.expect_download() as dl_info:
-        page.locator("#btn-export-sweetwater-csv").click()
+        page.locator("#btn-export-channel-csv").click()
     dl = dl_info.value
     assert dl.suggested_filename.startswith("sweetwater-gx-drafts-")
     assert dl.suggested_filename.endswith(".csv")

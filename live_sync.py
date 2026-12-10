@@ -15,17 +15,25 @@ from db import get_connection, log_sync_event, row_to_dict
 from marketplace_auth import MarketplaceAuthError, _http_request, refresh_marketplace_token
 
 
+_SYNTHETIC_LOCAL_PREFIXES = (
+    "REV-",
+    "EBY-",
+    "EBA-",
+    "ETS-",
+    "DEP-",
+    "FAC-",
+    "BON-",
+    "SWE-",
+    "MER-",
+    "POS-",
+    "OFF-",
+)
+
+
 def _is_synthetic_local_id(ext_id: str) -> bool:
     """Detect locally generated placeholder IDs that do not exist remotely on the channel."""
     up = (ext_id or "").strip().upper()
-    return (
-        not up
-        or up.endswith("-PENDING")
-        or up.startswith("REV-")
-        or up.startswith("EBY-")
-        or up.startswith("ETS-")
-        or up.startswith("DEP-")
-    )
+    return not up or up.endswith("-PENDING") or up.startswith(_SYNTHETIC_LOCAL_PREFIXES)
 
 
 def _depop_product_path(external_listing_id: str) -> str:

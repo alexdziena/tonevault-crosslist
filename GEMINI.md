@@ -18,5 +18,6 @@ For **every** code or configuration edit in this repository:
 3. **Update Memory & Push**: Update `.agents/MEMORY.md`, commit with a clear message, and push to `origin/main` (`https://github.com/alexdziena/tonevault-crosslist`).
 
 ## 3. Security & Privacy Boundaries
-- Never commit `*.db*` (`gear_crosslist.db`), `.venv/`, or `generated_materials/`.
+- Never commit `*.db*` (`gear_crosslist.db`), `.venv/`, `generated_materials/`, or `*transcript*.txt`.
+- Never add conversations between the user and an agent (including chat logs or `*transcript*.txt` files) to any public or shared resource (public GitHub repositories, shared Google Drives or shared folders, public links, etc.) unless the user explicitly asks to do so **and** confirms after an explicit "Are you sure?" check. Store private transcripts only in verified owner-only private destinations (e.g., a private Google Drive folder).
 - Never disable TLS certificate verification (`ssl.CERT_NONE`) or bypass marketplace authentication/anti-bot controls.

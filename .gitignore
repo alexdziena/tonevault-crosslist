@@ -17,5 +17,8 @@ generated_materials/
 test-results/
 playwright-report/
 
+# Agent conversation transcripts (private — never commit to public repo)
+*transcript*.txt
+
 # macOS
 .DS_Store

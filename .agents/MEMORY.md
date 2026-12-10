@@ -23,5 +23,6 @@
 
 ## Active Invariants & Operational Notes
 - **Secrets Protection**: `gear_crosslist.db*` stores live seller OAuth/API tokens and MUST stay ignored via `.gitignore`.
+- **Conversation Privacy**: Never add agent conversations or `*transcript*.txt` files to public/shared resources (public GitHub repo, shared Drive/folder, etc.) without explicit user request and an "Are you sure?" confirmation; `*transcript*.txt` is ignored via `.gitignore`.
 - **Sandbox vs Live Network**: Integration/E2E tests bind localhost ports and run Chrome; unit tests run fully inside the sandbox. Live server `app.py` requires outbound HTTPS access to reach `api.reverb.com`, `api.ebay.com`, and `openapi.etsy.com`.
 - **Current Live State Note**: Live Reverb account (`alexs-boutique-2155`) was authenticated by the user; keep live Reverb listings untouched during automated verification.

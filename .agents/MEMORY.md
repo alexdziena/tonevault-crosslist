@@ -1,7 +1,7 @@
 # ToneVault Crosslist — Project Working Memory
 
 - **Repository**: `https://github.com/alexdziena/tonevault-crosslist` (branch `main`, remote `origin`)
-- **Project Directory**: `/Users/alexdziena/.gemini/antigravity/scratch/gear-crosslist`
+- **Project Directory**: `/Users/alexdziena/Projects/tonevault-crosslist`
 - **Runtime**: Python 3.9 stdlib HTTP server (`python3 app.py`, default `http://127.0.0.1:8765`), SQLite WAL (`gear_crosslist.db`).
 - **Test Environment**: `.venv/bin/pytest -v` (`pytest`, `playwright`, `pytest-playwright`, `requests`, Chrome channel).
   - Latest verified test baseline: **29 passed** (`20` unit, `5` REST API integration, `4` Playwright E2E) in `tests/`.

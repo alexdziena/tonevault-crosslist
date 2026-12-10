@@ -26,7 +26,11 @@ from inventory_ops import (
     export_sweetwater_gx_csv,
     preview_marketplace_import,
 )
-from live_sync import poll_live_marketplace_orders
+from live_sync import (
+    bulk_publish_items_to_marketplace,
+    poll_live_marketplace_orders,
+    publish_item_to_marketplace,
+)
 from marketplace_auth import (
     MarketplaceAuthError,
     build_oauth_authorize_url,
@@ -166,6 +170,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
                 }
             )
         item["is_demo"] = bool(item.get("is_demo"))
+        item["image_urls"] = json.loads(item.get("image_urls_json") or "[]")
         item["channels"] = channels
         item["shipping_preview"] = compare_shipping_options(
             weight_lbs=float(item["weight_lbs"]),
@@ -246,6 +251,7 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
     total_qty = int(payload.get("total_quantity") or 1)
     if total_qty < 1:
         raise ValueError("total_quantity must be >= 1.")
+    image_urls = [str(u).strip() for u in (payload.get("image_urls") or []) if str(u).strip()][:10]
 
     conn.execute(
         """
@@ -253,8 +259,8 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             id, sku, title, description, brand, model, category, condition,
             year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
             base_price, total_quantity, reserved_quantity, sold_quantity,
-            attribute_revision, origin_zip, is_demo, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?)
+            attribute_revision, origin_zip, is_demo, image_urls_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?)
         """,
         (
             item_id,
@@ -276,6 +282,7 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             total_qty,
             payload.get("origin_zip") or "37203",
             1 if payload.get("is_demo") else 0,
+            json.dumps(image_urls),
             now,
             now,
         ),
@@ -720,6 +727,23 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     updates=body.get("updates", {}),
                 )
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
+            if path == "/api/inventory/publish":
+                res = bulk_publish_items_to_marketplace(
+                    item_ids=body.get("item_ids", []),
+                    marketplace_id=body["marketplace_id"],
+                    activate=bool(body.get("activate", False)),
+                )
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/items/([^/]+)/publish/([^/]+)", path)
+            if m:
+                res = publish_item_to_marketplace(
+                    item_id=m.group(1),
+                    marketplace_id=m.group(2),
+                    activate=bool(body.get("activate", False)),
+                )
+                return self._send_json(HTTPStatus.OK, {"result": res, "state": build_dashboard_state()})
 
             m = re.fullmatch(r"/api/items/([^/]+)/simulate-external-edit", path)
             if m:

@@ -360,6 +360,11 @@ def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
     assert r_depop.json()["authorize_url"].startswith("https://www.depop.com/settings/oauth/apps/?")
     assert "redirect_uri=https%3A%2F%2Ftonevault.example.com%2Fapi%2Foauth%2Fdepop%2Fcallback" in r_depop.json()["authorize_url"]
 
+    # 2b. Live publish endpoint rejects demo items with HTTP 428
+    r_demo_pub = api_client.post(f"{live_server_url}/api/items/item-fender-strat-62/publish/etsy", json={"activate": False})
+    assert r_demo_pub.status_code == 428
+    assert "is_demo=True" in r_demo_pub.json()["error"]
+
     # 3. PUBLIC_BASE_URL overrides forwarded headers
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://gear.myshop.io/")
     r_pub = api_client.post(

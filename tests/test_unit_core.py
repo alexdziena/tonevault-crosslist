@@ -1166,6 +1166,167 @@ def test_demo_items_titled_flagged_and_gated_from_live_pushes(isolated_env, enab
     assert live_ok["pushed"] is True
 
 
+def test_live_publish_to_etsy_facebook_depop_with_reverb_photo_backfill_and_demo_gate(
+    isolated_env, enable_primary_channels
+) -> None:
+    """Verify real POST publish to Etsy (draft + multipart photo upload + Reverb backfill), Facebook Catalog, Depop, duplicate prevention, and is_demo blocking."""
+    from app import build_dashboard_state, create_item_record
+    from live_sync import bulk_publish_items_to_marketplace, publish_item_to_marketplace
+
+    db_path, _ = isolated_env
+    enable_primary_channels("reverb", "etsy", "facebook", "depop")
+    conn = get_connection(db_path)
+    now = time.time()
+
+    for mp_id, tok, key, shop in (
+        ("reverb", "rev_tok", "", "3876253"),
+        ("etsy", "et_tok", "myks:mysec", "69605296"),
+        ("facebook", "fb_tok", "", "1104382315959903"),
+        ("depop", "dp_tok", "", "97082934"),
+    ):
+        conn.execute(
+            """
+            INSERT INTO marketplace_credentials (
+                marketplace_id, auth_mode, access_token, api_key, shop_or_user_id, account_label, verified_at
+            ) VALUES (?, 'token', ?, ?, ?, ?, ?)
+            """,
+            (mp_id, tok, key, shop, f"Seller {mp_id}", now),
+        )
+
+    # 1. Demo item is strictly blocked from publishing (ZERO HTTP calls)
+    with patch("urllib.request.urlopen", side_effect=AssertionError("Must never hit network for demo item!")):
+        with pytest.raises(PermissionError, match="is_demo=True"):
+            publish_item_to_marketplace("item-fender-strat-62", "etsy", db_path=db_path)
+
+    # 2. Create real item linked to Reverb (with empty image_urls_json -> tests automatic Reverb photo backfill!)
+    real = create_item_record(
+        {
+            "sku": "REV-76111042",
+            "title": "Yamaha CS2X Control Synthesizer 1999 - Silver",
+            "description": "Classic 1999 Yamaha CS2X synth in great condition.",
+            "brand": "Yamaha",
+            "model": "CS2X",
+            "category": "Synths & Keyboards",
+            "condition": "Very Good",
+            "year": "1999",
+            "base_price": 425.00,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    conn.execute(
+        """
+        UPDATE item_marketplace_listings
+        SET external_listing_id = '76111042', listing_url = 'https://reverb.com/item/76111042-yamaha-cs2x'
+        WHERE item_id = ? AND marketplace_id = 'reverb'
+        """,
+        (real["id"],),
+    )
+    conn.commit()
+
+    class MockBytesResponse:
+        def __init__(self, status: int, data: bytes, ctype: str = "application/json"):
+            self.status = status
+            self._data = data
+            self.headers = {"Content-Type": ctype}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._data if n < 0 else self._data[:n]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    calls = []
+
+    def fake_publish_http(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        method = req.get_method()
+        calls.append((method, url))
+        if "api.reverb.com/api/listings/76111042" in url:
+            return MockHttpResponse(
+                200,
+                {
+                    "id": 76111042,
+                    "photos": [
+                        {"_links": {"full": {"href": "https://rvb-img.reverb.com/cs2x-front.jpg"}}},
+                        {"_links": {"full": {"href": "https://rvb-img.reverb.com/cs2x-back.jpg"}}},
+                    ],
+                },
+            )
+        if "rvb-img.reverb.com/" in url:
+            return MockBytesResponse(200, b"\xff\xd8\xff\xe0FAKEJPEG", "image/jpeg")
+        if "openapi.etsy.com/v3/application/seller-taxonomy/nodes" in url:
+            return MockHttpResponse(
+                200,
+                {"results": [{"id": 1162, "name": "Musical Instruments", "children": [{"id": 2201, "name": "Synthesizers"}]}]},
+            )
+        if "shipping-profiles" in url:
+            return MockHttpResponse(200, {"results": [{"shipping_profile_id": 55501}]})
+        if "readiness-state-definitions" in url:
+            return MockHttpResponse(200, {"results": [{"readiness_state_id": 88801}]})
+        if url.endswith("/shops/69605296/listings") and method == "POST":
+            body = req.data.decode("utf-8")
+            assert "taxonomy_id=2201" in body
+            assert "shipping_profile_id=55501" in body
+            assert "readiness_state_id=88801" in body
+            assert "when_made=1990s" in body
+            assert "price=425.00" in body
+            return MockHttpResponse(201, {"listing_id": 1888999000, "state": "draft"})
+        if "/listings/1888999000/images" in url and method == "POST":
+            assert b"FAKEJPEG" in req.data
+            return MockHttpResponse(201, {"listing_image_id": 999111})
+        if "graph.facebook.com/v20.0/1104382315959903/products" in url and method == "POST":
+            body = req.data.decode("utf-8")
+            assert "retailer_id=REV-76111042" in body
+            assert "price=42500" in body
+            assert "currency=USD" in body
+            assert "cs2x-front.jpg" in body
+            return MockHttpResponse(200, {"id": "990011223344"})
+        if "partnerapi.depop.com/api/v1/products/" in url and method == "POST":
+            payload = json.loads(req.data.decode("utf-8"))
+            assert payload["price_amount"] == "425.00"
+            assert len(payload["pictures"]) == 2
+            return MockHttpResponse(201, {"product_id": 7711223, "slug": "yamaha-cs2x-7711223"})
+        raise AssertionError(f"Unexpected publish HTTP call: {method} {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_publish_http):
+        # Publish Etsy draft (backfills Reverb photos, uploads 2 photos via multipart, stays draft!)
+        et_res = publish_item_to_marketplace(real["id"], "etsy", activate=False, db_path=db_path)
+        assert et_res["published"] is True
+        assert et_res["status"] == "draft"
+        assert et_res["external_listing_id"] == "1888999000"
+        assert et_res["uploaded_photos"] == 2
+
+        # Second publish to Etsy does NOT duplicate
+        et_dup = publish_item_to_marketplace(real["id"], "etsy", activate=False, db_path=db_path)
+        assert et_dup["published"] is False
+        assert et_dup["already_live"] is True
+
+        # Publish to Facebook Catalog & Depop using the cached Reverb photo URLs
+        fb_res = publish_item_to_marketplace(real["id"], "facebook", db_path=db_path)
+        assert fb_res["published"] is True
+        assert fb_res["external_listing_id"] == "990011223344"
+        assert fb_res["status"] == "active"
+
+        bulk_res = bulk_publish_items_to_marketplace(
+            ["item-fender-strat-62", real["id"]], "depop", db_path=db_path
+        )
+        assert bulk_res["published_count"] == 1
+        assert bulk_res["error_count"] == 1  # Demo item rejected!
+
+    dash = build_dashboard_state(db_path=db_path)
+    it_state = next(i for i in dash["items"] if i["id"] == real["id"])
+    assert len(it_state["image_urls"]) == 2
+    by_mp = {c["marketplace_id"]: c for c in it_state["channels"]}
+    assert by_mp["etsy"]["is_live_remote"] is True and by_mp["etsy"]["status"] == "draft"
+    assert by_mp["facebook"]["is_live_remote"] is True and by_mp["facebook"]["external_listing_id"] == "990011223344"
+    assert by_mp["depop"]["is_live_remote"] is True and by_mp["depop"]["external_listing_id"] == "7711223"
+
+
+
 
 
 

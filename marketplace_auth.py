@@ -1195,6 +1195,14 @@ def _fetch_reverb_live_listings(access_token: str, use_sandbox: bool) -> List[Di
             cats = l.get("categories") or []
             cat_name = cats[0].get("full_name", "") if cats else ""
             stats = l.get("stats") or {}
+            photo_urls: List[str] = []
+            for ph in l.get("photos") or []:
+                ph_links = ph.get("_links") or {}
+                for size_key in ("full", "large_crop", "small_crop", "thumbnail"):
+                    href = (ph_links.get(size_key) or {}).get("href")
+                    if href:
+                        photo_urls.append(str(href))
+                        break
             results.append(
                 {
                     "remote_id": str(l["id"]),
@@ -1213,6 +1221,7 @@ def _fetch_reverb_live_listings(access_token: str, use_sandbox: bool) -> List[Di
                     "watchers_count": int(stats.get("watches") or l.get("watches_count") or 0),
                     "views_count": int(stats.get("views") or 0),
                     "url": ((l.get("_links") or {}).get("web") or {}).get("href", ""),
+                    "image_urls": photo_urls[:10],
                 }
             )
         nxt = ((data.get("_links") or {}).get("next") or {}).get("href")
@@ -1436,7 +1445,7 @@ def _fetch_bonanza_live_listings(dev_name: str, cert_name: str, booth_name: str)
 def _fetch_facebook_live_listings(access_token: str, catalog_id: str) -> List[Dict[str, Any]]:
     _, raw = _http_request(
         f"https://graph.facebook.com/v20.0/{urllib.parse.quote(catalog_id)}/products"
-        f"?fields=id,retailer_id,name,description,brand,condition,price,availability,inventory&limit=100"
+        f"?fields=id,retailer_id,name,description,brand,condition,price,availability,inventory,image_url,url&limit=100"
         f"&access_token={urllib.parse.quote(access_token)}",
         headers={"Accept": "application/json"},
     )
@@ -1449,6 +1458,7 @@ def _fetch_facebook_live_listings(access_token: str, catalog_id: str) -> List[Di
         if qty < 1:
             continue
         price_str = str(p.get("price") or "0").replace("$", "").replace(",", "").split()[0]
+        img_url = str(p.get("image_url") or "").strip()
         results.append(
             {
                 "remote_id": str(p["id"]),
@@ -1464,6 +1474,8 @@ def _fetch_facebook_live_listings(access_token: str, catalog_id: str) -> List[Di
                 "serial_number": "",
                 "price": float(price_str or 0.0),
                 "quantity": qty,
+                "url": str(p.get("url") or ""),
+                "image_urls": [img_url] if img_url else [],
             }
         )
     return results
@@ -1508,6 +1520,11 @@ def _fetch_depop_live_listings(access_token: str, use_sandbox: bool) -> List[Dic
                 price = 0.0
             colours = p.get("colour") or []
             finish = ", ".join(str(c) for c in colours) if isinstance(colours, list) else str(colours or "")
+            pic_urls = [
+                str(pic.get("url")).strip()
+                for pic in (p.get("pictures") or [])
+                if isinstance(pic, dict) and pic.get("url")
+            ]
             results.append(
                 {
                     "remote_id": pid or slug,
@@ -1524,6 +1541,7 @@ def _fetch_depop_live_listings(access_token: str, use_sandbox: bool) -> List[Dic
                     "price": round(price, 2),
                     "quantity": qty,
                     "url": f"https://www.depop.com/products/{urllib.parse.quote(slug or pid)}/" if (slug or pid) else "",
+                    "image_urls": pic_urls[:10],
                 }
             )
         meta = data.get("meta") or {}

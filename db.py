@@ -98,6 +98,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             seller_name TEXT NOT NULL DEFAULT 'ToneVault Used Gear',
             seller_email TEXT NOT NULL DEFAULT 'orders@tonevaultgear.local',
             is_demo INTEGER NOT NULL DEFAULT 0,
+            image_urls_json TEXT NOT NULL DEFAULT '[]',
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL
         );
@@ -251,6 +252,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
     item_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(items)").fetchall()}
     if "is_demo" not in item_cols:
         conn.execute("ALTER TABLE items ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;")
+    if "image_urls_json" not in item_cols:
+        conn.execute("ALTER TABLE items ADD COLUMN image_urls_json TEXT NOT NULL DEFAULT '[]';")
     for demo_id in ("item-fender-strat-62", "item-strymon-bigsky", "item-princeton-reverb", "item-prophet-rev2"):
         row = conn.execute("SELECT title, is_demo FROM items WHERE id = ?", (demo_id,)).fetchone()
         if row:

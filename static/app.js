@@ -445,18 +445,33 @@ function renderInventory() {
               : ch.pricing_mode === 'fixed'
               ? `Fixed (${money(ch.custom_price)})`
               : `${ch.percent_of_ref}% of ${ch.ref_marketplace_id}`;
+          const mpObj = mps.find((m) => m.id === ch.marketplace_id);
+          const isPublishableApi = ['etsy', 'facebook', 'reverb', 'depop', 'ebay'].includes(ch.marketplace_id);
+          const canPublish = ch.enabled && !ch.is_live_remote && !item.is_demo && isPublishableApi && !!mpObj?.auth?.authenticated;
+          const isDraftChannel = ['etsy', 'reverb', 'ebay'].includes(ch.marketplace_id);
           const statusBadge = !ch.enabled
             ? '<span class="badge badge-secondary">Disabled</span>'
+            : ch.is_live_remote && ch.status === 'draft'
+            ? '<span class="badge badge-primary">Draft on Channel</span>'
             : ch.is_live_remote
             ? '<span class="badge badge-success">Live on Channel</span>'
             : '<span class="badge badge-warning">Not Published (Local Draft)</span>';
           const linkCell =
             ch.enabled && ch.is_live_remote && ch.listing_url
               ? `<a href="${esc(ch.listing_url)}" target="_blank" rel="noopener" class="listing-link">
-                   Live Listing <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
+                   ${ch.status === 'draft' ? 'View Draft' : 'Live Listing'} <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
                  </a>`
+              : canPublish
+              ? `<md-outlined-button class="btn-publish-channel" data-item="${esc(item.id)}" data-mp="${esc(ch.marketplace_id)}" style="--md-outlined-button-container-height:30px;">
+                   <md-icon slot="icon">publish</md-icon>
+                   ${isDraftChannel ? 'Create Draft' : 'Publish Live'}
+                 </md-outlined-button>`
+              : ch.enabled && item.is_demo
+              ? '<span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Demo — Push Blocked</span>'
+              : ch.enabled && isPublishableApi && !mpObj?.auth?.authenticated
+              ? '<span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Auth required on Channels</span>'
               : ch.enabled
-              ? '<span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Not published yet</span>'
+              ? '<span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Use CSV/JSON Export</span>'
               : '<span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Not listed</span>';
           return `
             <tr>
@@ -549,12 +564,19 @@ function renderInventory() {
   const catOptions = categories.length
     ? categories.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')
     : '<option value="">No categories</option>';
+  const authPublishMps = mps.filter(
+    (m) => m.enabled && m.auth?.authenticated && ['etsy', 'facebook', 'reverb', 'depop', 'ebay'].includes(m.id)
+  );
+  const nonDemoSelectedIds = [...state.selectedItemIds].filter((id) => {
+    const it = items.find((x) => x.id === id);
+    return it && !it.is_demo;
+  });
 
   document.getElementById('panel-inventory').innerHTML = `
     <div class="section-header">
       <div>
-        <h2>Catalog &amp; Multi-Channel Sync (${enabledCount} Marketplaces Live)</h2>
-        <div class="section-sub">Attribute changes in the app or polled from any marketplace propagate automatically across every active channel.</div>
+        <h2>Catalog &amp; Multi-Channel Sync (${enabledCount} Marketplaces Enabled)</h2>
+        <div class="section-sub">Attribute changes in the app or polled from any marketplace propagate automatically across published channels.</div>
       </div>
       <div class="btn-row">
         <md-filled-tonal-button id="btn-open-import">
@@ -585,6 +607,26 @@ function renderInventory() {
         </md-filled-button>
       </div>
     </div>
+
+    ${authPublishMps.length ? `<div class="bulk-toolbar" style="margin-top:-6px;">
+      <div class="btn-row">
+        <span class="material-symbols-rounded" style="color:var(--md-sys-color-primary);">publish</span>
+        <strong>Publish to Live Channel:</strong>
+        <select id="publish-channel-select" class="inline-input" style="width:auto;min-width:190px;">
+          ${authPublishMps.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('')}
+        </select>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;">
+          <input type="checkbox" id="publish-activate-cb" />
+          Activate immediately (leave unchecked for free Etsy/Reverb drafts)
+        </label>
+      </div>
+      <div class="btn-row">
+        <md-filled-tonal-button id="btn-bulk-publish" ${nonDemoSelectedIds.length ? '' : 'disabled'}>
+          <md-icon slot="icon">rocket_launch</md-icon>
+          Publish Selected (${nonDemoSelectedIds.length})
+        </md-filled-tonal-button>
+      </div>
+    </div>` : ''}
 
     <div class="bulk-toolbar" style="margin-top:-6px;">
       <div class="btn-row">
@@ -644,6 +686,59 @@ function renderInventory() {
     const mpId = document.getElementById('export-channel-select').value;
     exportMarketplaceListings(mpId, 'json');
   });
+  const bulkPubBtn = document.getElementById('btn-bulk-publish');
+  if (bulkPubBtn) {
+    bulkPubBtn.addEventListener('click', async () => {
+      const mpId = document.getElementById('publish-channel-select').value;
+      const activate = !!document.getElementById('publish-activate-cb')?.checked;
+      bulkPubBtn.disabled = true;
+      showSnackbar(`Publishing ${nonDemoSelectedIds.length} item(s) to ${mpId}...`);
+      try {
+        const res = await api('/api/inventory/publish', {
+          method: 'POST',
+          body: JSON.stringify({ item_ids: nonDemoSelectedIds, marketplace_id: mpId, activate }),
+        });
+        state.data = res.state;
+        renderAll();
+        const errHint = res.error_count ? ` (${res.error_count} failed: ${res.errors[0]?.error || ''})` : '';
+        showSnackbar(
+          `Published ${res.published_count} to ${mpId}, skipped ${res.skipped_count}${errHint}`,
+          res.error_count > 0 && res.published_count === 0
+        );
+      } catch (err) {
+        bulkPubBtn.disabled = false;
+        showSnackbar(err.message, true);
+      }
+    });
+  }
+  document.querySelectorAll('.btn-publish-channel').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const itemId = btn.dataset.item;
+      const mpId = btn.dataset.mp;
+      const activate = !!document.getElementById('publish-activate-cb')?.checked;
+      btn.disabled = true;
+      showSnackbar(`Publishing to ${mpId}...`);
+      try {
+        const res = await api(`/api/items/${encodeURIComponent(itemId)}/publish/${encodeURIComponent(mpId)}`, {
+          method: 'POST',
+          body: JSON.stringify({ activate }),
+        });
+        state.data = res.state;
+        renderAll();
+        const r = res.result || {};
+        if (r.already_live) {
+          showSnackbar(`Already listed on ${mpId} (ID: ${r.external_listing_id}).`);
+        } else {
+          showSnackbar(
+            `Published to ${mpId} (${r.status || 'live'}, ID: ${r.external_listing_id}, ${r.uploaded_photos || 0} photos)!`
+          );
+        }
+      } catch (err) {
+        btn.disabled = false;
+        showSnackbar(err.message, true);
+      }
+    })
+  );
   document.getElementById('btn-open-import').addEventListener('click', openImportDialog);
   document.getElementById('btn-select-all').addEventListener('click', () => {
     if (state.selectedItemIds.size === items.length) {

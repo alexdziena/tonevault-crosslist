@@ -203,6 +203,7 @@ def preview_marketplace_import(
             "watchers_count": int(entry.get("watchers_count") or 0),
             "views_count": int(entry.get("views_count") or 0),
             "url": str(entry.get("url") or ""),
+            "image_urls": [str(u).strip() for u in (entry.get("image_urls") or []) if str(u).strip()],
         }
         dedup = _detect_duplicate(cand, marketplace_id, local_items, existing_links, ext_id_index)
         if dedup["match_status"] != "unique":
@@ -244,11 +245,14 @@ def commit_marketplace_import(
             continue
 
         cand = dec.get("candidate") or {}
+        cand_images = [str(u).strip() for u in (cand.get("image_urls") or []) if str(u).strip()]
         if action == "merge_link":
             target_id = dec.get("target_item_id")
             target = conn.execute("SELECT * FROM items WHERE id = ?", (target_id,)).fetchone()
             if not target:
                 raise ValueError(f"Cannot merge/link: local item {target_id} not found.")
+            if cand_images and not json.loads(target["image_urls_json"] or "[]"):
+                conn.execute("UPDATE items SET image_urls_json = ? WHERE id = ?", (json.dumps(cand_images[:10]), target_id))
             existing_lst = conn.execute(
                 "SELECT id FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
                 (target_id, marketplace_id),
@@ -290,8 +294,8 @@ def commit_marketplace_import(
                     id, sku, title, description, brand, model, category, condition,
                     year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
                     base_price, total_quantity, reserved_quantity, sold_quantity,
-                    attribute_revision, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)
+                    attribute_revision, image_urls_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)
                 """,
                 (
                     item_id,
@@ -311,6 +315,7 @@ def commit_marketplace_import(
                     float(cand.get("height_in") or 6.0),
                     price,
                     qty,
+                    json.dumps(cand_images[:10]),
                     now,
                     now,
                 ),

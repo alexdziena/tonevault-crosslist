@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import re
 import time
 import urllib.parse
+import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from db import get_connection, log_sync_event, row_to_dict
-from marketplace_auth import MarketplaceAuthError, _http_request, refresh_marketplace_token
+from marketplace_auth import MarketplaceAuthError, _get_ssl_context, _http_request, refresh_marketplace_token
 
 
 _SYNTHETIC_LOCAL_PREFIXES = (
@@ -892,3 +895,632 @@ def poll_live_marketplace_orders(
             errors.append({"marketplace_id": "depop", "error": str(exc)})
 
     return {"processed": processed, "errors": errors}
+
+
+_ETSY_TAXONOMY_CACHE: List[Dict[str, Any]] = []
+_PUBLISHABLE_MARKETPLACES = ("etsy", "facebook", "reverb", "depop", "ebay")
+
+
+def _extract_reverb_photo_urls(listing_obj: Dict[str, Any]) -> List[str]:
+    urls: List[str] = []
+    for ph in listing_obj.get("photos") or []:
+        ph_links = ph.get("_links") or {}
+        for size_key in ("full", "large_crop", "small_crop", "thumbnail"):
+            href = (ph_links.get(size_key) or {}).get("href")
+            if href:
+                urls.append(str(href).strip())
+                break
+    return urls[:10]
+
+
+def _ensure_item_image_urls(item: Dict[str, Any], db_path: Optional[Path] = None) -> List[str]:
+    """Return stored item photo URLs, backfilling from live Reverb listing if missing."""
+    existing = [str(u).strip() for u in json.loads(item.get("image_urls_json") or "[]") if str(u).strip()]
+    if existing:
+        return existing
+
+    conn = get_connection(db_path)
+    rev_lst = conn.execute(
+        "SELECT external_listing_id FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (item["id"],),
+    ).fetchone()
+    if not rev_lst or _is_synthetic_local_id(rev_lst["external_listing_id"]):
+        return []
+
+    rev_cred = _get_live_cred("reverb", db_path=db_path)
+    if not rev_cred:
+        return []
+
+    base = "https://sandbox.reverb.com/api" if rev_cred.get("use_sandbox") else "https://api.reverb.com/api"
+    try:
+        _, raw = _http_request(
+            f"{base}/listings/{urllib.parse.quote(str(rev_lst['external_listing_id']))}",
+            headers={
+                "Authorization": f"Bearer {rev_cred['access_token']}",
+                "Accept-Version": "3.0",
+                "Accept": "application/hal+json",
+            },
+        )
+        urls = _extract_reverb_photo_urls(json.loads(raw))
+        if urls:
+            conn.execute("UPDATE items SET image_urls_json = ? WHERE id = ?", (json.dumps(urls), item["id"]))
+        return urls
+    except Exception:
+        return []
+
+
+def _download_image_bytes(url: str, max_bytes: int = 10 * 1024 * 1024) -> Tuple[bytes, str, str]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported image URL scheme: {parsed.scheme}")
+    req = urllib.request.Request(url, headers={"User-Agent": "ToneVault-Crosslist/2.0", "Accept": "image/*"})
+    with urllib.request.urlopen(req, timeout=15.0, context=_get_ssl_context()) as resp:
+        ctype = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Image exceeds 10MB upload limit")
+    ext = ".png" if "png" in ctype else ".webp" if "webp" in ctype else ".jpg"
+    return data, ctype, f"photo{ext}"
+
+
+def _encode_multipart_image(
+    field_name: str,
+    filename: str,
+    content_type: str,
+    data: bytes,
+    extra_fields: Optional[Dict[str, str]] = None,
+) -> Tuple[bytes, str]:
+    boundary = f"----ToneVaultBoundary{uuid.uuid4().hex}"
+    parts: List[bytes] = []
+    for k, v in (extra_fields or {}).items():
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                f"{v}\r\n"
+            ).encode("utf-8")
+        )
+    parts.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode("utf-8")
+        + data
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _flatten_etsy_taxonomy(nodes: List[Dict[str, Any]], out: List[Dict[str, Any]]) -> None:
+    for node in nodes or []:
+        out.append({"id": int(node["id"]), "name": str(node.get("name") or "").lower(), "full_path": " ".join(str(x).lower() for x in (node.get("full_path_taxonomy_ids") or []))})
+        children = node.get("children") or []
+        if children:
+            _flatten_etsy_taxonomy(children, out)
+
+
+def _resolve_etsy_taxonomy_id(category: str, headers: Dict[str, str]) -> int:
+    global _ETSY_TAXONOMY_CACHE
+    if not _ETSY_TAXONOMY_CACHE:
+        try:
+            _, raw = _http_request(
+                "https://openapi.etsy.com/v3/application/seller-taxonomy/nodes",
+                headers=headers,
+            )
+            flat: List[Dict[str, Any]] = []
+            _flatten_etsy_taxonomy(json.loads(raw).get("results") or [], flat)
+            if flat:
+                _ETSY_TAXONOMY_CACHE = flat
+        except Exception:
+            pass
+
+    cat_low = (category or "").lower()
+    keyword_sets = {
+        "electric guitars": ("electric guitar", "guitars", "musical instruments"),
+        "acoustic guitars": ("acoustic guitar", "guitars", "musical instruments"),
+        "basses": ("bass guitar", "guitars", "musical instruments"),
+        "amplifiers": ("amplifier", "musical instruments"),
+        "effects pedals": ("effects", "guitar", "musical instruments"),
+        "synths & keyboards": ("synthesizer", "keyboard", "musical instruments"),
+        "drums & percussion": ("drums", "percussion", "musical instruments"),
+        "pro audio / studio": ("audio", "studio", "musical instruments"),
+    }
+    wanted = keyword_sets.get(cat_low, ("musical instruments",))
+    for kw in wanted:
+        for node in _ETSY_TAXONOMY_CACHE:
+            if kw in node["name"]:
+                return int(node["id"])
+    return 1162  # Standard Etsy Musical Instruments fallback node
+
+
+def _map_etsy_when_made(year_str: str) -> str:
+    m = re.search(r"(19\d\d|20\d\d)", str(year_str or ""))
+    if not m:
+        return "2010_2019"
+    yr = int(m.group(1))
+    if yr >= 2020:
+        return "2020_2026"
+    if yr >= 2010:
+        return "2010_2019"
+    if yr >= 2007:
+        return "2007_2009"
+    if yr >= 2000:
+        return "2000_2006"
+    if yr >= 1990:
+        return "1990s"
+    if yr >= 1980:
+        return "1980s"
+    if yr >= 1970:
+        return "1970s"
+    if yr >= 1960:
+        return "1960s"
+    if yr >= 1950:
+        return "1950s"
+    return "before_1946"
+
+
+def _map_depop_condition(cond: str) -> str:
+    low = (cond or "").lower()
+    if "mint" in low or "brand new" in low:
+        return "brand_new"
+    if "excellent" in low or "like new" in low:
+        return "used_like_new"
+    if "very good" in low:
+        return "used_excellent"
+    if "good" in low:
+        return "used_good"
+    return "used_fair"
+
+
+def _save_published_listing_row(
+    item: Dict[str, Any],
+    marketplace_id: str,
+    external_listing_id: str,
+    listing_url: str,
+    resolved_price: float,
+    quantity: int,
+    status: str,
+    db_path: Optional[Path] = None,
+) -> None:
+    conn = get_connection(db_path)
+    now = time.time()
+    existing = conn.execute(
+        "SELECT id FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
+        (item["id"], marketplace_id),
+    ).fetchone()
+    if existing:
+        conn.execute(
+            """
+            UPDATE item_marketplace_listings
+            SET external_listing_id = ?, status = ?, resolved_price = ?,
+                synced_quantity = ?, synced_attribute_revision = ?,
+                listing_url = ?, last_synced_at = ?
+            WHERE id = ?
+            """,
+            (
+                str(external_listing_id),
+                status,
+                round(resolved_price, 2),
+                quantity,
+                int(item.get("attribute_revision") or 1),
+                listing_url,
+                now,
+                existing["id"],
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO item_marketplace_listings (
+                id, item_id, marketplace_id, external_listing_id, status,
+                pricing_mode, resolved_price, synced_quantity,
+                synced_attribute_revision, last_fencing_token, listing_url, last_synced_at
+            ) VALUES (?, ?, ?, ?, ?, 'match_base', ?, ?, ?, 0, ?, ?)
+            """,
+            (
+                f"lst-{marketplace_id}-{item['id']}",
+                item["id"],
+                marketplace_id,
+                str(external_listing_id),
+                status,
+                round(resolved_price, 2),
+                quantity,
+                int(item.get("attribute_revision") or 1),
+                listing_url,
+                now,
+            ),
+        )
+
+
+def publish_item_to_marketplace(
+    item_id: str,
+    marketplace_id: str,
+    activate: bool = False,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Create a real listing (draft or active) on an authenticated marketplace via its official API."""
+    from marketplaces import build_marketplace_listing_url
+    from pricing import resolve_all_marketplace_prices
+
+    if marketplace_id not in _PUBLISHABLE_MARKETPLACES:
+        raise ValueError(
+            f"{marketplace_id} does not support live API listing creation. Use Export Channel CSV/JSON instead."
+        )
+
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Item {item_id} not found.")
+    item = row_to_dict(row)
+
+    # Hard gate: demo items can NEVER be published to live marketplaces
+    if is_demo_item(item_id=item_id, sku=item["sku"], db_path=db_path):
+        log_sync_event(
+            "demo_item_push_blocked",
+            f"Blocked live publish to {marketplace_id} for demo item {item['sku']}.",
+            item_id=item_id,
+            marketplace_id=marketplace_id,
+            details={"reason": "is_demo", "action": "publish"},
+            db_path=db_path,
+        )
+        raise PermissionError(
+            f"Demo item '{item['title']}' (is_demo=True) is strictly blocked from publishing to live marketplaces."
+        )
+
+    avail_qty = max(0, int(item["total_quantity"]) - int(item["reserved_quantity"]) - int(item["sold_quantity"]))
+    if avail_qty < 1:
+        raise ValueError(f"Item {item['sku']} has 0 available quantity and cannot be published.")
+
+    # Prevent duplicate publishing if already linked to a real remote ID
+    existing_lst = conn.execute(
+        "SELECT external_listing_id, listing_url, status FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
+        (item_id, marketplace_id),
+    ).fetchone()
+    if existing_lst and not _is_synthetic_local_id(existing_lst["external_listing_id"]):
+        return {
+            "published": False,
+            "already_live": True,
+            "marketplace_id": marketplace_id,
+            "item_id": item_id,
+            "external_listing_id": existing_lst["external_listing_id"],
+            "listing_url": existing_lst["listing_url"]
+            or build_marketplace_listing_url(marketplace_id, existing_lst["external_listing_id"]),
+            "status": existing_lst["status"],
+        }
+
+    cred = _get_live_cred(marketplace_id, db_path=db_path)
+    if not cred:
+        raise MarketplaceAuthError(
+            f"Enable and authenticate {marketplace_id} on the Channels tab before publishing listings."
+        )
+
+    resolved_prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
+    price = round(float(resolved_prices.get(marketplace_id, item["base_price"])), 2)
+    image_urls = _ensure_item_image_urls(item, db_path=db_path)
+    use_sandbox = bool(cred.get("use_sandbox"))
+    uploaded_photos = 0
+    photo_warnings: List[str] = []
+
+    if marketplace_id == "etsy":
+        shop_id = str(cred.get("shop_or_user_id") or "").strip()
+        if not shop_id:
+            raise MarketplaceAuthError("Etsy Shop ID is required to create listings. Re-authenticate Etsy first.")
+        base_headers = {
+            "x-api-key": cred["api_key"],
+            "Authorization": f"Bearer {cred['access_token']}",
+            "Accept": "application/json",
+        }
+        taxonomy_id = _resolve_etsy_taxonomy_id(item.get("category", ""), base_headers)
+
+        shipping_profile_id: Optional[str] = None
+        try:
+            _, sp_raw = _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/shipping-profiles",
+                headers=base_headers,
+            )
+            sp_list = json.loads(sp_raw).get("results") or []
+            if sp_list:
+                shipping_profile_id = str(sp_list[0].get("shipping_profile_id") or "") or None
+        except Exception:
+            pass
+
+        readiness_state_id: Optional[str] = None
+        try:
+            _, rs_raw = _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/readiness-state-definitions",
+                headers=base_headers,
+            )
+            rs_list = json.loads(rs_raw).get("results") or []
+            if rs_list:
+                readiness_state_id = str(rs_list[0].get("readiness_state_id") or "") or None
+        except Exception:
+            pass
+
+        form_fields: Dict[str, Any] = {
+            "quantity": str(avail_qty),
+            "title": str(item["title"])[:140],
+            "description": str(item["description"] or item["title"]),
+            "price": f"{price:.2f}",
+            "who_made": "someone_else",
+            "when_made": _map_etsy_when_made(item.get("year", "")),
+            "is_supply": "false",
+            "taxonomy_id": str(taxonomy_id),
+            "type": "physical",
+            "item_weight": f"{float(item.get('weight_lbs') or 5.0):.2f}",
+            "item_weight_unit": "lb",
+            "item_length": f"{float(item.get('length_in') or 12.0):.2f}",
+            "item_width": f"{float(item.get('width_in') or 10.0):.2f}",
+            "item_height": f"{float(item.get('height_in') or 6.0):.2f}",
+            "item_dimensions_unit": "in",
+        }
+        if shipping_profile_id:
+            form_fields["shipping_profile_id"] = shipping_profile_id
+        if readiness_state_id:
+            form_fields["readiness_state_id"] = readiness_state_id
+
+        _, raw_created = _http_request(
+            f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings",
+            method="POST",
+            headers={**base_headers, "Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode(form_fields).encode("utf-8"),
+        )
+        created = json.loads(raw_created)
+        ext_id = str(created["listing_id"])
+
+        # Upload up to 5 photos via multipart/form-data
+        for rank, img_url in enumerate(image_urls[:5], start=1):
+            try:
+                img_bytes, ctype, fname = _download_image_bytes(img_url)
+                mp_body, mp_ctype = _encode_multipart_image(
+                    "image", fname, ctype, img_bytes, extra_fields={"rank": str(rank)}
+                )
+                _http_request(
+                    f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings/{urllib.parse.quote(ext_id)}/images",
+                    method="POST",
+                    headers={**base_headers, "Content-Type": mp_ctype},
+                    body=mp_body,
+                    timeout=25.0,
+                )
+                uploaded_photos += 1
+            except Exception as exc:
+                photo_warnings.append(f"Photo #{rank} upload skipped: {exc}")
+
+        final_state = "draft"
+        if activate:
+            _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings/{urllib.parse.quote(ext_id)}",
+                method="PATCH",
+                headers={**base_headers, "Content-Type": "application/json"},
+                body=json.dumps({"state": "active"}).encode("utf-8"),
+            )
+            final_state = "active"
+
+        listing_url = (
+            str(created.get("url") or f"https://www.etsy.com/listing/{ext_id}")
+            if final_state == "active"
+            else f"https://www.etsy.com/your/shops/me/tools/listings/{ext_id}"
+        )
+
+    elif marketplace_id == "facebook":
+        catalog_id = str(cred.get("shop_or_user_id") or "").strip()
+        if not catalog_id:
+            raise MarketplaceAuthError("Meta Commerce Catalog ID is required to publish to Facebook.")
+        if not image_urls:
+            raise ValueError(
+                f"Facebook Commerce Catalog requires at least one photo URL for '{item['title']}'. "
+                "Ensure the item was imported with photos (or has a live Reverb listing)."
+            )
+        # Prefer existing real Reverb/Etsy listing URL as Meta product link, else PUBLIC_BASE_URL
+        src_url_row = conn.execute(
+            "SELECT listing_url, external_listing_id FROM item_marketplace_listings WHERE item_id = ? AND listing_url != ''",
+            (item_id,),
+        ).fetchall()
+        product_link = next(
+            (r["listing_url"] for r in src_url_row if not _is_synthetic_local_id(r["external_listing_id"])),
+            os.environ.get("PUBLIC_BASE_URL", "https://tonevault.alexdziena.com").rstrip("/"),
+        )
+        cond_low = str(item.get("condition") or "").lower()
+        fb_cond = "new" if ("mint" in cond_low or "brand new" in cond_low) else "used"
+        fb_fields: Dict[str, str] = {
+            "access_token": cred["access_token"],
+            "retailer_id": item["sku"],
+            "name": str(item["title"])[:150],
+            "description": str(item["description"] or item["title"])[:5000],
+            "availability": "in stock",
+            "condition": fb_cond,
+            "price": str(int(round(price * 100))),
+            "currency": "USD",
+            "inventory": str(avail_qty),
+            "brand": str(item.get("brand") or "Custom")[:100],
+            "image_url": image_urls[0],
+            "url": product_link,
+        }
+        if len(image_urls) > 1:
+            fb_fields["additional_image_urls"] = json.dumps(image_urls[1:10])
+        _, raw_fb = _http_request(
+            f"https://graph.facebook.com/v20.0/{urllib.parse.quote(catalog_id)}/products",
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            body=urllib.parse.urlencode(fb_fields).encode("utf-8"),
+        )
+        fb_res = json.loads(raw_fb)
+        ext_id = str(fb_res["id"])
+        final_state = "active"
+        uploaded_photos = min(len(image_urls), 10)
+        listing_url = f"https://www.facebook.com/commerce/products/{ext_id}/"
+
+    elif marketplace_id == "reverb":
+        base = "https://sandbox.reverb.com/api" if use_sandbox else "https://api.reverb.com/api"
+        rev_body: Dict[str, Any] = {
+            "title": str(item["title"]),
+            "make": str(item.get("brand") or "Custom"),
+            "model": str(item.get("model") or "Standard"),
+            "description": str(item.get("description") or item["title"]),
+            "price": {"amount": f"{price:.2f}", "currency": "USD"},
+            "sku": item["sku"],
+            "has_inventory": True,
+            "inventory": avail_qty,
+            "publish": bool(activate),
+        }
+        if item.get("year"):
+            rev_body["year"] = str(item["year"])
+        if item.get("finish_color"):
+            rev_body["finish"] = str(item["finish_color"])
+        if image_urls:
+            rev_body["photos"] = image_urls[:10]
+        _, raw_rev = _http_request(
+            f"{base}/listings",
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Accept-Version": "3.0",
+                "Content-Type": "application/hal+json",
+                "Accept": "application/hal+json",
+            },
+            body=json.dumps(rev_body).encode("utf-8"),
+        )
+        rev_obj = json.loads(raw_rev)
+        listing_obj = rev_obj.get("listing") or rev_obj
+        ext_id = str(listing_obj["id"])
+        final_state = "active" if activate else "draft"
+        uploaded_photos = len(image_urls[:10])
+        listing_url = ((listing_obj.get("_links") or {}).get("web") or {}).get("href") or build_marketplace_listing_url(
+            "reverb", ext_id
+        )
+
+    elif marketplace_id == "depop":
+        base = "https://partnerapi-staging.depop.com" if use_sandbox else "https://partnerapi.depop.com"
+        depop_body: Dict[str, Any] = {
+            "sku": item["sku"],
+            "description": f"{item['title']}\n\n{item.get('description') or ''}".strip()[:1000],
+            "price_currency": "USD",
+            "price_amount": f"{price:.2f}",
+            "national_shipping_cost": "15.00",
+            "quantity": avail_qty,
+            "condition": _map_depop_condition(item.get("condition", "")),
+            "brand_name": str(item.get("brand") or "Other"),
+            "address": {"country_code": "US"},
+            "pictures": [{"url": u} for u in image_urls[:4]],
+        }
+        _, raw_dp = _http_request(
+            f"{base}/api/v1/products/",
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            body=json.dumps(depop_body).encode("utf-8"),
+        )
+        dp_obj = json.loads(raw_dp)
+        ext_id = str(dp_obj.get("product_id") or dp_obj.get("slug") or item["sku"])
+        slug = str(dp_obj.get("slug") or ext_id)
+        final_state = "active"
+        uploaded_photos = len(image_urls[:4])
+        listing_url = build_marketplace_listing_url("depop", slug)
+
+    elif marketplace_id == "ebay":
+        base = "https://api.sandbox.ebay.com" if use_sandbox else "https://api.ebay.com"
+        sku_q = urllib.parse.quote(item["sku"])
+        ebay_body: Dict[str, Any] = {
+            "availability": {"shipToLocationAvailability": {"quantity": avail_qty}},
+            "condition": "USED_EXCELLENT",
+            "product": {
+                "title": str(item["title"])[:80],
+                "description": str(item.get("description") or item["title"]),
+                "brand": str(item.get("brand") or "Unbranded"),
+                "imageUrls": image_urls[:12],
+            },
+        }
+        _http_request(
+            f"{base}/sell/inventory/v1/inventory_item/{sku_q}",
+            method="PUT",
+            headers={
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Content-Type": "application/json",
+                "Content-Language": "en-US",
+                "Accept": "application/json",
+            },
+            body=json.dumps(ebay_body).encode("utf-8"),
+        )
+        ext_id = item["sku"]
+        final_state = "draft"
+        uploaded_photos = len(image_urls[:12])
+        listing_url = "https://www.ebay.com/sh/lst/active"
+
+    else:
+        raise ValueError(f"Unsupported publish channel: {marketplace_id}")
+
+    _save_published_listing_row(
+        item=item,
+        marketplace_id=marketplace_id,
+        external_listing_id=ext_id,
+        listing_url=listing_url,
+        resolved_price=price,
+        quantity=avail_qty,
+        status=final_state,
+        db_path=db_path,
+    )
+    log_sync_event(
+        "live_listing_published",
+        f"Published {item['sku']} to {marketplace_id} ({final_state}, ID={ext_id}, photos={uploaded_photos})",
+        item_id=item_id,
+        marketplace_id=marketplace_id,
+        details={
+            "external_listing_id": ext_id,
+            "listing_url": listing_url,
+            "status": final_state,
+            "price": price,
+            "uploaded_photos": uploaded_photos,
+            "photo_warnings": photo_warnings,
+        },
+        db_path=db_path,
+    )
+    return {
+        "published": True,
+        "marketplace_id": marketplace_id,
+        "item_id": item_id,
+        "sku": item["sku"],
+        "external_listing_id": ext_id,
+        "listing_url": listing_url,
+        "status": final_state,
+        "price": price,
+        "uploaded_photos": uploaded_photos,
+        "photo_warnings": photo_warnings,
+    }
+
+
+def bulk_publish_items_to_marketplace(
+    item_ids: List[str],
+    marketplace_id: str,
+    activate: bool = False,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Publish multiple non-demo items to an authenticated marketplace, collecting per-item results."""
+    results: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+    published_count = 0
+    skipped_count = 0
+
+    for iid in item_ids:
+        try:
+            res = publish_item_to_marketplace(iid, marketplace_id, activate=activate, db_path=db_path)
+            results.append(res)
+            if res.get("published"):
+                published_count += 1
+            else:
+                skipped_count += 1
+        except Exception as exc:
+            errors.append({"item_id": iid, "error": str(exc)})
+
+    return {
+        "marketplace_id": marketplace_id,
+        "published_count": published_count,
+        "skipped_count": skipped_count,
+        "error_count": len(errors),
+        "results": results,
+        "errors": errors,
+    }
+

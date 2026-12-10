@@ -27,8 +27,9 @@ def test_e2e_channels_store_api_links_fee_disclosure_and_theme(ui_page: Page) ->
     page = ui_page
     expect(page.locator("#page-title")).to_contain_text("Marketplaces")
 
-    # All 9 marketplaces appear with Store Homepage & API portal links
-    expect(page.locator("#panel-marketplaces .m3-card")).to_have_count(9)
+    # All 10 marketplaces appear with Store Homepage & API portal links (including Depop)
+    expect(page.locator("#panel-marketplaces .m3-card")).to_have_count(10)
+    expect(page.locator("#panel-marketplaces")).to_contain_text("Depop")
     reverb_store = page.locator("#panel-marketplaces a[href*='reverb.com/my/selling']")
     reverb_api = page.locator("#panel-marketplaces a[href*='reverb.com/my/api_settings']")
     expect(reverb_store).to_be_visible()
@@ -46,7 +47,7 @@ def test_e2e_channels_store_api_links_fee_disclosure_and_theme(ui_page: Page) ->
     # Enable Reverb & eBay via switch -> Fee Disclosure acceptance
     _enable_channel_via_ui(page, "reverb")
     _enable_channel_via_ui(page, "ebay")
-    expect(page.locator("#kpi-strip")).to_contain_text("2 / 9")
+    expect(page.locator("#kpi-strip")).to_contain_text("2 / 10")
 
     # Toggle Material 3 Light/Dark theme
     page.locator("#btn-theme-toggle").click()
@@ -121,6 +122,18 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     csv_lines = dl.path().read_text(encoding="utf-8").strip().splitlines()
     assert len(csv_lines) == 3  # header + 2 selected SKUs
     assert "offers_enabled,delivery_method,shipping_price" in csv_lines[0]
+
+    # Export selected 2 SKUs to Depop JSON via the non-API channel export toolbar
+    page.locator("#export-channel-select").select_option("depop")
+    with page.expect_download() as dl_json_info:
+        page.locator("#btn-export-channel-json").click()
+    dl_json = dl_json_info.value
+    assert dl_json.suggested_filename.startswith("depop-listings-")
+    assert dl_json.suggested_filename.endswith(".json")
+    import json as _json
+    depop_payload = _json.loads(dl_json.path().read_text(encoding="utf-8"))
+    assert depop_payload["marketplace_id"] == "depop"
+    assert depop_payload["exported_count"] == 2
 
 
 def test_e2e_import_dedup_and_intense_double_confirm_delete(ui_page: Page) -> None:

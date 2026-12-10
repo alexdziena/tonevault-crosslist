@@ -22,6 +22,7 @@ from inventory_ops import (
     bulk_update_items,
     commit_marketplace_import,
     delete_inventory,
+    export_marketplace_listings,
     export_sweetwater_gx_csv,
     preview_marketplace_import,
 )
@@ -32,6 +33,7 @@ from marketplace_auth import (
     clear_marketplace_credentials,
     exchange_oauth_code,
     get_auth_status_for_marketplace,
+    refresh_expiring_oauth_tokens,
     save_and_verify_credentials,
 )
 from marketplaces import (
@@ -507,6 +509,29 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(raw)
                 return
 
+            m = re.fullmatch(r"/api/export/([a-z0-9_-]+)\.(csv|json)", path)
+            if m:
+                mp_id, fmt = m.group(1), m.group(2)
+                raw_ids = qs.get("item_ids", [""])[0]
+                item_ids = [s.strip() for s in raw_ids.split(",") if s.strip()] if raw_ids else None
+                include_oos = qs.get("include_out_of_stock", ["0"])[0].lower() in ("1", "true", "yes")
+                exp = export_marketplace_listings(
+                    marketplace_id=mp_id,
+                    fmt=fmt,
+                    item_ids=item_ids,
+                    include_out_of_stock=include_oos,
+                )
+                raw = exp["content_text"].encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", exp["content_type"])
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Content-Disposition", f'attachment; filename="{exp["filename"]}"')
+                self.send_header("X-Export-Count", str(exp["exported_count"]))
+                self.send_header("X-Export-Truncated", "1" if exp["truncated"] else "0")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             m = re.fullmatch(r"/api/oauth/([^/]+)/callback", path)
             if m:
                 code = qs.get("code", [""])[0]
@@ -699,6 +724,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, {"queued": res, "polled": polled, "state": build_dashboard_state()})
 
             if path == "/api/poller/run":
+                token_refresh = refresh_expiring_oauth_tokens()
                 detected = poll_marketplaces_for_attribute_changes()
                 expired = expire_stale_cart_reservations()
                 live_orders = poll_live_marketplace_orders()
@@ -706,6 +732,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 return self._send_json(
                     HTTPStatus.OK,
                     {
+                        "token_refresh": token_refresh,
                         "attribute_changes": detected,
                         "expired_holds": expired,
                         "live_orders": live_orders,
@@ -842,6 +869,7 @@ def start_background_workers(stop_event: threading.Event) -> threading.Thread:
             try:
                 expire_stale_cart_reservations()
                 if tick % 5 == 0:
+                    refresh_expiring_oauth_tokens()
                     poll_marketplaces_for_attribute_changes()
                     poll_live_marketplace_orders()
                 if tick % 10 == 0:

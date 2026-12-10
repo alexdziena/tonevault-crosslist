@@ -264,6 +264,35 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
         ],
         "extra_config": {},
     },
+    {
+        "id": "depop",
+        "name": "Depop",
+        "domain": "depop.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 0.0,
+        "payment_processing_pct": 3.3,
+        "payment_processing_flat": 0.45,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": True,
+        "fee_on_tax": True,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Depop does not provide a public personal seller API or buyer cart-add webhook. "
+            "Use CSV/JSON export & import to manage crosslisted items."
+        ),
+        "hidden_fees": [
+            "0% selling fee for US sellers (removed July 2024; non-US/UK/AUS markets still pay 10%).",
+            "3.3% + $0.45 Depop Payments (Stripe) processing fee applies to item price + shipping + buyer sales tax.",
+            "Boosted Listings Trap: optional promotion charges 12% on US sales (raised from 8% in March 2026) within 28 days of a boosted view, including shipping when using your own label.",
+            "Buyers pay an extra Marketplace fee (up to 5% + $1) at checkout; tracked payouts release ~2 business days after delivery.",
+        ],
+        "extra_config": {"boosted_listing_fee_pct": 12.0},
+    },
 ]
 
 
@@ -397,6 +426,11 @@ def calculate_marketplace_fees(
             if include_optional_ad_risk:
                 optional_ad_fee = (item_price + shipping_charged) * 0.15
                 notes.append("Includes 15% Etsy Offsite Ads worst-case trigger.")
+        elif mp_id == "depop":
+            notes.append("0% US selling fee; 3.3% + $0.45 Depop Payments processing applies to item + shipping + est. tax.")
+            if include_optional_ad_risk:
+                optional_ad_fee = (item_price + shipping_charged) * 0.12
+                notes.append("Includes 12% optional Depop Boosted Listings fee.")
 
     commission_fee = round(commission_fee, 2)
     processing_fee = round(processing_fee, 2)
@@ -471,7 +505,7 @@ def get_marketplace_fee_disclosure(
             category="Amplifiers",
             payout_mode="cash",
         )
-    elif marketplace_id == "etsy":
+    elif marketplace_id in ("etsy", "depop"):
         alt_calc = calculate_marketplace_fees(
             mp,
             item_price=sample_price,
@@ -550,6 +584,7 @@ def build_marketplace_listing_url(
         "bonanza": f"https://www.bonanza.com/listings/{ext}",
         "poshmark": f"https://poshmark.com/listing/{ext}",
         "offerup": f"https://offerup.com/item/detail/{ext}",
+        "depop": f"https://www.depop.com/products/{ext}/",
     }
     return templates.get(marketplace_id, "")
 

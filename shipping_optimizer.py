@@ -431,6 +431,32 @@ def _estimate_marketplace_default_quote(
             "notes": "Mercari prepaid label (also increases the 10% selling fee base if buyer-paid).",
         }
 
+    if marketplace_id == "depop":
+        if weight_lbs > 10.0:
+            return {
+                "provider": "Depop Shipping (Default)",
+                "carrier": "USPS",
+                "service": "Depop Shipping (Max 10 lbs — Use Own Label)",
+                "cost": round(ups_commercial_baseline * 1.18, 2),
+                "transit_days": "3-6",
+                "is_marketplace_default": True,
+                "eligible": False,
+                "source": "marketplace_default",
+                "notes": "Depop prepaid USPS labels cap at 10 lbs; heavy amps/guitars require your own commercial label.",
+            }
+        cost = round(min(usps_commercial_baseline * 1.15 + 1.50, 18.99), 2)
+        return {
+            "provider": "Depop Shipping (Default)",
+            "carrier": "USPS",
+            "service": "Depop USPS Ground Advantage Label",
+            "cost": cost,
+            "transit_days": "2-5",
+            "is_marketplace_default": True,
+            "eligible": True,
+            "source": "marketplace_default",
+            "notes": "Depop prepaid USPS label (using your own cheaper Pirate Ship/Shippo label saves margin).",
+        }
+
     # Sweetwater / Facebook / Bonanza default
     cost = round(min(ups_commercial_baseline, usps_commercial_baseline) * 1.14 + 1.50, 2)
     return {

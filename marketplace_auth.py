@@ -12,6 +12,7 @@ import secrets
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -29,6 +30,27 @@ class MarketplaceAuthError(PermissionError):
 
 # In-memory PKCE/OAuth state store for browser OAuth redirects
 _OAUTH_STATES: Dict[str, Dict[str, Any]] = {}
+
+# Standard OAuth access-token lifetimes for marketplaces requiring periodic refresh
+_DEFAULT_TOKEN_TTL_SECONDS: Dict[str, int] = {
+    "etsy": 3600,  # Etsy OAuth access tokens expire after 1 hour; refresh tokens rotate (90d)
+    "ebay": 7200,  # eBay OAuth user access tokens expire after 2 hours; refresh tokens last ~18m
+}
+_EBAY_OAUTH_SCOPES = (
+    "https://api.ebay.com/oauth/api_scope/sell.inventory "
+    "https://api.ebay.com/oauth/api_scope/sell.account.readonly"
+)
+_REFRESH_LOCKS_GUARD = threading.Lock()
+_REFRESH_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_refresh_lock(marketplace_id: str) -> threading.Lock:
+    with _REFRESH_LOCKS_GUARD:
+        lock = _REFRESH_LOCKS.get(marketplace_id)
+        if lock is None:
+            lock = threading.Lock()
+            _REFRESH_LOCKS[marketplace_id] = lock
+        return lock
 
 
 AUTH_SPECS: Dict[str, Dict[str, Any]] = {
@@ -179,6 +201,18 @@ AUTH_SPECS: Dict[str, Dict[str, Any]] = {
         "instructions": "OfferUp does not expose a public seller API. Paste or upload a CSV/JSON list of your active local items.",
         "fields": [],
     },
+    "depop": {
+        "supports_live_api": False,
+        "supports_oauth": False,
+        "supports_sandbox": False,
+        "auth_type": "csv_only",
+        "default_store_url": "https://www.depop.com/sellinghub/",
+        "api_portal_url": "https://www.depop.com/sellinghub/",
+        "api_portal_label": "Depop Selling Hub",
+        "title": "Depop (No Public Personal Seller API)",
+        "instructions": "Depop does not expose a public personal seller REST API. Paste or upload your Depop CSV/JSON export to import, or export Depop CSV/JSON from Inventory.",
+        "fields": [],
+    },
 }
 
 
@@ -313,6 +347,8 @@ def get_auth_status_for_marketplace(marketplace_id: str, db_path: Optional[Path]
             "authenticated": False,
             "account_label": "",
             "verified_at": None,
+            "token_expires_at": None,
+            "has_refresh_token": False,
             "use_sandbox": False,
             "masked_token": "",
             "masked_api_key": "",
@@ -328,6 +364,8 @@ def get_auth_status_for_marketplace(marketplace_id: str, db_path: Optional[Path]
         "authenticated": bool(cred["verified_at"]) and bool(cred["access_token"] or cred["api_key"]),
         "account_label": cred["account_label"],
         "verified_at": cred["verified_at"],
+        "token_expires_at": cred.get("token_expires_at"),
+        "has_refresh_token": bool(cred.get("refresh_token")),
         "use_sandbox": bool(cred["use_sandbox"]),
         "masked_token": _mask_secret(cred["access_token"]),
         "masked_api_key": _mask_secret(cred["api_key"]),
@@ -522,13 +560,21 @@ def save_and_verify_credentials(
         account_label = f"{profile.get('name', 'Meta User')} (Catalog {shop_or_user_id})"
 
     now = time.time()
+    token_expires_at: Optional[float] = None
+    if payload.get("token_expires_at") not in (None, ""):
+        token_expires_at = float(payload["token_expires_at"])
+    elif payload.get("expires_in") not in (None, ""):
+        token_expires_at = now + max(60.0, float(payload["expires_in"]))
+    elif refresh_token and marketplace_id in _DEFAULT_TOKEN_TTL_SECONDS:
+        token_expires_at = now + _DEFAULT_TOKEN_TTL_SECONDS[marketplace_id]
+
     conn = get_connection(db_path)
     conn.execute(
         """
         INSERT INTO marketplace_credentials (
             marketplace_id, auth_mode, access_token, refresh_token, api_key, api_secret,
-            shop_or_user_id, account_label, use_sandbox, verified_at, raw_profile_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            shop_or_user_id, account_label, use_sandbox, verified_at, token_expires_at, raw_profile_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(marketplace_id) DO UPDATE SET
             auth_mode = excluded.auth_mode,
             access_token = excluded.access_token,
@@ -539,6 +585,7 @@ def save_and_verify_credentials(
             account_label = excluded.account_label,
             use_sandbox = excluded.use_sandbox,
             verified_at = excluded.verified_at,
+            token_expires_at = COALESCE(excluded.token_expires_at, marketplace_credentials.token_expires_at),
             raw_profile_json = excluded.raw_profile_json
         """,
         (
@@ -552,6 +599,7 @@ def save_and_verify_credentials(
             account_label,
             1 if use_sandbox else 0,
             now,
+            token_expires_at,
             json.dumps(profile),
         ),
     )
@@ -559,7 +607,7 @@ def save_and_verify_credentials(
         "marketplace_authenticated",
         f"Authenticated seller account on {marketplace_id}: {account_label}",
         marketplace_id=marketplace_id,
-        details={"account_label": account_label, "use_sandbox": use_sandbox},
+        details={"account_label": account_label, "use_sandbox": use_sandbox, "has_refresh_token": bool(refresh_token)},
         db_path=db_path,
     )
     return get_auth_status_for_marketplace(marketplace_id, db_path=db_path)
@@ -695,6 +743,9 @@ def exchange_oauth_code(state_tok: str, code: str, db_path: Optional[Path] = Non
             {
                 "access_token": tok["access_token"],
                 "refresh_token": tok.get("refresh_token", ""),
+                "api_key": client_id,
+                "api_secret": client_secret,
+                "expires_in": tok.get("expires_in"),
                 "use_sandbox": use_sandbox,
             },
             db_path=db_path,
@@ -724,6 +775,7 @@ def exchange_oauth_code(state_tok: str, code: str, db_path: Optional[Path] = Non
                 "api_key": client_id,
                 "api_secret": client_secret,
                 "shop_or_user_id": redirect_uri,
+                "expires_in": tok.get("expires_in", _DEFAULT_TOKEN_TTL_SECONDS["ebay"]),
                 "use_sandbox": use_sandbox,
             },
             db_path=db_path,
@@ -754,11 +806,187 @@ def exchange_oauth_code(state_tok: str, code: str, db_path: Optional[Path] = Non
                 "refresh_token": tok.get("refresh_token", ""),
                 "api_key": full_key,
                 "api_secret": shared_secret,
+                "expires_in": tok.get("expires_in", _DEFAULT_TOKEN_TTL_SECONDS["etsy"]),
             },
             db_path=db_path,
         )
 
     raise ValueError(f"Unsupported OAuth marketplace: {mp_id}")
+
+
+def refresh_marketplace_token(
+    marketplace_id: str,
+    db_path: Optional[Path] = None,
+    force: bool = False,
+    lead_seconds: float = 300.0,
+) -> Optional[Dict[str, Any]]:
+    """Proactively refresh expiring OAuth access tokens (Etsy, eBay, Reverb) with per-channel locking."""
+    lock = _get_refresh_lock(marketplace_id)
+    with lock:
+        conn = get_connection(db_path)
+        row = conn.execute(
+            "SELECT * FROM marketplace_credentials WHERE marketplace_id = ?",
+            (marketplace_id,),
+        ).fetchone()
+        if not row:
+            return None
+        cred = row_to_dict(row)
+        refresh_tok = (cred.get("refresh_token") or "").strip()
+        if not refresh_tok:
+            return cred
+
+        now = time.time()
+        expires_at = cred.get("token_expires_at")
+        if expires_at is None and marketplace_id in _DEFAULT_TOKEN_TTL_SECONDS and cred.get("verified_at"):
+            expires_at = float(cred["verified_at"]) + _DEFAULT_TOKEN_TTL_SECONDS[marketplace_id]
+
+        if not force:
+            if expires_at is None or now < (float(expires_at) - float(lead_seconds)):
+                return cred
+
+        use_sandbox = bool(cred.get("use_sandbox"))
+        new_access = ""
+        new_refresh = refresh_tok
+        new_expires_in: Optional[float] = None
+
+        if marketplace_id == "etsy":
+            keystring, _, _ = _normalize_etsy_api_key(cred.get("api_key", ""), cred.get("api_secret", ""))
+            if not keystring:
+                return cred
+            body = urllib.parse.urlencode(
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": keystring,
+                    "refresh_token": refresh_tok,
+                }
+            ).encode()
+            _, raw = _http_request(
+                "https://api.etsy.com/v3/public/oauth/token",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                body=body,
+            )
+            tok = json.loads(raw)
+            new_access = str(tok.get("access_token") or "").strip()
+            if tok.get("refresh_token"):
+                new_refresh = str(tok["refresh_token"]).strip()
+            new_expires_in = float(tok.get("expires_in") or _DEFAULT_TOKEN_TTL_SECONDS["etsy"])
+
+        elif marketplace_id == "ebay":
+            client_id = (cred.get("api_key") or "").strip()
+            client_secret = (cred.get("api_secret") or "").strip()
+            if not client_id or not client_secret:
+                return cred
+            host = "api.sandbox.ebay.com" if use_sandbox else "api.ebay.com"
+            basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+            body = urllib.parse.urlencode(
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_tok,
+                    "scope": _EBAY_OAUTH_SCOPES,
+                }
+            ).encode()
+            _, raw = _http_request(
+                f"https://{host}/identity/v1/oauth2/token",
+                method="POST",
+                headers={
+                    "Authorization": f"Basic {basic}",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+                body=body,
+            )
+            tok = json.loads(raw)
+            new_access = str(tok.get("access_token") or "").strip()
+            if tok.get("refresh_token"):
+                new_refresh = str(tok["refresh_token"]).strip()
+            new_expires_in = float(tok.get("expires_in") or _DEFAULT_TOKEN_TTL_SECONDS["ebay"])
+
+        elif marketplace_id == "reverb":
+            client_id = (cred.get("api_key") or "").strip()
+            client_secret = (cred.get("api_secret") or "").strip()
+            if not client_id or not client_secret:
+                return cred
+            host = "sandbox.reverb.com" if use_sandbox else "reverb.com"
+            body = urllib.parse.urlencode(
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "refresh_token": refresh_tok,
+                }
+            ).encode()
+            _, raw = _http_request(
+                f"https://{host}/oauth/token",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                body=body,
+            )
+            tok = json.loads(raw)
+            new_access = str(tok.get("access_token") or "").strip()
+            if tok.get("refresh_token"):
+                new_refresh = str(tok["refresh_token"]).strip()
+            if tok.get("expires_in"):
+                new_expires_in = float(tok["expires_in"])
+        else:
+            return cred
+
+        if not new_access:
+            raise MarketplaceAuthError(f"OAuth token refresh for {marketplace_id} did not return an access_token.")
+
+        refreshed_now = time.time()
+        new_expires_at = (refreshed_now + max(60.0, new_expires_in)) if new_expires_in else None
+        conn.execute(
+            """
+            UPDATE marketplace_credentials
+            SET access_token = ?, refresh_token = ?, verified_at = ?, token_expires_at = ?
+            WHERE marketplace_id = ?
+            """,
+            (new_access, new_refresh, refreshed_now, new_expires_at, marketplace_id),
+        )
+        log_sync_event(
+            "oauth_token_refreshed",
+            f"Automatically refreshed OAuth access token for {marketplace_id}"
+            + (f" (next expiry in {int(new_expires_in)}s)" if new_expires_in else ""),
+            marketplace_id=marketplace_id,
+            details={"expires_in": int(new_expires_in) if new_expires_in else None, "rotated_refresh": new_refresh != refresh_tok},
+            db_path=db_path,
+        )
+        cred["access_token"] = new_access
+        cred["refresh_token"] = new_refresh
+        cred["verified_at"] = refreshed_now
+        cred["token_expires_at"] = new_expires_at
+        return cred
+
+
+def refresh_expiring_oauth_tokens(
+    db_path: Optional[Path] = None,
+    lead_seconds: float = 300.0,
+) -> Dict[str, Any]:
+    """Scan all authenticated channels with refresh_tokens and proactively renew expiring tokens."""
+    conn = get_connection(db_path)
+    rows = conn.execute(
+        "SELECT marketplace_id, verified_at, token_expires_at FROM marketplace_credentials WHERE refresh_token != ''"
+    ).fetchall()
+    refreshed: List[str] = []
+    errors: List[Dict[str, str]] = []
+    for row in rows:
+        mp_id = row["marketplace_id"]
+        old_verified = row["verified_at"]
+        try:
+            updated = refresh_marketplace_token(mp_id, db_path=db_path, force=False, lead_seconds=lead_seconds)
+            if updated and updated.get("verified_at") != old_verified:
+                refreshed.append(mp_id)
+        except Exception as exc:
+            err_msg = str(exc)
+            errors.append({"marketplace_id": mp_id, "error": err_msg})
+            log_sync_event(
+                "oauth_token_refresh_error",
+                f"Failed to auto-refresh OAuth token for {mp_id}: {err_msg}",
+                marketplace_id=mp_id,
+                db_path=db_path,
+            )
+    return {"refreshed": refreshed, "errors": errors}
 
 
 def _map_category(raw_cat: str) -> str:
@@ -799,16 +1027,11 @@ def _map_condition(raw_cond: str) -> str:
 
 def fetch_my_for_sale_listings(marketplace_id: str, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
     """Authenticate as the seller using saved credentials and fetch ONLY their live for-sale listings."""
-    conn = get_connection(db_path)
-    cred_row = conn.execute(
-        "SELECT * FROM marketplace_credentials WHERE marketplace_id = ?",
-        (marketplace_id,),
-    ).fetchone()
-    if not cred_row:
+    cred = refresh_marketplace_token(marketplace_id, db_path=db_path)
+    if not cred:
         raise MarketplaceAuthError(
             f"You are not authenticated on {marketplace_id}. Authenticate your seller account first to fetch your live for-sale listings."
         )
-    cred = row_to_dict(cred_row)
     use_sandbox = bool(cred["use_sandbox"])
 
     if marketplace_id == "reverb":

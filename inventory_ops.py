@@ -585,12 +585,162 @@ def _map_gx_condition(condition: str) -> str:
     return GX_CONDITION_MAP.get(raw.lower(), "Very Good")
 
 
-def export_sweetwater_gx_csv(
+EXPORT_CHANNEL_SPECS: Dict[str, Dict[str, Any]] = {
+    "sweetwater": {
+        "label": "Sweetwater Gear Exchange",
+        "filename_prefix": "sweetwater-gx-drafts",
+        "max_rows": GX_MAX_IMPORT_ROWS,
+        "columns": GX_CSV_COLUMNS,
+    },
+    "mercari": {
+        "label": "Mercari",
+        "filename_prefix": "mercari-listings",
+        "max_rows": 500,
+        "columns": [
+            "title",
+            "description",
+            "brand",
+            "category",
+            "condition",
+            "price",
+            "shipping_payer",
+            "shipping_price",
+            "weight_lbs",
+            "origin_zip",
+            "model",
+            "year",
+            "finish",
+            "sku",
+            "quantity",
+        ],
+    },
+    "offerup": {
+        "label": "OfferUp (Local Pickup)",
+        "filename_prefix": "offerup-listings",
+        "max_rows": 500,
+        "columns": [
+            "title",
+            "description",
+            "brand",
+            "category",
+            "condition",
+            "price",
+            "delivery_method",
+            "origin_zip",
+            "model",
+            "year",
+            "finish",
+            "sku",
+            "quantity",
+        ],
+    },
+    "poshmark": {
+        "label": "Poshmark",
+        "filename_prefix": "poshmark-listings",
+        "max_rows": 500,
+        "columns": [
+            "title",
+            "description",
+            "brand",
+            "category",
+            "condition",
+            "price",
+            "original_price",
+            "weight_lbs",
+            "weight_warning",
+            "model",
+            "year",
+            "finish",
+            "sku",
+            "quantity",
+        ],
+    },
+    "depop": {
+        "label": "Depop",
+        "filename_prefix": "depop-listings",
+        "max_rows": 500,
+        "columns": [
+            "title",
+            "description",
+            "brand",
+            "category",
+            "condition",
+            "price",
+            "shipping_price",
+            "weight_lbs",
+            "origin_zip",
+            "model",
+            "year",
+            "finish",
+            "sku",
+            "quantity",
+        ],
+    },
+}
+
+
+def _map_channel_condition(marketplace_id: str, condition: str) -> str:
+    low = (condition or "").strip().lower()
+    if marketplace_id == "sweetwater":
+        return _map_gx_condition(condition)
+    if marketplace_id == "mercari":
+        if "mint" in low or "new" in low or "excellent" in low:
+            return "Like new"
+        if "very good" in low or "good" in low:
+            return "Good"
+        if "fair" in low:
+            return "Fair"
+        return "Poor"
+    if marketplace_id == "offerup":
+        if "mint" in low or "new" in low:
+            return "Open box (never used)"
+        if "poor" in low or "parts" in low or "non" in low:
+            return "For parts"
+        return "Used (normal wear)"
+    if marketplace_id == "depop":
+        if "mint" in low or "new" in low:
+            return "Like new"
+        if "excellent" in low:
+            return "Used - Excellent"
+        if "very good" in low or "good" in low:
+            return "Used - Good"
+        return "Used - Fair"
+    return (condition or "Very Good").strip()
+
+
+def _fallback_description(item: Dict[str, Any], mapped_condition: str) -> str:
+    desc = (item.get("description") or "").strip()
+    if desc:
+        return desc
+    parts = [
+        f"{item.get('brand', '').strip()} {item.get('model', '').strip()}".strip() or item["title"],
+        f"Condition: {mapped_condition}.",
+    ]
+    if item.get("year"):
+        parts.append(f"Year: {item['year']}.")
+    if item.get("finish_color"):
+        parts.append(f"Finish: {item['finish_color']}.")
+    return " ".join(parts)
+
+
+def export_marketplace_listings(
+    marketplace_id: str,
+    fmt: str = "csv",
     item_ids: Optional[List[str]] = None,
     include_out_of_stock: bool = False,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Build a Sweetwater Gear Exchange Bulk Imports CSV (max 200 drafts per upload)."""
+    """Build a channel-formatted CSV or JSON listing export (Sweetwater, Mercari, OfferUp, Poshmark, Depop)."""
+    mp_id = (marketplace_id or "").strip().lower()
+    fmt_clean = (fmt or "csv").strip().lower()
+    if mp_id not in EXPORT_CHANNEL_SPECS:
+        raise ValueError(
+            f"Unsupported export marketplace '{marketplace_id}'. Supported: {', '.join(EXPORT_CHANNEL_SPECS.keys())}"
+        )
+    if fmt_clean not in ("csv", "json"):
+        raise ValueError("Export format must be 'csv' or 'json'.")
+
+    spec = EXPORT_CHANNEL_SPECS[mp_id]
     conn = get_connection(db_path)
     clean_ids = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
     if clean_ids:
@@ -614,83 +764,194 @@ def export_sweetwater_gx_csv(
         eligible.append(item)
 
     if not eligible:
-        raise ValueError("No available in-stock items to export to Sweetwater Gear Exchange.")
+        raise ValueError(f"No available in-stock items to export to {spec['label']}.")
 
+    max_rows = int(spec["max_rows"])
     total_matching = len(eligible)
-    truncated = total_matching > GX_MAX_IMPORT_ROWS
-    export_items = eligible[:GX_MAX_IMPORT_ROWS]
+    truncated = total_matching > max_rows
+    export_items = eligible[:max_rows]
 
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=GX_CSV_COLUMNS, lineterminator="\n")
-    writer.writeheader()
-
+    records: List[Dict[str, Any]] = []
     exported_skus: List[str] = []
     for item in export_items:
         resolved = resolve_all_marketplace_prices(item["id"], db_path=db_path)
-        sw_price = resolved.get("sweetwater")
-        price_val = float(sw_price) if sw_price is not None else float(item["base_price"])
+        mp_price = resolved.get(mp_id)
+        price_val = float(mp_price) if mp_price is not None else float(item["base_price"])
+        weight_lbs = max(0.5, float(item.get("weight_lbs") or 10.0))
 
-        ship_cmp = compare_shipping_options(
-            weight_lbs=max(0.5, float(item.get("weight_lbs") or 10.0)),
-            length_in=max(1.0, float(item.get("length_in") or 20.0)),
-            width_in=max(1.0, float(item.get("width_in") or 12.0)),
-            height_in=max(1.0, float(item.get("height_in") or 6.0)),
-            origin_zip=str(item.get("origin_zip") or "37203"),
-            dest_zip="46818",
-            marketplace_id="sweetwater",
-            declared_value=price_val,
-        )
-        shipping_price = float(ship_cmp["recommended"]["cost"])
+        shipping_price = 0.0
+        if mp_id != "offerup":
+            ship_cmp = compare_shipping_options(
+                weight_lbs=weight_lbs,
+                length_in=max(1.0, float(item.get("length_in") or 20.0)),
+                width_in=max(1.0, float(item.get("width_in") or 12.0)),
+                height_in=max(1.0, float(item.get("height_in") or 6.0)),
+                origin_zip=str(item.get("origin_zip") or "37203"),
+                dest_zip="46818",
+                marketplace_id=mp_id,
+                declared_value=price_val,
+            )
+            shipping_price = float(ship_cmp["recommended"]["cost"])
 
-        desc = (item.get("description") or "").strip()
-        if not desc:
-            parts = [
-                f"{item.get('brand', '').strip()} {item.get('model', '').strip()}".strip() or item["title"],
-                f"Condition: {_map_gx_condition(item.get('condition', ''))}.",
-            ]
-            if item.get("year"):
-                parts.append(f"Year: {item['year']}.")
-            if item.get("finish_color"):
-                parts.append(f"Finish: {item['finish_color']}.")
-            desc = " ".join(parts)
+        mapped_cond = _map_channel_condition(mp_id, item.get("condition", ""))
+        desc = _fallback_description(item, mapped_cond)
+        qty_int = max(1, int(item["_available_qty"]))
 
-        writer.writerow(
-            {
-                "title": _csv_safe_text(item["title"]),
-                "condition": _map_gx_condition(item.get("condition", "")),
-                "brand": _csv_safe_text(item.get("brand") or "Unbranded"),
-                "description": _csv_safe_text(desc),
+        if mp_id == "sweetwater":
+            rec: Dict[str, Any] = {
+                "title": item["title"],
+                "condition": mapped_cond,
+                "brand": item.get("brand") or "Unbranded",
+                "description": desc,
                 "price": f"{price_val:.2f}",
                 "category": _map_gx_category(item.get("category", "")),
                 "offers_enabled": "true",
                 "delivery_method": "shipping",
                 "shipping_price": f"{shipping_price:.2f}",
-                "model": _csv_safe_text(item.get("model") or ""),
-                "year": _csv_safe_text(item.get("year") or ""),
-                "finish": _csv_safe_text(item.get("finish_color") or ""),
-                "sku": _csv_safe_text(item.get("sku") or ""),
-                "serial_number": _csv_safe_text(item.get("serial_number") or ""),
-                "quantity": str(max(1, int(item["_available_qty"]))),
+                "model": item.get("model") or "",
+                "year": item.get("year") or "",
+                "finish": item.get("finish_color") or "",
+                "sku": item.get("sku") or "",
+                "serial_number": item.get("serial_number") or "",
+                "quantity": str(qty_int),
             }
-        )
+        elif mp_id == "mercari":
+            rec = {
+                "title": item["title"],
+                "description": desc,
+                "brand": item.get("brand") or "No Brand",
+                "category": item.get("category") or "Musical Instruments",
+                "condition": mapped_cond,
+                "price": f"{price_val:.2f}",
+                "shipping_payer": "buyer",
+                "shipping_price": f"{shipping_price:.2f}",
+                "weight_lbs": f"{weight_lbs:.1f}",
+                "origin_zip": str(item.get("origin_zip") or "37203"),
+                "model": item.get("model") or "",
+                "year": item.get("year") or "",
+                "finish": item.get("finish_color") or "",
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
+        elif mp_id == "offerup":
+            rec = {
+                "title": item["title"],
+                "description": desc,
+                "brand": item.get("brand") or "Unbranded",
+                "category": item.get("category") or "Musical Instruments",
+                "condition": mapped_cond,
+                "price": f"{price_val:.2f}",
+                "delivery_method": "local_pickup",
+                "origin_zip": str(item.get("origin_zip") or "37203"),
+                "model": item.get("model") or "",
+                "year": item.get("year") or "",
+                "finish": item.get("finish_color") or "",
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
+        elif mp_id == "poshmark":
+            if weight_lbs > 10.0:
+                weight_warning = "Exceeds Poshmark 10 lb max shipping limit"
+            elif weight_lbs > 5.0:
+                weight_warning = "Over 5 lbs: requires seller-paid Poshmark weight upgrade label"
+            else:
+                weight_warning = ""
+            rec = {
+                "title": item["title"],
+                "description": desc,
+                "brand": item.get("brand") or "Other",
+                "category": item.get("category") or "Musical Instruments",
+                "condition": mapped_cond,
+                "price": f"{price_val:.2f}",
+                "original_price": f"{float(item['base_price']):.2f}",
+                "weight_lbs": f"{weight_lbs:.1f}",
+                "weight_warning": weight_warning,
+                "model": item.get("model") or "",
+                "year": item.get("year") or "",
+                "finish": item.get("finish_color") or "",
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
+        else:  # depop
+            rec = {
+                "title": item["title"],
+                "description": desc,
+                "brand": item.get("brand") or "Other",
+                "category": item.get("category") or "Musical Instruments",
+                "condition": mapped_cond,
+                "price": f"{price_val:.2f}",
+                "shipping_price": f"{shipping_price:.2f}",
+                "weight_lbs": f"{weight_lbs:.1f}",
+                "origin_zip": str(item.get("origin_zip") or "37203"),
+                "model": item.get("model") or "",
+                "year": item.get("year") or "",
+                "finish": item.get("finish_color") or "",
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
+        records.append(rec)
         exported_skus.append(item["sku"])
 
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
-    filename = f"sweetwater-gx-drafts-{stamp}.csv"
+    filename = f"{spec['filename_prefix']}-{stamp}.{fmt_clean}"
+
+    if fmt_clean == "csv":
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=spec["columns"], lineterminator="\n")
+        writer.writeheader()
+        for rec in records:
+            safe_row = {
+                k: (rec[k] if k in ("price", "original_price", "shipping_price", "weight_lbs", "quantity", "offers_enabled") else _csv_safe_text(rec[k]))
+                for k in spec["columns"]
+            }
+            writer.writerow(safe_row)
+        payload_text = buf.getvalue()
+        content_type = "text/csv; charset=utf-8"
+    else:
+        json_obj = {
+            "marketplace_id": mp_id,
+            "marketplace_name": spec["label"],
+            "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "exported_count": len(records),
+            "total_matching": total_matching,
+            "truncated": truncated,
+            "listings": records,
+        }
+        payload_text = json.dumps(json_obj, indent=2) + "\n"
+        content_type = "application/json; charset=utf-8"
 
     log_sync_event(
-        "sweetwater_gx_csv_export",
-        f"Exported {len(exported_skus)} item(s) to Sweetwater Gear Exchange Bulk Imports CSV ({filename})",
-        marketplace_id="sweetwater",
-        details={"exported_count": len(exported_skus), "total_matching": total_matching, "truncated": truncated},
+        "marketplace_listings_exported",
+        f"Exported {len(exported_skus)} item(s) for {spec['label']} as {fmt_clean.upper()} ({filename})",
+        marketplace_id=mp_id,
+        details={"format": fmt_clean, "exported_count": len(exported_skus), "total_matching": total_matching, "truncated": truncated},
         db_path=db_path,
     )
     return {
+        "marketplace_id": mp_id,
+        "format": fmt_clean,
+        "content_type": content_type,
         "filename": filename,
-        "csv_text": buf.getvalue(),
+        "content_text": payload_text,
+        "csv_text": payload_text if fmt_clean == "csv" else "",
         "exported_count": len(exported_skus),
         "total_matching": total_matching,
         "truncated": truncated,
         "skus": exported_skus,
     }
+
+
+def export_sweetwater_gx_csv(
+    item_ids: Optional[List[str]] = None,
+    include_out_of_stock: bool = False,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Build a Sweetwater Gear Exchange Bulk Imports CSV (max 200 drafts per upload)."""
+    return export_marketplace_listings(
+        marketplace_id="sweetwater",
+        fmt="csv",
+        item_ids=item_ids,
+        include_out_of_stock=include_out_of_stock,
+        db_path=db_path,
+    )
 

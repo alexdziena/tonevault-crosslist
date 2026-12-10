@@ -221,7 +221,9 @@ function renderMarketplaces() {
         <div class="btn-row">
           ${feasibilityBadge(mp.cart_feasibility)}
           ${mp.auth?.authenticated
-            ? `<span class="badge badge-success">Signed in: ${esc(mp.auth.account_label)}</span>`
+            ? `<span class="badge badge-success">Signed in: ${esc(mp.auth.account_label)}</span>${
+                mp.auth?.has_refresh_token ? `<span class="badge badge-primary">Auto-Refresh ON</span>` : ''
+              }`
             : mp.auth?.spec?.supports_live_api
             ? `<span class="badge badge-warning">Seller API Not Authenticated</span>`
             : `<span class="badge badge-secondary">CSV/JSON Export Only (No Public API)</span>`}
@@ -560,6 +562,30 @@ function renderInventory() {
       </div>
     </div>
 
+    <div class="bulk-toolbar" style="margin-top:-6px;">
+      <div class="btn-row">
+        <span class="material-symbols-rounded" style="color:var(--md-sys-color-primary);">ios_share</span>
+        <strong>Export Non-API Channels:</strong>
+        <select id="export-channel-select" class="inline-input" style="width:auto;min-width:190px;" ${items.length ? '' : 'disabled'}>
+          <option value="mercari">Mercari</option>
+          <option value="offerup">OfferUp (Local Pickup)</option>
+          <option value="poshmark">Poshmark</option>
+          <option value="depop">Depop</option>
+          <option value="sweetwater">Sweetwater Gear Exchange</option>
+        </select>
+      </div>
+      <div class="btn-row">
+        <md-outlined-button id="btn-export-channel-csv" ${items.length ? '' : 'disabled'}>
+          <md-icon slot="icon">table_view</md-icon>
+          Export CSV${selectedCount ? ` (${selectedCount})` : ''}
+        </md-outlined-button>
+        <md-outlined-button id="btn-export-channel-json" ${items.length ? '' : 'disabled'}>
+          <md-icon slot="icon">data_object</md-icon>
+          Export JSON${selectedCount ? ` (${selectedCount})` : ''}
+        </md-outlined-button>
+      </div>
+    </div>
+
     <div class="danger-zone-bar">
       <div class="danger-zone-title">
         <span class="material-symbols-rounded">dangerous</span>
@@ -587,6 +613,14 @@ function renderInventory() {
   `;
 
   document.getElementById('btn-export-sweetwater-csv').addEventListener('click', exportSweetwaterGxCsv);
+  document.getElementById('btn-export-channel-csv').addEventListener('click', () => {
+    const mpId = document.getElementById('export-channel-select').value;
+    exportMarketplaceListings(mpId, 'csv');
+  });
+  document.getElementById('btn-export-channel-json').addEventListener('click', () => {
+    const mpId = document.getElementById('export-channel-select').value;
+    exportMarketplaceListings(mpId, 'json');
+  });
   document.getElementById('btn-open-import').addEventListener('click', openImportDialog);
   document.getElementById('btn-select-all').addEventListener('click', () => {
     if (state.selectedItemIds.size === items.length) {
@@ -1379,11 +1413,15 @@ document.getElementById('btn-sku-del-cancel').addEventListener('click', () => do
 document.getElementById('btn-bulk-edit-cancel').addEventListener('click', () => document.getElementById('bulk-edit-dialog').close());
 document.getElementById('btn-intense-del-cancel').addEventListener('click', () => document.getElementById('intense-delete-dialog').close());
 
-async function exportSweetwaterGxCsv() {
+async function exportMarketplaceListings(mpId, fmt = 'csv') {
   try {
     const selectedIds = [...state.selectedItemIds];
     const query = selectedIds.length ? `?item_ids=${encodeURIComponent(selectedIds.join(','))}` : '';
-    const resp = await fetch(`/api/export/sweetwater-gx.csv${query}`);
+    const endpoint =
+      mpId === 'sweetwater' && fmt === 'csv'
+        ? `/api/export/sweetwater-gx.csv${query}`
+        : `/api/export/${encodeURIComponent(mpId)}.${encodeURIComponent(fmt)}${query}`;
+    const resp = await fetch(endpoint);
     if (!resp.ok) {
       let msg = `Export failed (HTTP ${resp.status})`;
       try {
@@ -1397,7 +1435,7 @@ async function exportSweetwaterGxCsv() {
     const blob = await resp.blob();
     const disp = resp.headers.get('Content-Disposition') || '';
     const match = disp.match(/filename="([^"]+)"/);
-    const filename = match ? match[1] : 'sweetwater-gx-drafts.csv';
+    const filename = match ? match[1] : `${mpId}-listings.${fmt}`;
     const count = resp.headers.get('X-Export-Count') || '?';
     const truncated = resp.headers.get('X-Export-Truncated') === '1';
 
@@ -1410,11 +1448,19 @@ async function exportSweetwaterGxCsv() {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 
-    const extra = truncated ? ' (capped at Sweetwater GX 200-item limit)' : '';
-    showSnackbar(`Exported ${count} item(s) to ${filename}${extra}. Upload in Sweetwater Gear Exchange → Selling → Bulk Imports.`);
+    const extra = truncated ? ' (capped at channel per-file limit)' : '';
+    const hint =
+      mpId === 'sweetwater'
+        ? ' Upload in Sweetwater Gear Exchange → Selling → Bulk Imports.'
+        : '';
+    showSnackbar(`Exported ${count} item(s) to ${filename}${extra}.${hint}`);
   } catch (err) {
-    showSnackbar(err.message || 'Sweetwater GX CSV export failed.', true);
+    showSnackbar(err.message || `Export failed for ${mpId}.`, true);
   }
+}
+
+async function exportSweetwaterGxCsv() {
+  return exportMarketplaceListings('sweetwater', 'csv');
 }
 
 function commonFieldValue(selectedItems, field) {

@@ -213,6 +213,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             account_label TEXT NOT NULL DEFAULT '',
             use_sandbox INTEGER NOT NULL DEFAULT 0,
             verified_at REAL,
+            token_expires_at REAL,
             raw_profile_json TEXT NOT NULL DEFAULT '{}'
         );
 
@@ -244,6 +245,11 @@ def init_db(db_path: Optional[Path] = None) -> None:
         );
         """
     )
+
+    # Migrate legacy marketplace_credentials columns
+    cred_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(marketplace_credentials)").fetchall()}
+    if "token_expires_at" not in cred_cols:
+        conn.execute("ALTER TABLE marketplace_credentials ADD COLUMN token_expires_at REAL;")
 
     # Migrate legacy item_marketplace_listings table columns
     lst_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(item_marketplace_listings)").fetchall()}

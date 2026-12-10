@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from db import get_connection, log_sync_event, row_to_dict
-from marketplace_auth import MarketplaceAuthError, _http_request
+from marketplace_auth import MarketplaceAuthError, _http_request, refresh_marketplace_token
 
 
 def _is_synthetic_local_id(ext_id: str) -> bool:
@@ -39,6 +39,18 @@ def _get_live_cred(marketplace_id: str, db_path: Optional[Path] = None) -> Optio
     if not cred:
         return None
     d = row_to_dict(cred)
+    if d.get("refresh_token"):
+        try:
+            refreshed = refresh_marketplace_token(marketplace_id, db_path=db_path)
+            if refreshed:
+                d = refreshed
+        except Exception as exc:
+            log_sync_event(
+                "oauth_token_refresh_error",
+                f"Auto-refresh before live {marketplace_id} call failed: {exc}",
+                marketplace_id=marketplace_id,
+                db_path=db_path,
+            )
     if not (d.get("access_token") or d.get("api_key")):
         return None
     return d

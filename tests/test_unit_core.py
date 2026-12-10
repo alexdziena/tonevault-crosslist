@@ -54,7 +54,9 @@ def test_fee_disclosure_required_before_enable_and_hidden_fees_accurate(isolated
     assert eb_gtr["sample_cash_breakdown"]["commission_fee"] < eb_amp["sample_cash_breakdown"]["commission_fee"]
 
 
-@pytest.mark.parametrize("mp_id", ["reverb", "sweetwater", "ebay", "etsy", "mercari", "facebook", "bonanza", "poshmark", "offerup"])
+@pytest.mark.parametrize(
+    "mp_id", ["reverb", "sweetwater", "ebay", "etsy", "mercari", "facebook", "bonanza", "poshmark", "offerup", "depop"]
+)
 def test_all_marketplaces_expose_disclosure_and_urls(isolated_env, mp_id: str) -> None:
     db_path, _ = isolated_env
     disc = get_marketplace_fee_disclosure(mp_id, sample_price=500.0, sample_shipping=25.0, db_path=db_path)
@@ -709,5 +711,118 @@ def test_export_sweetwater_gx_csv(isolated_env, enable_primary_channels) -> None
     sub = export_sweetwater_gx_csv(item_ids=["item-fender-strat-62"], db_path=db_path)
     assert sub["exported_count"] == 1
     assert sub["skus"] == ["GTR-FEND-1998-SB"]
+
+
+def test_auto_oauth_token_refresh_etsy_ebay_and_reverb(isolated_env) -> None:
+    """Verify automatic proactive OAuth token refresh & rotation for Etsy, eBay, and Reverb."""
+    from marketplace_auth import get_auth_status_for_marketplace, refresh_expiring_oauth_tokens
+
+    db_path, _ = isolated_env
+    conn = get_connection(db_path)
+    stale_time = time.time() - 3500  # 58m ago -> inside 5m refresh window for Etsy (3600s TTL)
+
+    # Seed Etsy (legacy NULL token_expires_at -> inferred from verified_at + 3600s),
+    # eBay (explicitly expiring in 60s), and Reverb (OAuth refresh token expiring in 30s)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, refresh_token, api_key, api_secret,
+            shop_or_user_id, account_label, use_sandbox, verified_at, token_expires_at
+        ) VALUES
+            ('etsy', 'oauth2_api_key', 'old_etsy_tok', 'old_etsy_ref', 'myks:mysec', 'mysec', '69605296', 'Etsy Shop', 0, ?, NULL),
+            ('ebay', 'oauth2_or_token', 'old_ebay_tok', 'old_ebay_ref', 'eb_cid', 'eb_sec', 'ru_name', 'eBay User', 0, ?, ?),
+            ('reverb', 'bearer_token', 'old_rev_tok', 'old_rev_ref', 'rev_cid', 'rev_sec', '999', 'Reverb Shop', 0, ?, ?)
+        """,
+        (stale_time, stale_time, time.time() + 60, stale_time, time.time() + 30),
+    )
+    conn.commit()
+
+    calls = []
+
+    def fake_refresh(req, timeout=15.0, **kwargs):
+        body = req.data.decode("utf-8") if req.data else ""
+        calls.append((req.full_url, body))
+        if "api.etsy.com/v3/public/oauth/token" in req.full_url:
+            assert "grant_type=refresh_token" in body
+            assert "client_id=myks" in body
+            assert "refresh_token=old_etsy_ref" in body
+            return MockHttpResponse(200, {"access_token": "new_etsy_tok", "refresh_token": "new_etsy_ref", "expires_in": 3600})
+        if "api.ebay.com/identity/v1/oauth2/token" in req.full_url:
+            assert "grant_type=refresh_token" in body
+            assert "refresh_token=old_ebay_ref" in body
+            return MockHttpResponse(200, {"access_token": "new_ebay_tok", "expires_in": 7200})
+        if "reverb.com/oauth/token" in req.full_url:
+            assert "grant_type=refresh_token" in body
+            assert "refresh_token=old_rev_ref" in body
+            return MockHttpResponse(200, {"access_token": "new_rev_tok", "refresh_token": "new_rev_ref", "expires_in": 86400})
+        raise AssertionError(f"Unexpected refresh URL: {req.full_url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_refresh):
+        res = refresh_expiring_oauth_tokens(db_path=db_path)
+
+    assert set(res["refreshed"]) == {"etsy", "ebay", "reverb"}
+    assert res["errors"] == []
+
+    # Verify rotated tokens & updated expiry persisted
+    etsy_row = conn.execute("SELECT * FROM marketplace_credentials WHERE marketplace_id = 'etsy'").fetchone()
+    assert etsy_row["access_token"] == "new_etsy_tok"
+    assert etsy_row["refresh_token"] == "new_etsy_ref"
+    assert etsy_row["token_expires_at"] > time.time() + 3000
+
+    ebay_row = conn.execute("SELECT * FROM marketplace_credentials WHERE marketplace_id = 'ebay'").fetchone()
+    assert ebay_row["access_token"] == "new_ebay_tok"
+    assert ebay_row["refresh_token"] == "old_ebay_ref"  # preserved when eBay omits new refresh_token
+    assert ebay_row["token_expires_at"] > time.time() + 6000
+
+    # Status payload exposes has_refresh_token=True without leaking raw refresh token
+    st = get_auth_status_for_marketplace("etsy", db_path=db_path)
+    assert st["has_refresh_token"] is True
+    assert "new_etsy_ref" not in json.dumps(st)
+
+    # Calling again immediately does NOT call upstream (tokens are fresh)
+    with patch("urllib.request.urlopen", side_effect=AssertionError("Should not refresh fresh tokens")):
+        res2 = refresh_expiring_oauth_tokens(db_path=db_path)
+    assert res2["refreshed"] == []
+
+
+def test_export_mercari_offerup_poshmark_depop_csv_and_json(isolated_env, enable_primary_channels) -> None:
+    """Verify CSV and JSON exports for Mercari, OfferUp, Poshmark, and Depop plus Depop 2026 fee math."""
+    import csv
+    import io
+    from inventory_ops import export_marketplace_listings
+
+    db_path, _ = isolated_env
+    enable_primary_channels("mercari", "offerup", "poshmark", "depop")
+
+    # Verify Depop 2026 US fee disclosure: 0% selling fee, 3.3% + $0.45 processing, optional 12% Boosted Listings
+    depop_disc = get_marketplace_fee_disclosure("depop", sample_price=500.0, sample_shipping=20.0, db_path=db_path)
+    assert depop_disc["sample_cash_breakdown"]["commission_fee"] == 0.0
+    assert depop_disc["sample_cash_breakdown"]["processing_fee"] > 0.0
+    assert depop_disc["alternate_scenario_breakdown"]["optional_ad_fee"] == pytest.approx(62.40, abs=0.05)  # 12% of 520
+
+    for mp_id in ("mercari", "offerup", "poshmark", "depop"):
+        csv_res = export_marketplace_listings(mp_id, fmt="csv", db_path=db_path)
+        assert csv_res["exported_count"] == 4
+        assert csv_res["filename"].endswith(".csv")
+        csv_rows = list(csv.DictReader(io.StringIO(csv_res["content_text"])))
+        assert len(csv_rows) == 4
+
+        json_res = export_marketplace_listings(mp_id, fmt="json", db_path=db_path)
+        assert json_res["exported_count"] == 4
+        assert json_res["filename"].endswith(".json")
+        parsed = json.loads(json_res["content_text"])
+        assert parsed["marketplace_id"] == mp_id
+        assert len(parsed["listings"]) == 4
+
+        if mp_id == "offerup":
+            assert all(r["delivery_method"] == "local_pickup" for r in parsed["listings"])
+        elif mp_id == "poshmark":
+            strat = next(r for r in parsed["listings"] if r["sku"] == "GTR-FEND-1998-SB")
+            assert "10 lb" in strat["weight_warning"]
+        elif mp_id == "mercari":
+            assert all(r["shipping_payer"] == "buyer" for r in parsed["listings"])
+        elif mp_id == "depop":
+            assert all(float(r["shipping_price"]) > 0 for r in parsed["listings"])
+
 
 

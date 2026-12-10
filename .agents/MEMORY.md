@@ -4,6 +4,7 @@
 - **Project Directory**: `/Users/alexdziena/Projects/tonevault-crosslist`
 - **Runtime**: Python 3.9 stdlib HTTP server (`python3 app.py`, default `http://127.0.0.1:8765`), SQLite WAL (`gear_crosslist.db`).
 - **Test Environment**: `.venv/bin/pytest -v` (`pytest`, `playwright`, `pytest-playwright`, `requests`, Chrome channel).
+  - Automated setup: `.agents/environment.json` provisions `.venv`, installs `requirements.txt`, and ensures Google Chrome is available for Playwright E2E tests.
   - Latest verified test baseline: **29 passed** (`20` unit, `5` REST API integration, `4` Playwright E2E) in `tests/`.
 
 ## Architecture & Module Map

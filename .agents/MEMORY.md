@@ -5,10 +5,10 @@
 - **Runtime**: Python 3.9 stdlib HTTP server (`python3 app.py`, default `http://127.0.0.1:8765`), SQLite WAL (`gear_crosslist.db`).
 - **Test Environment**: `.venv/bin/pytest -v` (`pytest`, `playwright`, `pytest-playwright`, `requests`, Chrome channel).
   - Automated setup: `.agents/environment.json` provisions `.venv`, installs `requirements.txt`, and ensures Google Chrome is available for Playwright E2E tests.
-  - Latest verified test baseline: **31 passed** (`21` unit, `6` REST API integration, `4` Playwright E2E) in `tests/`.
+  - Latest verified test baseline: **32 passed** (`22` unit, `6` REST API integration, `4` Playwright E2E) in `tests/`.
 
 ## Architecture & Module Map
-- `app.py`: `ThreadingHTTPServer` (configurable `HOST`/`PORT`, clean `SIGTERM` shutdown), `GET /healthz`, REST API endpoints, reverse-proxy `PUBLIC_BASE_URL`/`X-Forwarded-Proto` OAuth callback resolution, optional `REQUIRE_CF_ACCESS_EMAIL` Cloudflare Access gate, and background 3s loop (`expire_stale_cart_reservations`, periodic attribute/live-order polling & eBay eligible-offer refresh). Supports `CROSSLIST_DB_PATH` & `CROSSLIST_MATERIALS_DIR` for isolated testing.
+- `app.py`: `ThreadingHTTPServer` (configurable `HOST`/`PORT`, clean `SIGTERM` shutdown), `GET /healthz`, `GET /api/export/sweetwater-gx.csv`, REST API endpoints, reverse-proxy `PUBLIC_BASE_URL`/`X-Forwarded-Proto` OAuth callback resolution, optional `REQUIRE_CF_ACCESS_EMAIL` Cloudflare Access gate, and background 3s loop (`expire_stale_cart_reservations`, periodic attribute/live-order polling & eBay eligible-offer refresh). Supports `CROSSLIST_DB_PATH` & `CROSSLIST_MATERIALS_DIR` for isolated testing.
 - `deploy/gcp-e2-micro/`: Always Free GCP `e2-micro` + Cloudflare Tunnel & Cloudflare Access deployment bundle (`bootstrap.sh`, `update.sh`, `backup-db.sh`, hardened `tonevault.service`, daily `tonevault-backup.timer`, `env.example`, and `README.md`).
 - `db.py`: SQLite WAL schema (`marketplaces`, `items`, `item_marketplace_listings`, `cart_reservations`, `paxos_acceptors`, `paxos_log`, `sync_events`, `orders`, `marketplace_credentials`, `external_orders_processed`, `offer_campaigns`) + non-destructive schema migrations.
 - `marketplaces.py`: 9 free-to-list/commission marketplaces (`reverb`, `sweetwater`, `ebay`, `etsy`, `mercari`, `facebook`, `bonanza`, `poshmark`, `offerup`), full/hidden fee calculators, pre-enablement disclosure enforcement, `SYNCABLE_ATTRIBUTES`, listing URL builders, and outbound quantity sync hook.
@@ -19,7 +19,7 @@
 - `pricing.py`: Uniform base price, fixed overrides, and `% of another marketplace` with DFS cycle detection.
 - `shipping_optimizer.py`: Independent rate shopping (Pirate Ship, Shippo, EasyPost) vs. marketplace defaults & retail counter, with DIM weight, Zone 1-8, and >48" surcharge alerts.
 - `materials.py`: Pure-Python PDF 1.4 generator (4×6" thermal shipping label with vector barcode, gear care insert, itemized receipt), printable HTML views, and MIME `.eml` email receipts.
-- `inventory_ops.py`: Deduplication preview/commit, `bulk_update_items`, and `delete_inventory` (`sku`, `skus`, `category`, `all` with double-confirmation enforcement and order snapshot preservation).
+- `inventory_ops.py`: Deduplication preview/commit, `bulk_update_items`, `export_sweetwater_gx_csv` (Sweetwater Gear Exchange Bulk Imports CSV draft exporter, max 200 items/file with resolved channel pricing & CSV formula escaping), and `delete_inventory` (`sku`, `skus`, `category`, `all` with double-confirmation enforcement and order snapshot preservation).
 - `static/`: Material Design 3 (`@material/web`) SPA (`index.html`, `styles.css`, `app.js`).
 
 ## Active Invariants & Operational Notes

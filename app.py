@@ -18,7 +18,13 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 from db import get_connection, init_db, log_sync_event, row_to_dict
-from inventory_ops import bulk_update_items, commit_marketplace_import, delete_inventory, preview_marketplace_import
+from inventory_ops import (
+    bulk_update_items,
+    commit_marketplace_import,
+    delete_inventory,
+    export_sweetwater_gx_csv,
+    preview_marketplace_import,
+)
 from live_sync import poll_live_marketplace_orders
 from marketplace_auth import (
     MarketplaceAuthError,
@@ -484,6 +490,22 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/state":
                 return self._send_json(HTTPStatus.OK, build_dashboard_state())
+
+            if path == "/api/export/sweetwater-gx.csv":
+                raw_ids = qs.get("item_ids", [""])[0]
+                item_ids = [s.strip() for s in raw_ids.split(",") if s.strip()] if raw_ids else None
+                include_oos = qs.get("include_out_of_stock", ["0"])[0].lower() in ("1", "true", "yes")
+                exp = export_sweetwater_gx_csv(item_ids=item_ids, include_out_of_stock=include_oos)
+                raw = exp["csv_text"].encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Content-Disposition", f'attachment; filename="{exp["filename"]}"')
+                self.send_header("X-Export-Count", str(exp["exported_count"]))
+                self.send_header("X-Export-Truncated", "1" if exp["truncated"] else "0")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
 
             m = re.fullmatch(r"/api/oauth/([^/]+)/callback", path)
             if m:

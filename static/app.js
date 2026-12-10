@@ -527,6 +527,10 @@ function renderInventory() {
         <div class="section-sub">Attribute changes in the app or polled from any marketplace propagate automatically across every active channel.</div>
       </div>
       <div class="btn-row">
+        <md-outlined-button id="btn-export-sweetwater-csv" ${items.length ? '' : 'disabled'}>
+          <md-icon slot="icon">file_download</md-icon>
+          Export Sweetwater GX CSV${selectedCount ? ` (${selectedCount})` : ''}
+        </md-outlined-button>
         <md-filled-tonal-button id="btn-open-import">
           <md-icon slot="icon">cloud_download</md-icon>
           Import from Marketplace
@@ -582,6 +586,7 @@ function renderInventory() {
     ${items.length ? html : `<div class="m3-card"><strong>Inventory is empty.</strong> Click <strong>Add Gear</strong> or <strong>Import from Marketplace</strong> to add musical equipment.</div>`}
   `;
 
+  document.getElementById('btn-export-sweetwater-csv').addEventListener('click', exportSweetwaterGxCsv);
   document.getElementById('btn-open-import').addEventListener('click', openImportDialog);
   document.getElementById('btn-select-all').addEventListener('click', () => {
     if (state.selectedItemIds.size === items.length) {
@@ -1373,6 +1378,44 @@ document.getElementById('btn-auth-close').addEventListener('click', () => docume
 document.getElementById('btn-sku-del-cancel').addEventListener('click', () => document.getElementById('sku-delete-dialog').close());
 document.getElementById('btn-bulk-edit-cancel').addEventListener('click', () => document.getElementById('bulk-edit-dialog').close());
 document.getElementById('btn-intense-del-cancel').addEventListener('click', () => document.getElementById('intense-delete-dialog').close());
+
+async function exportSweetwaterGxCsv() {
+  try {
+    const selectedIds = [...state.selectedItemIds];
+    const query = selectedIds.length ? `?item_ids=${encodeURIComponent(selectedIds.join(','))}` : '';
+    const resp = await fetch(`/api/export/sweetwater-gx.csv${query}`);
+    if (!resp.ok) {
+      let msg = `Export failed (HTTP ${resp.status})`;
+      try {
+        const data = await resp.json();
+        if (data?.error) msg = data.error;
+      } catch (_) {
+        // fallback to status message
+      }
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    const disp = resp.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : 'sweetwater-gx-drafts.csv';
+    const count = resp.headers.get('X-Export-Count') || '?';
+    const truncated = resp.headers.get('X-Export-Truncated') === '1';
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    const extra = truncated ? ' (capped at Sweetwater GX 200-item limit)' : '';
+    showSnackbar(`Exported ${count} item(s) to ${filename}${extra}. Upload in Sweetwater Gear Exchange → Selling → Bulk Imports.`);
+  } catch (err) {
+    showSnackbar(err.message || 'Sweetwater GX CSV export failed.', true);
+  }
+}
 
 function commonFieldValue(selectedItems, field) {
   const vals = selectedItems.map((i) => String(i[field] ?? ''));

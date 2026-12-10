@@ -111,6 +111,17 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     expect(page.locator("#panel-inventory .item-card").nth(0)).to_contain_text("Origin: 10001")
     expect(page.locator("#panel-inventory .item-card").nth(1)).to_contain_text("Origin: 10001")
 
+    # Export selected 2 SKUs to Sweetwater Gear Exchange Bulk Imports CSV
+    expect(page.locator("#btn-export-sweetwater-csv")).to_contain_text("Export Sweetwater GX CSV (2)")
+    with page.expect_download() as dl_info:
+        page.locator("#btn-export-sweetwater-csv").click()
+    dl = dl_info.value
+    assert dl.suggested_filename.startswith("sweetwater-gx-drafts-")
+    assert dl.suggested_filename.endswith(".csv")
+    csv_lines = dl.path().read_text(encoding="utf-8").strip().splitlines()
+    assert len(csv_lines) == 3  # header + 2 selected SKUs
+    assert "offers_enabled,delivery_method,shipping_price" in csv_lines[0]
+
 
 def test_e2e_import_dedup_and_intense_double_confirm_delete(ui_page: Page) -> None:
     page = ui_page

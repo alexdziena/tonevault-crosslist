@@ -317,6 +317,15 @@ def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
     assert hz.status_code == 200
     assert hz.json() == {"status": "ok"}
 
+    # 1b. Sweetwater GX CSV export returns valid attachment CSV with required columns
+    csv_resp = api_client.get(f"{live_server_url}/api/export/sweetwater-gx.csv?item_ids=item-fender-strat-62")
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers["Content-Type"]
+    assert "attachment; filename=" in csv_resp.headers["Content-Disposition"]
+    assert csv_resp.headers["X-Export-Count"] == "1"
+    assert "title,condition,brand,description,price,category,offers_enabled,delivery_method,shipping_price" in csv_resp.text
+    assert "GTR-FEND-1998-SB" in csv_resp.text
+
     # 2. OAuth callback respects X-Forwarded-Proto: https behind Cloudflare Tunnel
     r_fwd = api_client.post(
         f"{live_server_url}/api/oauth/reverb/start",

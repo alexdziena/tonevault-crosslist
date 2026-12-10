@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import csv
+import datetime as dt
 import difflib
+import io
 import json
 import re
 import time
@@ -19,6 +22,8 @@ from marketplace_auth import (
     parse_seller_export_text,
 )
 from marketplaces import build_marketplace_listing_url, sync_item_across_enabled_marketplaces, update_item_attributes
+from pricing import resolve_all_marketplace_prices
+from shipping_optimizer import compare_shipping_options
 
 
 def _normalize(text: str) -> str:
@@ -508,3 +513,184 @@ def delete_inventory(
         "deleted_count": len(deleted_skus),
         "deleted_skus": deleted_skus,
     }
+
+
+GX_MAX_IMPORT_ROWS = 200
+
+GX_CATEGORY_MAP = {
+    "electric guitars": "Guitars",
+    "acoustic guitars": "Guitars",
+    "guitars": "Guitars",
+    "basses": "Bass",
+    "bass": "Bass",
+    "amplifiers": "Amplifiers",
+    "effects pedals": "Effects & Pedals",
+    "effects & pedals": "Effects & Pedals",
+    "synths & keyboards": "Keyboards & Synthesizers",
+    "keyboards & synthesizers": "Keyboards & Synthesizers",
+    "pro audio / studio": "Studio & Recording Gear",
+    "studio & recording gear": "Studio & Recording Gear",
+    "drums & percussion": "Drum & Percussion",
+    "drum & percussion": "Drum & Percussion",
+}
+
+GX_CONDITION_MAP = {
+    "brand new": "Mint",
+    "new": "Mint",
+    "mint": "Mint",
+    "near mint": "Mint",
+    "excellent": "Excellent",
+    "very good": "Very Good",
+    "good": "Good",
+    "fair": "Fair",
+    "poor": "Poor",
+    "non functioning": "Non Functioning",
+    "non-functioning": "Non Functioning",
+    "for parts": "Non Functioning",
+}
+
+GX_CSV_COLUMNS = [
+    "title",
+    "condition",
+    "brand",
+    "description",
+    "price",
+    "category",
+    "offers_enabled",
+    "delivery_method",
+    "shipping_price",
+    "model",
+    "year",
+    "finish",
+    "sku",
+    "serial_number",
+    "quantity",
+]
+
+
+def _csv_safe_text(val: Any) -> str:
+    text = str(val or "").strip()
+    if text and text[0] in ("=", "+", "@"):
+        return "'" + text
+    return text
+
+
+def _map_gx_category(category: str) -> str:
+    raw = (category or "").strip()
+    return GX_CATEGORY_MAP.get(raw.lower(), raw or "Guitars")
+
+
+def _map_gx_condition(condition: str) -> str:
+    raw = (condition or "").strip()
+    return GX_CONDITION_MAP.get(raw.lower(), "Very Good")
+
+
+def export_sweetwater_gx_csv(
+    item_ids: Optional[List[str]] = None,
+    include_out_of_stock: bool = False,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Build a Sweetwater Gear Exchange Bulk Imports CSV (max 200 drafts per upload)."""
+    conn = get_connection(db_path)
+    clean_ids = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
+    if clean_ids:
+        placeholders = ",".join("?" for _ in clean_ids)
+        rows = [
+            row_to_dict(r)
+            for r in conn.execute(
+                f"SELECT * FROM items WHERE id IN ({placeholders}) ORDER BY created_at DESC",
+                tuple(clean_ids),
+            ).fetchall()
+        ]
+    else:
+        rows = [row_to_dict(r) for r in conn.execute("SELECT * FROM items ORDER BY created_at DESC").fetchall()]
+
+    eligible: List[Dict[str, Any]] = []
+    for item in rows:
+        available = max(0, int(item["total_quantity"]) - int(item["reserved_quantity"]) - int(item["sold_quantity"]))
+        if available <= 0 and not include_out_of_stock:
+            continue
+        item["_available_qty"] = available
+        eligible.append(item)
+
+    if not eligible:
+        raise ValueError("No available in-stock items to export to Sweetwater Gear Exchange.")
+
+    total_matching = len(eligible)
+    truncated = total_matching > GX_MAX_IMPORT_ROWS
+    export_items = eligible[:GX_MAX_IMPORT_ROWS]
+
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=GX_CSV_COLUMNS, lineterminator="\n")
+    writer.writeheader()
+
+    exported_skus: List[str] = []
+    for item in export_items:
+        resolved = resolve_all_marketplace_prices(item["id"], db_path=db_path)
+        sw_price = resolved.get("sweetwater")
+        price_val = float(sw_price) if sw_price is not None else float(item["base_price"])
+
+        ship_cmp = compare_shipping_options(
+            weight_lbs=max(0.5, float(item.get("weight_lbs") or 10.0)),
+            length_in=max(1.0, float(item.get("length_in") or 20.0)),
+            width_in=max(1.0, float(item.get("width_in") or 12.0)),
+            height_in=max(1.0, float(item.get("height_in") or 6.0)),
+            origin_zip=str(item.get("origin_zip") or "37203"),
+            dest_zip="46818",
+            marketplace_id="sweetwater",
+            declared_value=price_val,
+        )
+        shipping_price = float(ship_cmp["recommended"]["cost"])
+
+        desc = (item.get("description") or "").strip()
+        if not desc:
+            parts = [
+                f"{item.get('brand', '').strip()} {item.get('model', '').strip()}".strip() or item["title"],
+                f"Condition: {_map_gx_condition(item.get('condition', ''))}.",
+            ]
+            if item.get("year"):
+                parts.append(f"Year: {item['year']}.")
+            if item.get("finish_color"):
+                parts.append(f"Finish: {item['finish_color']}.")
+            desc = " ".join(parts)
+
+        writer.writerow(
+            {
+                "title": _csv_safe_text(item["title"]),
+                "condition": _map_gx_condition(item.get("condition", "")),
+                "brand": _csv_safe_text(item.get("brand") or "Unbranded"),
+                "description": _csv_safe_text(desc),
+                "price": f"{price_val:.2f}",
+                "category": _map_gx_category(item.get("category", "")),
+                "offers_enabled": "true",
+                "delivery_method": "shipping",
+                "shipping_price": f"{shipping_price:.2f}",
+                "model": _csv_safe_text(item.get("model") or ""),
+                "year": _csv_safe_text(item.get("year") or ""),
+                "finish": _csv_safe_text(item.get("finish_color") or ""),
+                "sku": _csv_safe_text(item.get("sku") or ""),
+                "serial_number": _csv_safe_text(item.get("serial_number") or ""),
+                "quantity": str(max(1, int(item["_available_qty"]))),
+            }
+        )
+        exported_skus.append(item["sku"])
+
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
+    filename = f"sweetwater-gx-drafts-{stamp}.csv"
+
+    log_sync_event(
+        "sweetwater_gx_csv_export",
+        f"Exported {len(exported_skus)} item(s) to Sweetwater Gear Exchange Bulk Imports CSV ({filename})",
+        marketplace_id="sweetwater",
+        details={"exported_count": len(exported_skus), "total_matching": total_matching, "truncated": truncated},
+        db_path=db_path,
+    )
+    return {
+        "filename": filename,
+        "csv_text": buf.getvalue(),
+        "exported_count": len(exported_skus),
+        "total_matching": total_matching,
+        "truncated": truncated,
+        "skus": exported_skus,
+    }
+

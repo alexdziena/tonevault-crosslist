@@ -659,3 +659,55 @@ def test_etsy_oauth_pkce_keystring_shared_secret_and_diagnostics(isolated_env) -
                 db_path=db_path,
             )
 
+
+def test_export_sweetwater_gx_csv(isolated_env, enable_primary_channels) -> None:
+    """Verify Sweetwater Gear Exchange Bulk Imports CSV columns, channel pricing, filtering, and formula escaping."""
+    import csv
+    import io
+    from inventory_ops import export_sweetwater_gx_csv
+
+    db_path, _ = isolated_env
+    enable_primary_channels("reverb", "sweetwater")
+
+    # Apply a custom Sweetwater price rule (95% of Reverb) and verify CSV uses resolved Sweetwater price
+    update_marketplace_pricing_rule(
+        "item-fender-strat-62",
+        "sweetwater",
+        pricing_mode="percent_of_marketplace",
+        ref_marketplace_id="reverb",
+        percent_of_ref=95.0,
+        db_path=db_path,
+    )
+    # Mark one item as sold out and confirm default export excludes out-of-stock items
+    conn = get_connection(db_path)
+    conn.execute("UPDATE items SET sold_quantity = total_quantity WHERE id = 'item-princeton-reverb'")
+    conn.execute("UPDATE items SET title = '=HYPERLINK(\"evil\")' WHERE id = 'item-strymon-bigsky'")
+    conn.commit()
+
+    res = export_sweetwater_gx_csv(db_path=db_path)
+    assert res["exported_count"] == 3
+    assert res["truncated"] is False
+    assert res["filename"].startswith("sweetwater-gx-drafts-") and res["filename"].endswith(".csv")
+
+    rows = list(csv.DictReader(io.StringIO(res["csv_text"])))
+    assert len(rows) == 3
+    required_cols = {"title", "condition", "brand", "description", "price", "category", "offers_enabled", "delivery_method", "shipping_price"}
+    assert required_cols.issubset(rows[0].keys())
+
+    strat = next(r for r in rows if r["sku"] == "GTR-FEND-1998-SB")
+    assert strat["category"] == "Guitars"
+    assert strat["price"] == "1662.50"  # 95% of 1750.00
+    assert strat["offers_enabled"] == "true"
+    assert strat["delivery_method"] == "shipping"
+    assert float(strat["shipping_price"]) > 0.0
+
+    bigsky = next(r for r in rows if r["sku"] == "PDL-STRY-BIGSKY-01")
+    assert bigsky["title"].startswith("'=HYPERLINK")
+    assert bigsky["category"] == "Effects & Pedals"
+
+    # Filtered by explicit item_ids
+    sub = export_sweetwater_gx_csv(item_ids=["item-fender-strat-62"], db_path=db_path)
+    assert sub["exported_count"] == 1
+    assert sub["skus"] == ["GTR-FEND-1998-SB"]
+
+

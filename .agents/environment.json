@@ -1,0 +1,3 @@
+{
+  "install": "(test -x .venv/bin/python || python3 -m venv .venv) && .venv/bin/pip install --no-input --upgrade pip && .venv/bin/pip install --no-input -r requirements.txt && (command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1 || test -x \"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" || .venv/bin/playwright install chrome)"
+}

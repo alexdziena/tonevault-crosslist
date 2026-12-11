@@ -1134,6 +1134,137 @@ def _save_published_listing_row(
         )
 
 
+def _ensure_etsy_shop_profiles(
+    shop_id: str,
+    base_headers: Dict[str, str],
+    origin_zip: str = "37203",
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Fetch existing Etsy shipping, processing (readiness), and return profiles; auto-create defaults if empty."""
+    q_shop = urllib.parse.quote(shop_id)
+    form_headers = {**base_headers, "Content-Type": "application/x-www-form-urlencoded"}
+    clean_zip = "".join(ch for ch in str(origin_zip or "") if ch.isdigit())[:5] or "37203"
+
+    def _scope_guidance(missing_label: str, exc: Exception) -> MarketplaceAuthError:
+        msg = str(exc)
+        if "401" in msg or "403" in msg or "scope" in msg.lower():
+            return MarketplaceAuthError(
+                f"Your Etsy shop has no {missing_label} yet, and your current Etsy OAuth token needs the 'shops_w' scope to auto-create one. "
+                "Either: (1) go to Channels -> Etsy -> Sign In via Etsy OAuth Browser once to grant 'shops_w' so ToneVault creates default profiles automatically, "
+                "OR (2) create a Shipping Profile & Processing Profile in Etsy Shop Manager (https://www.etsy.com/your/shops/me/tools/shipping-profiles) and retry."
+            )
+        return MarketplaceAuthError(f"Failed to create default Etsy {missing_label}: {msg}")
+
+    # 1. Shipping profile (required by Etsy for every physical listing)
+    shipping_profile_id: Optional[str] = None
+    try:
+        _, sp_raw = _http_request(
+            f"https://openapi.etsy.com/v3/application/shops/{q_shop}/shipping-profiles",
+            headers=base_headers,
+        )
+        sp_list = json.loads(sp_raw).get("results") or []
+        if sp_list:
+            shipping_profile_id = str(sp_list[0].get("shipping_profile_id") or "") or None
+    except Exception:
+        sp_list = []
+
+    if not shipping_profile_id:
+        try:
+            sp_body = urllib.parse.urlencode(
+                {
+                    "title": "ToneVault Standard US Shipping",
+                    "origin_country_iso": "US",
+                    "origin_postal_code": clean_zip,
+                    "primary_cost": "25.00",
+                    "secondary_cost": "10.00",
+                    "min_processing_time": "1",
+                    "max_processing_time": "3",
+                    "processing_time_unit": "business_days",
+                    "destination_country_iso": "US",
+                    "min_delivery_days": "3",
+                    "max_delivery_days": "7",
+                }
+            ).encode("utf-8")
+            _, created_sp_raw = _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{q_shop}/shipping-profiles",
+                method="POST",
+                headers=form_headers,
+                body=sp_body,
+            )
+            created_sp = json.loads(created_sp_raw)
+            shipping_profile_id = str(created_sp.get("shipping_profile_id") or "") or None
+        except Exception as exc:
+            raise _scope_guidance("Shipping Profile", exc) from exc
+
+    # 2. Readiness state / processing profile (required by Etsy for physical listings)
+    readiness_state_id: Optional[str] = None
+    try:
+        _, rs_raw = _http_request(
+            f"https://openapi.etsy.com/v3/application/shops/{q_shop}/readiness-state-definitions",
+            headers=base_headers,
+        )
+        rs_list = json.loads(rs_raw).get("results") or []
+        if rs_list:
+            readiness_state_id = str(rs_list[0].get("readiness_state_id") or "") or None
+    except Exception:
+        rs_list = []
+
+    if not readiness_state_id:
+        try:
+            rs_body = urllib.parse.urlencode(
+                {
+                    "readiness_state": "ready_to_ship",
+                    "min_processing_time": "1",
+                    "max_processing_time": "3",
+                    "processing_time_unit": "days",
+                }
+            ).encode("utf-8")
+            _, created_rs_raw = _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{q_shop}/readiness-state-definitions",
+                method="POST",
+                headers=form_headers,
+                body=rs_body,
+            )
+            created_rs = json.loads(created_rs_raw)
+            readiness_state_id = str(created_rs.get("readiness_state_id") or "") or None
+        except Exception as exc:
+            raise _scope_guidance("Processing Profile (readiness_state_id)", exc) from exc
+
+    # 3. Return policy (required for active physical listings in non-EU shops; optional for drafts)
+    return_policy_id: Optional[str] = None
+    try:
+        _, rp_raw = _http_request(
+            f"https://openapi.etsy.com/v3/application/shops/{q_shop}/policies/return",
+            headers=base_headers,
+        )
+        rp_list = json.loads(rp_raw).get("results") or []
+        if rp_list:
+            return_policy_id = str(rp_list[0].get("return_policy_id") or "") or None
+    except Exception:
+        rp_list = []
+
+    if not return_policy_id:
+        try:
+            rp_body = urllib.parse.urlencode(
+                {
+                    "accepts_returns": "true",
+                    "accepts_exchanges": "false",
+                    "return_deadline": "14",
+                }
+            ).encode("utf-8")
+            _, created_rp_raw = _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{q_shop}/policies/return",
+                method="POST",
+                headers=form_headers,
+                body=rp_body,
+            )
+            created_rp = json.loads(created_rp_raw)
+            return_policy_id = str(created_rp.get("return_policy_id") or "") or None
+        except Exception:
+            pass
+
+    return shipping_profile_id, readiness_state_id, return_policy_id
+
+
 def publish_item_to_marketplace(
     item_id: str,
     marketplace_id: str,
@@ -1213,30 +1344,11 @@ def publish_item_to_marketplace(
             "Accept": "application/json",
         }
         taxonomy_id = _resolve_etsy_taxonomy_id(item.get("category", ""), base_headers)
-
-        shipping_profile_id: Optional[str] = None
-        try:
-            _, sp_raw = _http_request(
-                f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/shipping-profiles",
-                headers=base_headers,
-            )
-            sp_list = json.loads(sp_raw).get("results") or []
-            if sp_list:
-                shipping_profile_id = str(sp_list[0].get("shipping_profile_id") or "") or None
-        except Exception:
-            pass
-
-        readiness_state_id: Optional[str] = None
-        try:
-            _, rs_raw = _http_request(
-                f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/readiness-state-definitions",
-                headers=base_headers,
-            )
-            rs_list = json.loads(rs_raw).get("results") or []
-            if rs_list:
-                readiness_state_id = str(rs_list[0].get("readiness_state_id") or "") or None
-        except Exception:
-            pass
+        shipping_profile_id, readiness_state_id, return_policy_id = _ensure_etsy_shop_profiles(
+            shop_id,
+            base_headers,
+            origin_zip=str(item.get("origin_zip") or "37203"),
+        )
 
         form_fields: Dict[str, Any] = {
             "quantity": str(avail_qty),
@@ -1259,6 +1371,8 @@ def publish_item_to_marketplace(
             form_fields["shipping_profile_id"] = shipping_profile_id
         if readiness_state_id:
             form_fields["readiness_state_id"] = readiness_state_id
+        if return_policy_id:
+            form_fields["return_policy_id"] = return_policy_id
 
         _, raw_created = _http_request(
             f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings",

@@ -642,7 +642,7 @@ def test_etsy_oauth_pkce_keystring_shared_secret_and_diagnostics(isolated_env) -
     )
     assert "client_id=mykeystring" in auth_url
     assert "mysharedsecret" not in auth_url
-    assert "scope=listings_r%20listings_w%20shops_r%20transactions_r" in auth_url
+    assert "scope=listings_r%20listings_w%20shops_r%20shops_w%20transactions_r" in auth_url
     parsed_qs = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)
     state_tok = parsed_qs["state"][0]
 
@@ -1263,15 +1263,29 @@ def test_live_publish_to_etsy_facebook_depop_with_reverb_photo_backfill_and_demo
                 200,
                 {"results": [{"id": 1162, "name": "Musical Instruments", "children": [{"id": 2201, "name": "Synthesizers"}]}]},
             )
-        if "shipping-profiles" in url:
-            return MockHttpResponse(200, {"results": [{"shipping_profile_id": 55501}]})
-        if "readiness-state-definitions" in url:
-            return MockHttpResponse(200, {"results": [{"readiness_state_id": 88801}]})
+        if "shipping-profiles" in url and method == "GET":
+            return MockHttpResponse(200, {"results": []})
+        if "shipping-profiles" in url and method == "POST":
+            sp_body = req.data.decode("utf-8")
+            assert "origin_country_iso=US" in sp_body
+            assert "destination_country_iso=US" in sp_body
+            return MockHttpResponse(200, {"shipping_profile_id": 55501})
+        if "readiness-state-definitions" in url and method == "GET":
+            return MockHttpResponse(200, {"results": []})
+        if "readiness-state-definitions" in url and method == "POST":
+            rs_body = req.data.decode("utf-8")
+            assert "readiness_state=ready_to_ship" in rs_body
+            return MockHttpResponse(200, {"readiness_state_id": 88801})
+        if "policies/return" in url and method == "GET":
+            return MockHttpResponse(200, {"results": []})
+        if "policies/return" in url and method == "POST":
+            return MockHttpResponse(200, {"return_policy_id": 44401})
         if url.endswith("/shops/69605296/listings") and method == "POST":
             body = req.data.decode("utf-8")
             assert "taxonomy_id=2201" in body
             assert "shipping_profile_id=55501" in body
             assert "readiness_state_id=88801" in body
+            assert "return_policy_id=44401" in body
             assert "when_made=1990s" in body
             assert "price=425.00" in body
             return MockHttpResponse(201, {"listing_id": 1888999000, "state": "draft"})

@@ -736,7 +736,7 @@ def build_oauth_authorize_url(
                 "response_type": "code",
                 "client_id": ks,
                 "redirect_uri": redirect_uri,
-                "scope": "listings_r listings_w shops_r transactions_r",
+                "scope": "listings_r listings_w shops_r shops_w transactions_r",
                 "state": state_tok,
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",

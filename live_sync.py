@@ -20,25 +20,93 @@ from marketplace_auth import MarketplaceAuthError, _get_ssl_context, _http_reque
 from shipping_optimizer import compute_boxed_dimensions
 
 
-_SYNTHETIC_LOCAL_PREFIXES = (
-    "REV-",
-    "EBY-",
-    "EBA-",
-    "ETS-",
-    "DEP-",
-    "FAC-",
-    "BON-",
-    "SWE-",
-    "MER-",
-    "POS-",
-    "OFF-",
+_SYNTHETIC_LOCAL_RE = re.compile(
+    r"^(?:REV|EBY|EBA|ETS|DEP|FAC|BON|SWE|MER|POS|OFF)-[0-9A-F]{10}$"
 )
+_EBAY_TRANSIENT_HTTP_RE = re.compile(r"Upstream HTTP (?:429|500|502|503|504)\b")
 
 
-def _is_synthetic_local_id(ext_id: str) -> bool:
-    """Detect locally generated placeholder IDs that do not exist remotely on the channel."""
+def _is_synthetic_local_id(ext_id: str, marketplace_id: Optional[str] = None) -> bool:
+    """Detect locally generated placeholder IDs (e.g. EBA-<10-hex> or *-PENDING) that do not exist remotely."""
     up = (ext_id or "").strip().upper()
-    return not up or up.endswith("-PENDING") or up.startswith(_SYNTHETIC_LOCAL_PREFIXES)
+    if not up or up.endswith("-PENDING"):
+        return True
+    if marketplace_id:
+        mp = marketplace_id.strip().lower()
+        if mp == "ebay":
+            return bool(re.match(r"^(?:EBA|EBY)-[0-9A-F]{10}$", up))
+        mp_prefix = f"{mp[:3].upper()}-"
+        return bool(re.match(rf"^{re.escape(mp_prefix)}[0-9A-F]{{10}}$", up))
+    return bool(_SYNTHETIC_LOCAL_RE.match(up))
+
+
+def _is_transient_ebay_error(exc: Exception) -> bool:
+    """Return True for transient eBay Sell Inventory 5xx/429/errorId 25001 failures safe to retry on idempotent PUTs."""
+    msg = str(exc or "")
+    return bool(
+        _EBAY_TRANSIENT_HTTP_RE.search(msg)
+        or '"errorId":25001' in msg
+        or "Core Inventory Service internal error" in msg
+        or msg.startswith("Network error contacting ")
+    )
+
+
+def _ebay_inventory_put(
+    url: str,
+    headers: Dict[str, str],
+    body: bytes,
+    retry_delays: Tuple[float, ...] = (0.6, 1.5),
+) -> Tuple[int, str]:
+    """Execute an idempotent eBay Sell Inventory PUT with bounded backoff on transient 5xx/25001 errors."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            return _http_request(url, method="PUT", headers=headers, body=body)
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= len(retry_delays) or not _is_transient_ebay_error(exc):
+                raise
+            time.sleep(retry_delays[attempt])
+    assert last_exc is not None
+    raise last_exc
+
+
+def _build_ebay_inventory_item_body(
+    item: Dict[str, Any],
+    avail_qty: int,
+    matched_cat: Dict[str, Any],
+    image_urls: List[str],
+) -> Dict[str, Any]:
+    """Build an eBay Sell Inventory Item payload including boxed package weight and dimensions."""
+    boxed = compute_boxed_dimensions(
+        float(item.get("weight_lbs") or 10.0),
+        float(item.get("length_in") or 12.0),
+        float(item.get("width_in") or 12.0),
+        float(item.get("height_in") or 6.0),
+    )
+    return {
+        "availability": {"shipToLocationAvailability": {"quantity": avail_qty}},
+        "condition": "USED_EXCELLENT",
+        "packageWeightAndSize": {
+            "dimensions": {
+                "length": boxed["length_in"],
+                "width": boxed["width_in"],
+                "height": boxed["height_in"],
+                "unit": "INCH",
+            },
+            "weight": {
+                "value": boxed["weight_lbs"],
+                "unit": "POUND",
+            },
+        },
+        "product": {
+            "title": str(item["title"])[:80],
+            "description": str(item.get("description") or item["title"]),
+            "brand": str(item.get("brand") or "Unbranded"),
+            "aspects": {"Type": [matched_cat["category_name"].split(">")[-1].strip()]},
+            "imageUrls": image_urls[:12],
+        },
+    }
 
 
 def _depop_product_path(external_listing_id: str) -> str:
@@ -142,7 +210,7 @@ def push_live_quantity_to_marketplace(
     if not cred:
         return {"pushed": False, "reason": "not_authenticated"}
 
-    if _is_synthetic_local_id(external_listing_id):
+    if _is_synthetic_local_id(external_listing_id, marketplace_id=marketplace_id):
         return {"pushed": False, "reason": "synthetic_local_listing_id"}
 
     qty = max(0, int(quantity))
@@ -225,9 +293,8 @@ def push_live_quantity_to_marketplace(
             )
             inv_obj = json.loads(existing_raw)
             inv_obj.setdefault("availability", {}).setdefault("shipToLocationAvailability", {})["quantity"] = qty
-            status, _ = _http_request(
+            status, _ = _ebay_inventory_put(
                 f"{base}/sell/inventory/v1/inventory_item/{sku_q}",
-                method="PUT",
                 headers={
                     "Authorization": f"Bearer {cred['access_token']}",
                     "Content-Type": "application/json",
@@ -375,7 +442,7 @@ def push_live_price_to_marketplace(
     cred = _get_live_cred(marketplace_id, db_path=db_path)
     if not cred:
         return {"pushed": False, "reason": "not_authenticated"}
-    if _is_synthetic_local_id(external_listing_id):
+    if _is_synthetic_local_id(external_listing_id, marketplace_id=marketplace_id):
         return {"pushed": False, "reason": "synthetic_local_listing_id"}
 
     use_sandbox = bool(cred.get("use_sandbox"))
@@ -1668,7 +1735,7 @@ def publish_item_to_marketplace(
         "SELECT external_listing_id, listing_url, status FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
         (item_id, marketplace_id),
     ).fetchone()
-    if existing_lst and not _is_synthetic_local_id(existing_lst["external_listing_id"]):
+    if existing_lst and not _is_synthetic_local_id(existing_lst["external_listing_id"], marketplace_id=marketplace_id):
         return {
             "published": False,
             "already_live": True,
@@ -1943,20 +2010,9 @@ def publish_item_to_marketplace(
     elif marketplace_id == "ebay":
         base = "https://api.sandbox.ebay.com" if use_sandbox else "https://api.ebay.com"
         sku_q = urllib.parse.quote(item["sku"])
-        ebay_body: Dict[str, Any] = {
-            "availability": {"shipToLocationAvailability": {"quantity": avail_qty}},
-            "condition": "USED_EXCELLENT",
-            "product": {
-                "title": str(item["title"])[:80],
-                "description": str(item.get("description") or item["title"]),
-                "brand": str(item.get("brand") or "Unbranded"),
-                "aspects": {"Type": [matched_cat["category_name"].split(">")[-1].strip()]},
-                "imageUrls": image_urls[:12],
-            },
-        }
-        _http_request(
+        ebay_body = _build_ebay_inventory_item_body(item, avail_qty, matched_cat, image_urls)
+        _ebay_inventory_put(
             f"{base}/sell/inventory/v1/inventory_item/{sku_q}",
-            method="PUT",
             headers={
                 "Authorization": f"Bearer {cred['access_token']}",
                 "Content-Type": "application/json",
@@ -2084,7 +2140,7 @@ def push_live_attributes_to_marketplace(
         "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
         (item_id, marketplace_id),
     ).fetchone()
-    if not lst or _is_synthetic_local_id(lst["external_listing_id"]):
+    if not lst or _is_synthetic_local_id(lst["external_listing_id"], marketplace_id=marketplace_id):
         return {"pushed": False, "marketplace_id": marketplace_id, "reason": "not_published_remotely"}
 
     cred = _get_live_cred(marketplace_id, db_path=db_path)
@@ -2217,20 +2273,9 @@ def push_live_attributes_to_marketplace(
         base = "https://api.sandbox.ebay.com" if use_sandbox else "https://api.ebay.com"
         sku_q = urllib.parse.quote(item["sku"])
         image_urls = _ensure_item_image_urls(item, db_path=db_path)
-        ebay_body: Dict[str, Any] = {
-            "availability": {"shipToLocationAvailability": {"quantity": avail_qty}},
-            "condition": "USED_EXCELLENT",
-            "product": {
-                "title": str(item["title"])[:80],
-                "description": str(item.get("description") or item["title"]),
-                "brand": str(item.get("brand") or "Unbranded"),
-                "aspects": {"Type": [matched_cat["category_name"].split(">")[-1].strip()]},
-                "imageUrls": image_urls[:12],
-            },
-        }
-        status_code, _ = _http_request(
+        ebay_body = _build_ebay_inventory_item_body(item, avail_qty, matched_cat, image_urls)
+        status_code, _ = _ebay_inventory_put(
             f"{base}/sell/inventory/v1/inventory_item/{sku_q}",
-            method="PUT",
             headers={
                 "Authorization": f"Bearer {cred['access_token']}",
                 "Content-Type": "application/json",
@@ -2306,7 +2351,8 @@ def sync_item_live_channels(
         targets = [
             r["marketplace_id"]
             for r in rows
-            if r["marketplace_id"] in _PUBLISHABLE_MARKETPLACES and not _is_synthetic_local_id(r["external_listing_id"])
+            if r["marketplace_id"] in _PUBLISHABLE_MARKETPLACES
+            and not _is_synthetic_local_id(r["external_listing_id"], marketplace_id=r["marketplace_id"])
         ]
 
     synced: List[Dict[str, Any]] = []

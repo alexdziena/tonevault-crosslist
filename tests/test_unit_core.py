@@ -1866,6 +1866,124 @@ def test_compute_boxed_dimensions_and_dashboard_exposure(isolated_env) -> None:
     assert it["boxed_dimensions"] == {"weight_lbs": 3.5, "length_in": 6, "width_in": 5, "height_in": 3}
 
 
+def test_ebay_publish_retries_transient_500_25001_and_recognizes_reverb_sku_as_live(isolated_env) -> None:
+    """Verify eBay PUT retries transient HTTP 500 errorId 25001, sends boxed dimensions, and treats REV-* SKUs as live on eBay."""
+    import io
+    import urllib.error
+
+    from app import build_dashboard_state, create_item_record
+    from live_sync import _is_synthetic_local_id, publish_item_to_marketplace, sync_item_live_channels
+    from marketplaces import toggle_marketplace
+
+    # Generated 10-hex placeholders are synthetic, while Reverb-imported SKUs on eBay are real remote IDs
+    assert _is_synthetic_local_id("EBA-1E82A69515", marketplace_id="ebay") is True
+    assert _is_synthetic_local_id("REV-105274144", marketplace_id="ebay") is False
+    assert _is_synthetic_local_id("REV-1234567890", marketplace_id="ebay") is False
+    assert _is_synthetic_local_id("REV-A1B2C3D4E5", marketplace_id="reverb") is True
+
+    db_path, _ = isolated_env
+    toggle_marketplace("ebay", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, account_label, verified_at
+        ) VALUES ('ebay', 'token', 'ebay-tok', 'eBaySeller', ?)
+        """,
+        (time.time(),),
+    )
+
+    real = create_item_record(
+        {
+            "sku": "REV-105274144",
+            "title": "Joyo R-Series R-11 Baatsin 2020 - Green",
+            "brand": "Joyo",
+            "model": "R-11 Baatsin",
+            "category": "Effects Pedals",
+            "condition": "Excellent",
+            "base_price": 25.0,
+            "total_quantity": 1,
+            "weight_lbs": 1.25,
+            "length_in": 5.0,
+            "width_in": 3.0,
+            "height_in": 2.0,
+            "image_urls": ["https://images.reverb.com/joyo.jpg"],
+        },
+        db_path=db_path,
+    )
+    conn.commit()
+
+    attempts = []
+
+    def fake_ebay_flaky(req, timeout=15.0, **kwargs):
+        body = json.loads(req.data.decode("utf-8")) if req.data else {}
+        attempts.append((req.get_method(), req.full_url, body))
+        if len(attempts) <= 2:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                500,
+                "Internal Server Error",
+                {},
+                io.BytesIO(
+                    b'{"errors":[{"errorId":25001,"domain":"API_INVENTORY","subdomain":"Selling","category":"Request","message":"A system error has occurred. Core Inventory Service internal error"}]}'
+                ),
+            )
+        return MockHttpResponse(204, {})
+
+    with patch("urllib.request.urlopen", side_effect=fake_ebay_flaky), patch("live_sync.time.sleep"):
+        pub = publish_item_to_marketplace(real["id"], "ebay", db_path=db_path)
+
+    assert pub["published"] is True
+    assert pub["external_listing_id"] == "REV-105274144"
+    assert len(attempts) == 3  # 2 transient 500/25001 failures + 1 successful retry
+    sent_pkg = attempts[-1][2]["packageWeightAndSize"]
+    assert sent_pkg["weight"] == {"value": 3.25, "unit": "POUND"}
+    assert sent_pkg["dimensions"] == {"length": 6, "width": 4, "height": 3, "unit": "INCH"}
+
+    # Dashboard state must truthfully recognize REV-105274144 on eBay as live remote (not synthetic local draft)
+    state = build_dashboard_state(db_path=db_path)
+    it = next(i for i in state["items"] if i["id"] == real["id"])
+    eb_ch = next(c for c in it["channels"] if c["marketplace_id"] == "ebay")
+    assert eb_ch["is_live_remote"] is True
+    assert eb_ch["status"] == "draft"
+    assert eb_ch["external_listing_id"] == "REV-105274144"
+
+    # Re-publishing must skip cleanly as already_live without extra HTTP calls
+    with patch("urllib.request.urlopen", side_effect=AssertionError("Should skip already_live")):
+        second = publish_item_to_marketplace(real["id"], "ebay", db_path=db_path)
+    assert second["published"] is False and second["already_live"] is True
+
+    # Live attribute sync must include eBay and succeed
+    sync_calls = []
+
+    def fake_ebay_sync_ok(req, timeout=15.0, **kwargs):
+        sync_calls.append(req.full_url)
+        return MockHttpResponse(204, {})
+
+    with patch("urllib.request.urlopen", side_effect=fake_ebay_sync_ok):
+        sync_res = sync_item_live_channels(real["id"], db_path=db_path)
+    assert sync_res["synced_count"] == 1
+    assert sync_res["synced"][0]["marketplace_id"] == "ebay"
+    assert len(sync_calls) == 1
+
+    # Non-transient HTTP 400 must fail immediately without retrying
+    bad_calls = []
+
+    def fake_ebay_400(req, timeout=15.0, **kwargs):
+        bad_calls.append(req.full_url)
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"errors":[{"errorId":25004}]}'))
+
+    bad_item = create_item_record(
+        {"sku": "REV-BAD-400", "title": "Bad Test", "base_price": 10.0, "total_quantity": 1},
+        db_path=db_path,
+    )
+    with patch("urllib.request.urlopen", side_effect=fake_ebay_400), patch("live_sync.time.sleep"):
+        with pytest.raises(MarketplaceAuthError, match="HTTP 400"):
+            publish_item_to_marketplace(bad_item["id"], "ebay", db_path=db_path)
+    assert len(bad_calls) == 1
+
+
+
 
 
 

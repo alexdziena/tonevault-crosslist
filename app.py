@@ -140,7 +140,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
             mp_id = mp["id"]
             lst = listings_map.get(mp_id)
             ext_id = lst["external_listing_id"] if lst else None
-            is_live_remote = bool(lst and ext_id and not _is_synthetic_local_id(ext_id))
+            is_live_remote = bool(lst and ext_id and not _is_synthetic_local_id(ext_id, marketplace_id=mp_id))
             price = resolved.get(mp_id, float(item["base_price"]))
             fee_calc = calculate_marketplace_fees(
                 mp,

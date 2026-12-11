@@ -452,5 +452,16 @@ def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
     assert ps.json()["settings"]["default_shipping_primary_cost"] == 19.0
     assert all(it["origin_zip"] == "11218" for it in ps.json()["state"]["items"])
 
+    ep = api_client.get(f"{live_server_url}/api/settings/etsy-profiles")
+    assert ep.status_code == 200
+    assert ep.json()["profiles"] == []
+    ps2 = api_client.put(
+        f"{live_server_url}/api/settings",
+        json={"etsy_shipping_profile_id": "222002"},
+    )
+    assert ps2.status_code == 200
+    assert ps2.json()["settings"]["etsy_shipping_profile_id"] == "222002"
+
+
 
 

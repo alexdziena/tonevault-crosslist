@@ -1441,6 +1441,102 @@ def test_app_settings_persistence_existing_items_and_etsy_profile_sync(isolated_
     assert "accepts_exchanges=true" in put_bodies["rp"]
 
 
+def test_etsy_calculated_shipping_profile_selection_preservation_and_reassignment(isolated_env) -> None:
+    from app import create_item_record
+    from db import get_connection, update_app_settings
+    from live_sync import list_etsy_shipping_profiles, sync_etsy_shipping_and_policies
+    from marketplace_auth import save_and_verify_credentials
+
+    db_path, _ = isolated_env
+    toggle_marketplace("etsy", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    with patch("urllib.request.urlopen", return_value=MockHttpResponse(200, {"shop_id": 69605296, "shop_name": "ToneVault"})):
+        save_and_verify_credentials(
+            "etsy",
+            {"access_token": "et-tok", "api_key": "etkey:etsec", "shop_or_user_id": "69605296"},
+            db_path=db_path,
+        )
+
+    # Create one real item with a real Etsy draft ID, and link a demo item to verify demo items are never patched
+    real = create_item_record(
+        {"title": "Yamaha CS2X Synth", "base_price": 425.0, "weight_lbs": 14.5, "length_in": 40.0, "width_in": 15.0, "height_in": 6.0},
+        db_path=db_path,
+    )
+    conn = get_connection(db_path)
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '4637463749', status = 'draft' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (real["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '9999999999', status = 'draft' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'etsy'"
+    )
+    conn.commit()
+
+    two_profiles = {
+        "results": [
+            {
+                "shipping_profile_id": 111001,
+                "title": "ToneVault Standard US Shipping",
+                "profile_type": "manual",
+                "origin_postal_code": "11218",
+                "origin_country_iso": "US",
+                "is_deleted": False,
+                "shipping_profile_destinations": [{"primary_cost": {"amount": 2500, "divisor": 100}}],
+            },
+            {
+                "shipping_profile_id": 222002,
+                "title": "USPS + FedEx Calculated (11218)",
+                "profile_type": "calculated",
+                "origin_postal_code": "11218",
+                "origin_country_iso": "US",
+                "is_deleted": False,
+                "shipping_profile_destinations": [],
+            },
+        ]
+    }
+
+    patched_listings = {}
+
+    def fake_calc_http(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        method = req.get_method()
+        if url.endswith("/shipping-profiles") and method == "GET":
+            return MockHttpResponse(200, two_profiles)
+        if "/shipping-profiles/" in url and method == "PUT":
+            raise AssertionError("Calculated shipping profile must NEVER be overwritten with PUT!")
+        if url.endswith("/readiness-state-definitions") and method == "GET":
+            return MockHttpResponse(200, {"results": [{"readiness_state_id": 88801}]})
+        if "/readiness-state-definitions/88801" in url and method == "PUT":
+            return MockHttpResponse(200, {"readiness_state_id": 88801})
+        if url.endswith("/policies/return") and method == "GET":
+            return MockHttpResponse(200, {"results": [{"return_policy_id": 44401}]})
+        if "/policies/return/44401" in url and method == "PUT":
+            return MockHttpResponse(200, {"return_policy_id": 44401})
+        if "/listings/" in url and method == "PATCH":
+            lid = url.rsplit("/", 1)[-1]
+            patched_listings[lid] = json.loads(req.data.decode("utf-8"))
+            return MockHttpResponse(200, {"listing_id": int(lid)})
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_calc_http):
+        listed = list_etsy_shipping_profiles(db_path=db_path)
+        assert len(listed) == 2
+        assert listed[1]["is_calculated"] is True and listed[1]["shipping_profile_id"] == "222002"
+
+        # Auto mode (etsy_shipping_profile_id='') prefers Calculated profile 222002, preserves it, and reassigns only the real draft!
+        update_app_settings({"origin_zip": "11218", "etsy_shipping_profile_id": ""}, db_path=db_path)
+        res = sync_etsy_shipping_and_policies(db_path=db_path, apply_to_etsy_listings=True)
+
+    assert res["synced"] is True
+    assert res["shipping_profile_id"] == "222002"
+    assert res["shipping_profile_type"] == "calculated"
+    assert res["reassigned_listings_count"] == 1
+    assert "4637463749" in patched_listings
+    assert "9999999999" not in patched_listings  # Demo item strictly excluded!
+    assert patched_listings["4637463749"]["shipping_profile_id"] == 222002
+    assert patched_listings["4637463749"]["item_weight"] == 14.5
+
+
+
 
 
 

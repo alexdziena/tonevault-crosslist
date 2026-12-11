@@ -35,6 +35,7 @@ from inventory_ops import (
 )
 from live_sync import (
     bulk_publish_items_to_marketplace,
+    list_etsy_shipping_profiles,
     poll_live_marketplace_orders,
     publish_item_to_marketplace,
     sync_etsy_shipping_and_policies,
@@ -537,6 +538,15 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/settings":
                 return self._send_json(HTTPStatus.OK, {"settings": get_app_settings()})
 
+            if path == "/api/settings/etsy-profiles":
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "profiles": list_etsy_shipping_profiles(),
+                        "selected_profile_id": get_app_settings().get("etsy_shipping_profile_id", ""),
+                    },
+                )
+
             if path == "/api/export/sweetwater-gx.csv":
                 raw_ids = qs.get("item_ids", [""])[0]
                 item_ids = [s.strip() for s in raw_ids.split(",") if s.strip()] if raw_ids else None
@@ -855,7 +865,9 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
 
             if path == "/api/settings/sync-etsy":
-                sync_res = sync_etsy_shipping_and_policies()
+                sync_res = sync_etsy_shipping_and_policies(
+                    apply_to_etsy_listings=bool(body.get("apply_to_etsy_listings")),
+                )
                 return self._send_json(HTTPStatus.OK, {"etsy_sync": sync_res, "state": build_dashboard_state()})
 
             if path == "/api/shipping/compare":
@@ -926,7 +938,9 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 )
                 etsy_sync = None
                 if body.get("sync_etsy"):
-                    etsy_sync = sync_etsy_shipping_and_policies()
+                    etsy_sync = sync_etsy_shipping_and_policies(
+                        apply_to_etsy_listings=bool(body.get("apply_to_etsy_listings")),
+                    )
                 return self._send_json(
                     HTTPStatus.OK,
                     {"settings": saved, "etsy_sync": etsy_sync, "state": build_dashboard_state()},

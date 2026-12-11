@@ -262,12 +262,16 @@ def init_db(db_path: Optional[Path] = None) -> None:
             accepts_returns INTEGER NOT NULL DEFAULT 1,
             accepts_exchanges INTEGER NOT NULL DEFAULT 0,
             return_deadline_days INTEGER NOT NULL DEFAULT 14,
+            etsy_shipping_profile_id TEXT NOT NULL DEFAULT '',
             updated_at REAL NOT NULL DEFAULT 0
         );
         """
     )
 
     conn.execute("INSERT OR IGNORE INTO app_settings (id, updated_at) VALUES (1, ?)", (time.time(),))
+    settings_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(app_settings)").fetchall()}
+    if "etsy_shipping_profile_id" not in settings_cols:
+        conn.execute("ALTER TABLE app_settings ADD COLUMN etsy_shipping_profile_id TEXT NOT NULL DEFAULT '';")
 
     # Migrate legacy items columns & tag pre-existing built-in demo seed items
     item_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(items)").fetchall()}
@@ -613,6 +617,7 @@ def get_app_settings(db_path: Optional[Path] = None) -> Dict[str, Any]:
     d["min_delivery_days"] = int(d.get("min_delivery_days") or 3)
     d["max_delivery_days"] = int(d.get("max_delivery_days") or 7)
     d["return_deadline_days"] = int(d.get("return_deadline_days") or 14)
+    d["etsy_shipping_profile_id"] = str(d.get("etsy_shipping_profile_id") or "").strip()
     return d
 
 
@@ -658,6 +663,10 @@ def update_app_settings(
     if (accepts_returns or accepts_exchanges) and return_deadline not in VALID_RETURN_DEADLINES:
         raise ValueError(f"Return deadline must be one of {VALID_RETURN_DEADLINES} days (Etsy policy requirement).")
 
+    raw_etsy_sp = str(updates.get("etsy_shipping_profile_id", cur.get("etsy_shipping_profile_id", "")) or "").strip()
+    if raw_etsy_sp and not raw_etsy_sp.isdigit():
+        raise ValueError("Etsy Shipping Profile ID must be numeric (or blank for Auto).")
+
     now = time.time()
     conn = get_connection(db_path)
     conn.execute(
@@ -667,7 +676,7 @@ def update_app_settings(
             default_shipping_profile_title = ?, default_shipping_primary_cost = ?,
             default_shipping_secondary_cost = ?, min_processing_days = ?, max_processing_days = ?,
             min_delivery_days = ?, max_delivery_days = ?, accepts_returns = ?,
-            accepts_exchanges = ?, return_deadline_days = ?, updated_at = ?
+            accepts_exchanges = ?, return_deadline_days = ?, etsy_shipping_profile_id = ?, updated_at = ?
         WHERE id = 1
         """,
         (
@@ -685,6 +694,7 @@ def update_app_settings(
             1 if accepts_returns else 0,
             1 if accepts_exchanges else 0,
             return_deadline,
+            raw_etsy_sp,
             now,
         ),
     )

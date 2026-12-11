@@ -1134,13 +1134,75 @@ def _save_published_listing_row(
         )
 
 
+def _select_etsy_shipping_profile(
+    sp_list: List[Dict[str, Any]],
+    preferred_profile_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Select the configured Etsy shipping profile, or auto-prefer a Calculated profile over fixed/manual."""
+    active = [p for p in (sp_list or []) if not p.get("is_deleted")]
+    if not active:
+        return None
+    pref = str(preferred_profile_id or "").strip()
+    if pref:
+        for p in active:
+            if str(p.get("shipping_profile_id") or "") == pref:
+                return p
+    for p in active:
+        if str(p.get("profile_type") or "").lower() == "calculated":
+            return p
+    return active[0]
+
+
+def list_etsy_shipping_profiles(db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Fetch all active shipping profiles (Calculated & Fixed/Manual) from the authenticated Etsy shop."""
+    cred = _get_live_cred("etsy", db_path=db_path)
+    if not cred:
+        return []
+    shop_id = str(cred.get("shop_or_user_id") or "").strip()
+    if not shop_id:
+        return []
+    base_headers = {
+        "x-api-key": cred["api_key"],
+        "Authorization": f"Bearer {cred['access_token']}",
+        "Accept": "application/json",
+    }
+    _, sp_raw = _http_request(
+        f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/shipping-profiles",
+        headers=base_headers,
+    )
+    results = json.loads(sp_raw).get("results") or []
+    profiles: List[Dict[str, Any]] = []
+    for p in results:
+        if p.get("is_deleted"):
+            continue
+        ptype = str(p.get("profile_type") or "manual").lower()
+        dests = p.get("shipping_profile_destinations") or []
+        primary_usd = None
+        if dests and isinstance(dests[0].get("primary_cost"), dict):
+            pc = dests[0]["primary_cost"]
+            div = float(pc.get("divisor") or 100)
+            primary_usd = round(float(pc.get("amount") or 0) / div, 2)
+        profiles.append(
+            {
+                "shipping_profile_id": str(p.get("shipping_profile_id") or ""),
+                "title": str(p.get("title") or "Untitled Shipping Profile"),
+                "profile_type": ptype,
+                "is_calculated": ptype == "calculated",
+                "origin_postal_code": str(p.get("origin_postal_code") or ""),
+                "origin_country_iso": str(p.get("origin_country_iso") or "US"),
+                "primary_cost": primary_usd,
+            }
+        )
+    return profiles
+
+
 def _ensure_etsy_shop_profiles(
     shop_id: str,
     base_headers: Dict[str, str],
     origin_zip: Optional[str] = None,
     db_path: Optional[Path] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Fetch existing Etsy shipping, processing (readiness), and return profiles; auto-create defaults from app_settings if empty."""
+    """Fetch existing Etsy shipping (respecting preferred/calculated), processing, and return profiles; auto-create defaults if empty."""
     from db import get_app_settings
 
     settings = get_app_settings(db_path=db_path)
@@ -1161,6 +1223,7 @@ def _ensure_etsy_shop_profiles(
     accepts_returns = bool(settings.get("accepts_returns", True))
     accepts_exchanges = bool(settings.get("accepts_exchanges", False))
     return_deadline = str(int(settings.get("return_deadline_days", 14)))
+    preferred_sp_id = str(settings.get("etsy_shipping_profile_id") or "").strip()
 
     def _scope_guidance(missing_label: str, exc: Exception) -> MarketplaceAuthError:
         msg = str(exc)
@@ -1172,7 +1235,7 @@ def _ensure_etsy_shop_profiles(
             )
         return MarketplaceAuthError(f"Failed to create default Etsy {missing_label}: {msg}")
 
-    # 1. Shipping profile (required by Etsy for every physical listing)
+    # 1. Shipping profile (prefer configured ID, else Calculated profile, else first manual profile)
     shipping_profile_id: Optional[str] = None
     try:
         _, sp_raw = _http_request(
@@ -1180,8 +1243,9 @@ def _ensure_etsy_shop_profiles(
             headers=base_headers,
         )
         sp_list = json.loads(sp_raw).get("results") or []
-        if sp_list:
-            shipping_profile_id = str(sp_list[0].get("shipping_profile_id") or "") or None
+        chosen_sp = _select_etsy_shipping_profile(sp_list, preferred_profile_id=preferred_sp_id)
+        if chosen_sp:
+            shipping_profile_id = str(chosen_sp.get("shipping_profile_id") or "") or None
     except Exception:
         sp_list = []
 
@@ -1282,8 +1346,15 @@ def _ensure_etsy_shop_profiles(
     return shipping_profile_id, readiness_state_id, return_policy_id
 
 
-def sync_etsy_shipping_and_policies(db_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Push ToneVault's saved shipping origin, rates, processing times, and return policy to your live Etsy shop."""
+def sync_etsy_shipping_and_policies(
+    db_path: Optional[Path] = None,
+    apply_to_etsy_listings: bool = False,
+) -> Dict[str, Any]:
+    """Push ToneVault's saved shipping origin, rates, processing times, and return policy to your live Etsy shop.
+
+    Preserves Calculated shipping profiles untouched (never overwrites them with fixed rates), and optionally
+    reassigns all existing real (non-demo) Etsy listings/drafts to the selected shipping profile.
+    """
     from db import get_app_settings
 
     cred = _get_live_cred("etsy", db_path=db_path)
@@ -1313,50 +1384,68 @@ def sync_etsy_shipping_and_policies(db_path: Optional[Path] = None) -> Dict[str,
     accepts_returns = bool(settings.get("accepts_returns", True))
     accepts_exchanges = bool(settings.get("accepts_exchanges", False))
     return_deadline = str(int(settings.get("return_deadline_days", 14)))
+    preferred_sp_id = str(settings.get("etsy_shipping_profile_id") or "").strip()
 
-    # Ensure profiles exist first (creates any missing ones with current settings)
+    # Check existing profiles first so we detect whether the selected profile is Calculated
+    chosen_sp_type = "manual"
+    try:
+        _, existing_sp_raw = _http_request(
+            f"https://openapi.etsy.com/v3/application/shops/{q_shop}/shipping-profiles",
+            headers=base_headers,
+        )
+        existing_sp_list = json.loads(existing_sp_raw).get("results") or []
+        chosen_sp_obj = _select_etsy_shipping_profile(existing_sp_list, preferred_profile_id=preferred_sp_id)
+        if chosen_sp_obj:
+            chosen_sp_type = str(chosen_sp_obj.get("profile_type") or "manual").lower()
+    except Exception:
+        chosen_sp_obj = None
+
+    # Ensure profiles exist (creates any missing ones with current settings)
     sp_id, rs_id, rp_id = _ensure_etsy_shop_profiles(shop_id, base_headers, origin_zip=clean_zip, db_path=db_path)
     updated_parts: List[str] = []
 
-    # 1. Update existing Shipping Profile + primary destination
+    # 1. Update Shipping Profile ONLY if manual/fixed (never clobber an Etsy Calculated profile!)
     if sp_id:
-        q_sp = urllib.parse.quote(sp_id)
-        _, sp_raw = _http_request(
-            f"https://openapi.etsy.com/v3/application/shops/{q_shop}/shipping-profiles/{q_sp}",
-            method="PUT",
-            headers=form_headers,
-            body=urllib.parse.urlencode(
-                {
-                    "title": sp_title,
-                    "origin_country_iso": origin_country,
-                    "origin_postal_code": clean_zip,
-                    "min_processing_time": min_proc,
-                    "max_processing_time": max_proc,
-                    "processing_time_unit": "business_days",
-                }
-            ).encode("utf-8"),
-        )
-        sp_obj = json.loads(sp_raw)
-        updated_parts.append(f"shipping_profile:{sp_id}")
-        dests = sp_obj.get("shipping_profile_destinations") or []
-        if dests:
-            dest_id = str(dests[0].get("shipping_profile_destination_id") or "")
-            if dest_id:
-                _http_request(
-                    f"https://openapi.etsy.com/v3/application/shops/{q_shop}/shipping-profiles/{q_sp}/destinations/{urllib.parse.quote(dest_id)}",
-                    method="PUT",
-                    headers=form_headers,
-                    body=urllib.parse.urlencode(
-                        {
-                            "primary_cost": primary_cost,
-                            "secondary_cost": secondary_cost,
-                            "destination_country_iso": origin_country,
-                            "min_delivery_days": min_del,
-                            "max_delivery_days": max_del,
-                        }
-                    ).encode("utf-8"),
-                )
-                updated_parts.append(f"destination:{dest_id}")
+        if chosen_sp_type == "calculated":
+            updated_parts.append(f"shipping_profile_calculated_preserved:{sp_id}")
+        else:
+            q_sp = urllib.parse.quote(sp_id)
+            _, sp_raw = _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{q_shop}/shipping-profiles/{q_sp}",
+                method="PUT",
+                headers=form_headers,
+                body=urllib.parse.urlencode(
+                    {
+                        "title": sp_title,
+                        "origin_country_iso": origin_country,
+                        "origin_postal_code": clean_zip,
+                        "min_processing_time": min_proc,
+                        "max_processing_time": max_proc,
+                        "processing_time_unit": "business_days",
+                    }
+                ).encode("utf-8"),
+            )
+            sp_obj = json.loads(sp_raw)
+            updated_parts.append(f"shipping_profile:{sp_id}")
+            dests = sp_obj.get("shipping_profile_destinations") or []
+            if dests:
+                dest_id = str(dests[0].get("shipping_profile_destination_id") or "")
+                if dest_id:
+                    _http_request(
+                        f"https://openapi.etsy.com/v3/application/shops/{q_shop}/shipping-profiles/{q_sp}/destinations/{urllib.parse.quote(dest_id)}",
+                        method="PUT",
+                        headers=form_headers,
+                        body=urllib.parse.urlencode(
+                            {
+                                "primary_cost": primary_cost,
+                                "secondary_cost": secondary_cost,
+                                "destination_country_iso": origin_country,
+                                "min_delivery_days": min_del,
+                                "max_delivery_days": max_del,
+                            }
+                        ).encode("utf-8"),
+                    )
+                    updated_parts.append(f"destination:{dest_id}")
 
     # 2. Update Processing Profile (readiness state)
     if rs_id:
@@ -1395,20 +1484,77 @@ def sync_etsy_shipping_and_policies(db_path: Optional[Path] = None) -> Dict[str,
             # If updating an existing policy conflicts with an identical policy on Etsy, ignore safely
             pass
 
+    # 4. Optionally reassign all existing live/draft non-demo Etsy listings to the selected profile
+    reassigned_count = 0
+    reassign_errors: List[Dict[str, str]] = []
+    if apply_to_etsy_listings and sp_id:
+        conn = get_connection(db_path)
+        rows = conn.execute(
+            """
+            SELECT i.id AS item_id, i.sku, i.is_demo, i.weight_lbs, i.length_in, i.width_in, i.height_in,
+                   l.external_listing_id
+            FROM item_marketplace_listings l
+            JOIN items i ON i.id = l.item_id
+            WHERE l.marketplace_id = 'etsy'
+            """
+        ).fetchall()
+        for r in rows:
+            ext_id = str(r["external_listing_id"] or "")
+            if not ext_id or _is_synthetic_local_id(ext_id):
+                continue
+            if r["is_demo"] or is_demo_item(item_id=r["item_id"], sku=r["sku"], db_path=db_path):
+                continue
+            patch_payload: Dict[str, Any] = {
+                "shipping_profile_id": int(sp_id),
+                "item_weight": round(float(r["weight_lbs"] or 5.0), 2),
+                "item_weight_unit": "lb",
+                "item_length": round(float(r["length_in"] or 12.0), 2),
+                "item_width": round(float(r["width_in"] or 10.0), 2),
+                "item_height": round(float(r["height_in"] or 6.0), 2),
+                "item_dimensions_unit": "in",
+            }
+            if rs_id:
+                patch_payload["readiness_state_id"] = int(rs_id)
+            if rp_id:
+                patch_payload["return_policy_id"] = int(rp_id)
+            try:
+                _http_request(
+                    f"https://openapi.etsy.com/v3/application/shops/{q_shop}/listings/{urllib.parse.quote(ext_id)}",
+                    method="PATCH",
+                    headers={**base_headers, "Content-Type": "application/json"},
+                    body=json.dumps(patch_payload).encode("utf-8"),
+                )
+                reassigned_count += 1
+            except Exception as exc:
+                reassign_errors.append({"sku": r["sku"], "listing_id": ext_id, "error": str(exc)})
+
+    mode_desc = (
+        f"Calculated profile #{sp_id} preserved"
+        if chosen_sp_type == "calculated"
+        else f"Fixed profile #{sp_id} (${primary_cost}/${secondary_cost}, ZIP {clean_zip})"
+    )
     log_sync_event(
         "etsy_profiles_synced",
-        f"Synced Etsy Shop #{shop_id} shipping origin ({clean_zip}), rates (${primary_cost}/${secondary_cost}), "
-        f"processing ({min_proc}-{max_proc}d), delivery ({min_del}-{max_del}d), and return policy.",
+        f"Synced Etsy Shop #{shop_id}: {mode_desc}, processing ({min_proc}-{max_proc}d), return policy"
+        + (f"; reassigned {reassigned_count} Etsy listing(s)." if apply_to_etsy_listings else "."),
         marketplace_id="etsy",
-        details={"updated": updated_parts, "origin_zip": clean_zip},
+        details={
+            "updated": updated_parts,
+            "shipping_profile_type": chosen_sp_type,
+            "reassigned_listings_count": reassigned_count,
+            "origin_zip": clean_zip,
+        },
         db_path=db_path,
     )
     return {
         "synced": True,
         "shop_id": shop_id,
         "shipping_profile_id": sp_id,
+        "shipping_profile_type": chosen_sp_type,
         "readiness_state_id": rs_id,
         "return_policy_id": rp_id,
+        "reassigned_listings_count": reassigned_count,
+        "reassign_errors": reassign_errors,
         "updated": updated_parts,
     }
 

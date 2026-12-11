@@ -11,6 +11,8 @@ const state = {
   pendingDeleteSku: null,
   intenseDeleteSpec: null,
   selectedItemIds: new Set(),
+  etsyProfiles: [],
+  etsyProfilesLoaded: false,
 };
 
 const TAB_TITLES = {
@@ -2309,24 +2311,97 @@ document.getElementById('btn-chk-submit').addEventListener('click', async () => 
   }
 });
 
+async function loadEtsyProfiles(showToast = false) {
+  try {
+    const res = await api('/api/settings/etsy-profiles');
+    state.etsyProfiles = res.profiles || [];
+    state.etsyProfilesLoaded = true;
+    if (state.activeTab === 'settings') renderSettings();
+    if (showToast) {
+      const calcCount = state.etsyProfiles.filter((p) => p.is_calculated).length;
+      showSnackbar(`Loaded ${state.etsyProfiles.length} Etsy shipping profile(s) (${calcCount} Calculated).`);
+    }
+  } catch (err) {
+    state.etsyProfilesLoaded = true;
+    if (showToast) showSnackbar(err.message, true);
+  }
+}
+
 function renderSettings() {
   const s = state.data?.settings || {};
   const etsyMp = (state.data?.marketplaces || []).find((m) => m.id === 'etsy');
   const etsyAuthed = !!(etsyMp && etsyMp.auth?.authenticated);
   const deadlines = [7, 14, 21, 30, 45, 60, 90];
 
+  if (etsyAuthed && !state.etsyProfilesLoaded) {
+    loadEtsyProfiles(false);
+  }
+
+  const liveEtsyListingCount = (state.data?.items || []).filter(
+    (it) => !it.is_demo && (it.channels || []).some((ch) => ch.marketplace_id === 'etsy' && ch.is_live_remote)
+  ).length;
+  const profiles = state.etsyProfiles || [];
+  const selectedSpId = String(s.etsy_shipping_profile_id || '');
+  const resolvedProfile =
+    (selectedSpId && profiles.find((p) => p.shipping_profile_id === selectedSpId)) ||
+    profiles.find((p) => p.is_calculated) ||
+    profiles[0] ||
+    null;
+  const etsyProfileOptions = [
+    `<option value="" ${!selectedSpId ? 'selected' : ''}>Auto (Prefer Calculated Shipping if available)</option>`,
+    ...profiles.map((p) => {
+      const kind = p.is_calculated
+        ? 'CALCULATED'
+        : `FIXED${p.primary_cost != null ? ` ${money(p.primary_cost)}` : ''}`;
+      const zipPart = p.origin_postal_code ? ` • ZIP ${p.origin_postal_code}` : '';
+      return `<option value="${esc(p.shipping_profile_id)}" ${selectedSpId === p.shipping_profile_id ? 'selected' : ''}>${esc(p.title)} [${esc(kind)}${esc(zipPart)}]</option>`;
+    }),
+  ].join('');
+
   document.getElementById('panel-settings').innerHTML = `
     <div class="section-header">
       <div>
         <h2>Store, Shipping Origin &amp; Policy Settings</h2>
-        <div class="section-sub">Configure your default shipping origin ZIP, flat-rate shipping terms, processing/delivery windows, and return policy across ToneVault and live marketplaces.</div>
+        <div class="section-sub">Configure your default shipping origin ZIP, Etsy Calculated vs. Fixed shipping profile, processing/delivery windows, and return policy across ToneVault and live marketplaces.</div>
       </div>
     </div>
+
+    ${etsyAuthed ? `<div class="m3-card" style="margin-bottom:16px;border-color:var(--md-sys-color-primary);">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:12px;">
+        <div>
+          <h3 style="margin:0;">Etsy Shipping Profile (Calculated vs. Fixed)</h3>
+          <div class="section-sub">
+            Etsy's API can assign any Calculated Shipping Profile created in
+            <a href="https://www.etsy.com/your/shops/me/tools/shipping-profiles" target="_blank" rel="noopener" class="listing-link">Etsy Shop Manager &rarr; Shipping Settings</a>
+            (ToneVault automatically sends item weight &amp; box dimensions on every listing).
+          </div>
+        </div>
+        <md-outlined-button id="btn-refresh-etsy-profiles">
+          <md-icon slot="icon">refresh</md-icon>
+          Refresh Etsy Profiles
+        </md-outlined-button>
+      </div>
+      <div class="form-grid" style="margin-top:12px;">
+        <label class="native-select-wrap span-2">
+          <span>Active Etsy Shipping Profile</span>
+          <select id="set-etsy-profile-select">${etsyProfileOptions}</select>
+        </label>
+      </div>
+      <div style="margin-top:8px;display:flex;align-items:center;flex-wrap:wrap;gap:10px;font-size:12px;">
+        ${resolvedProfile?.is_calculated
+          ? `<span class="badge badge-success">Calculated Shipping Active (${esc(resolvedProfile.title)})</span>
+             <span style="color:var(--md-sys-color-on-surface-variant);">Etsy calculates live USPS/FedEx shipping from buyer ZIP + item weight/dimensions. Syncing preserves this Calculated profile untouched.</span>`
+          : resolvedProfile
+          ? `<span class="badge badge-secondary">Fixed Shipping Active (${esc(resolvedProfile.title)}${resolvedProfile.origin_postal_code ? ` • ZIP ${esc(resolvedProfile.origin_postal_code)}` : ''})</span>
+             <span style="color:var(--md-sys-color-on-surface-variant);">Want Calculated Shipping? Create a Calculated profile in Etsy Shop Manager, click <strong>Refresh Etsy Profiles</strong>, and select it above.</span>`
+          : `<span class="badge badge-warning">No Etsy shipping profiles loaded yet</span>`}
+      </div>
+    </div>` : ''}
 
     <div class="split-grid">
       <div class="m3-card">
         <h3 style="margin:0;">Shipping Origin &amp; Seller Identity</h3>
-        <div class="section-sub">Used for new gear, marketplace imports, shipping rate comparisons, CSV/JSON exports, and live Etsy shipping profiles.</div>
+        <div class="section-sub">Used for new gear, marketplace imports, shipping rate comparisons, CSV/JSON exports, and fixed Etsy shipping profiles.</div>
         <div class="form-grid" style="margin-top:10px;">
           <label class="native-select-wrap">
             <span>Origin ZIP Code (5-digit US)</span>
@@ -2348,11 +2423,11 @@ function renderSettings() {
       </div>
 
       <div class="m3-card">
-        <h3 style="margin:0;">Default Shipping Rates &amp; Transit Terms</h3>
-        <div class="section-sub">Applied to Etsy Shipping &amp; Processing profiles when publishing or syncing.</div>
+        <h3 style="margin:0;">Fixed Shipping Fallback &amp; Processing Terms</h3>
+        <div class="section-sub">Fixed rates apply only when using a Fixed/Manual Etsy profile; Processing Days apply to all Etsy profiles.</div>
         <div class="form-grid" style="margin-top:10px;">
           <label class="native-select-wrap span-2">
-            <span>Shipping Profile Title</span>
+            <span>Fixed Shipping Profile Title</span>
             <input type="text" id="set-sp-title" class="inline-input" value="${esc(s.default_shipping_profile_title || 'ToneVault Standard US Shipping')}" />
           </label>
           <label class="native-select-wrap">
@@ -2404,10 +2479,16 @@ function renderSettings() {
       </div>
 
       <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--md-sys-color-outline-variant);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
-        <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
-          <input type="checkbox" id="set-apply-existing" checked />
-          Also update Origin ZIP &amp; Seller info on all ${state.data.items.length} existing inventory item(s)
-        </label>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
+            <input type="checkbox" id="set-apply-existing" checked />
+            Also update Origin ZIP &amp; Seller info on all ${state.data.items.length} existing inventory item(s)
+          </label>
+          ${etsyAuthed && liveEtsyListingCount > 0 ? `<label style="display:flex;align-items:center;gap:8px;font-size:13px;">
+            <input type="checkbox" id="set-apply-etsy-listings" checked />
+            Also reassign all ${liveEtsyListingCount} existing Etsy draft/live listing(s) to the selected shipping profile &amp; box dimensions
+          </label>` : ''}
+        </div>
         <div class="btn-row">
           <md-filled-button id="btn-save-settings">
             <md-icon slot="icon">save</md-icon>
@@ -2435,7 +2516,9 @@ function renderSettings() {
           <tbody>
             <tr>
               <td><strong>Etsy</strong></td>
-              <td>Uses your Etsy Shipping Profile (Origin ZIP <strong>${esc(s.origin_zip)}</strong>, <strong>${money(s.default_shipping_primary_cost)}</strong> primary / <strong>${money(s.default_shipping_secondary_cost)}</strong> additional, <strong>${esc(s.min_delivery_days)}–${esc(s.max_delivery_days)}d</strong> delivery). Click <em>Save &amp; Sync to Live Etsy Shop</em> to update your live Etsy profile.</td>
+              <td>${resolvedProfile?.is_calculated
+                ? `Uses your <strong>Calculated</strong> Etsy Shipping Profile (<strong>${esc(resolvedProfile.title)}</strong>) with each item's package weight &amp; dimensions.`
+                : `Uses your Etsy Shipping Profile (Origin ZIP <strong>${esc(s.origin_zip)}</strong>, <strong>${money(s.default_shipping_primary_cost)}</strong> primary / <strong>${money(s.default_shipping_secondary_cost)}</strong> additional, <strong>${esc(s.min_delivery_days)}–${esc(s.max_delivery_days)}d</strong> delivery).`}</td>
               <td>Etsy Processing Profile (<code>ready_to_ship</code>, <strong>${esc(s.min_processing_days)}–${esc(s.max_processing_days)}d</strong>) &amp; Return Policy (${s.accepts_returns ? `Returns: ${esc(s.return_deadline_days)}d` : 'No returns'}${s.accepts_exchanges ? `, Exchanges: ${esc(s.return_deadline_days)}d` : ''}).</td>
             </tr>
             <tr>
@@ -2459,6 +2542,11 @@ function renderSettings() {
     </div>
   `;
 
+  const refreshProfilesBtn = document.getElementById('btn-refresh-etsy-profiles');
+  if (refreshProfilesBtn) {
+    refreshProfilesBtn.addEventListener('click', () => loadEtsyProfiles(true));
+  }
+
   const collectPayload = (syncEtsy) => ({
     origin_zip: document.getElementById('set-origin-zip').value.trim(),
     origin_country_iso: document.getElementById('set-origin-country').value.trim().toUpperCase(),
@@ -2474,7 +2562,9 @@ function renderSettings() {
     accepts_returns: !!document.getElementById('set-accepts-returns').checked,
     accepts_exchanges: !!document.getElementById('set-accepts-exchanges').checked,
     return_deadline_days: Number(document.getElementById('set-return-deadline').value),
+    etsy_shipping_profile_id: document.getElementById('set-etsy-profile-select')?.value ?? (s.etsy_shipping_profile_id || ''),
     apply_to_existing_items: !!document.getElementById('set-apply-existing').checked,
+    apply_to_etsy_listings: !!document.getElementById('set-apply-etsy-listings')?.checked,
     sync_etsy: syncEtsy,
   });
 
@@ -2489,11 +2579,24 @@ function renderSettings() {
         body: JSON.stringify(collectPayload(syncEtsy)),
       });
       state.data = res.state;
+      if (syncEtsy) state.etsyProfilesLoaded = false;
       renderAll();
       const updatedCount = res.settings?.updated_existing_items || 0;
       const itemNote = updatedCount ? ` Updated ${updatedCount} existing item(s).` : '';
-      const etsyNote = res.etsy_sync?.synced ? ` Synced live Etsy Shop #${res.etsy_sync.shop_id} shipping & policies!` : '';
-      showSnackbar(`Settings saved (Origin ZIP ${res.settings.origin_zip}).${itemNote}${etsyNote}`);
+      let etsyNote = '';
+      let hasErr = false;
+      if (res.etsy_sync?.synced) {
+        const modeTag = res.etsy_sync.shipping_profile_type === 'calculated' ? 'Calculated profile preserved' : 'Fixed profile updated';
+        const reassigned = res.etsy_sync.reassigned_listings_count || 0;
+        const rErrs = res.etsy_sync.reassign_errors || [];
+        hasErr = rErrs.length > 0;
+        etsyNote =
+          ` Synced Etsy Shop #${res.etsy_sync.shop_id} (${modeTag})` +
+          (reassigned ? ` & reassigned ${reassigned} Etsy listing(s)` : '') +
+          (rErrs.length ? ` (${rErrs.length} listing error: ${rErrs[0].error})` : '') +
+          '.';
+      }
+      showSnackbar(`Settings saved (Origin ZIP ${res.settings.origin_zip}).${itemNote}${etsyNote}`, hasErr);
     } catch (err) {
       if (saveBtn) saveBtn.disabled = false;
       if (syncBtn) syncBtn.disabled = false;

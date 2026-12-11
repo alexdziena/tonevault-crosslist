@@ -1700,6 +1700,127 @@ def test_facebook_publish_and_live_sync_persist_categories_and_block_demo(isolat
         assert len(captured_calls) == 2
 
 
+def test_activate_etsy_draft_single_bulk_and_demo_gate(isolated_env) -> None:
+    """Verify single and bulk Etsy draft activation PATCHes state=active, updates live URL, skips non-drafts, and blocks demo items."""
+    from app import create_item_record
+    from live_sync import activate_etsy_draft, bulk_activate_etsy_drafts
+    from marketplaces import toggle_marketplace
+
+    db_path, _ = isolated_env
+    toggle_marketplace("etsy", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, api_key, shop_or_user_id, account_label, verified_at
+        ) VALUES ('etsy', 'oauth', 'etsy-tok', 'etsy-key:sec', '555123', 'ToneVault Vintage', ?)
+        """,
+        (time.time(),),
+    )
+
+    it1 = create_item_record(
+        {
+            "sku": "REV-CS2X-99",
+            "title": "Yamaha CS2X Control Synthesizer 1999",
+            "brand": "Yamaha",
+            "model": "CS2X",
+            "category": "Synths & Keyboards",
+            "condition": "Very Good",
+            "year": "1999",
+            "base_price": 420.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    it2 = create_item_record(
+        {
+            "sku": "REV-ZOOM-93",
+            "title": "Zoom 9002Pro 1993",
+            "brand": "Zoom",
+            "model": "9002Pro",
+            "category": "Effects Pedals",
+            "condition": "Good",
+            "year": "1993",
+            "base_price": 185.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    it_nodraft = create_item_record(
+        {
+            "sku": "REV-JOYO-20",
+            "title": "Joyo R-11 Baatsin 2020",
+            "brand": "Joyo",
+            "model": "R-11",
+            "category": "Effects Pedals",
+            "condition": "Excellent",
+            "year": "2020",
+            "base_price": 49.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    # Attach real remote Etsy drafts to it1 and it2, plus a fake draft on demo item
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '4637463749', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/4637463749' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (it1["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '4637462312', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/4637462312' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (it2["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '999888777', status = 'draft' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'etsy'"
+    )
+    conn.commit()
+
+    patched = []
+
+    def fake_etsy_patch(req, timeout=15.0, **kwargs):
+        lid = req.full_url.rsplit("/", 1)[-1]
+        payload = json.loads(req.data.decode("utf-8"))
+        patched.append((req.get_method(), lid, payload))
+        return MockHttpResponse(200, {"listing_id": int(lid), "state": "active", "url": f"https://www.etsy.com/listing/{lid}/vintage-gear"})
+
+    with patch("urllib.request.urlopen", side_effect=fake_etsy_patch):
+        # 1. Single activation on it1
+        r1 = activate_etsy_draft(it1["id"], db_path=db_path)
+        assert r1["activated"] is True
+        assert r1["status"] == "active"
+        assert r1["listing_url"] == "https://www.etsy.com/listing/4637463749/vintage-gear"
+        assert patched == [("PATCH", "4637463749", {"state": "active"})]
+
+        # Re-activating already-active it1 is a safe no-op
+        r1_again = activate_etsy_draft(it1["id"], db_path=db_path)
+        assert r1_again["activated"] is False
+        assert r1_again["already_active"] is True
+        assert len(patched) == 1
+
+        # 2. Demo item strictly blocked
+        with pytest.raises(PermissionError):
+            activate_etsy_draft("item-fender-strat-62", db_path=db_path)
+        assert len(patched) == 1
+
+        # 3. Bulk activation: activates it2, skips already-active it1 and no-draft it_nodraft, blocks demo item
+        bulk = bulk_activate_etsy_drafts(
+            [it1["id"], it2["id"], it_nodraft["id"], "item-fender-strat-62"],
+            db_path=db_path,
+        )
+        assert bulk["activated_count"] == 1
+        assert bulk["skipped_count"] == 2
+        assert bulk["error_count"] == 1
+        assert patched[-1] == ("PATCH", "4637462312", {"state": "active"})
+        assert "999888777" not in [p[1] for p in patched]
+
+    lst2 = conn.execute(
+        "SELECT status, listing_url FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (it2["id"],),
+    ).fetchone()
+    assert lst2["status"] == "active"
+    assert lst2["listing_url"] == "https://www.etsy.com/listing/4637462312/vintage-gear"
+
+
+
 
 
 

@@ -2311,3 +2311,162 @@ def sync_item_live_channels(
     }
 
 
+def activate_etsy_draft(
+    item_id: str,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Publish an existing unpublished Etsy draft listing live (PATCH state='active')."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Item {item_id} not found.")
+    item = row_to_dict(row)
+
+    # Hard gate: demo items can NEVER be published live
+    if is_demo_item(item_id=item_id, sku=item["sku"], db_path=db_path):
+        log_sync_event(
+            "demo_item_push_blocked",
+            f"Blocked live Etsy draft publish for demo item {item['sku']}.",
+            item_id=item_id,
+            marketplace_id="etsy",
+            details={"reason": "is_demo", "action": "activate_etsy_draft"},
+            db_path=db_path,
+        )
+        raise PermissionError(
+            f"Demo item '{item['title']}' (is_demo=True) is strictly blocked from publishing to live marketplaces."
+        )
+
+    avail_qty = max(0, int(item["total_quantity"]) - int(item["reserved_quantity"]) - int(item["sold_quantity"]))
+    if avail_qty < 1:
+        raise ValueError(f"Item {item['sku']} has 0 available quantity and cannot be published live on Etsy.")
+
+    lst = conn.execute(
+        "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (item_id,),
+    ).fetchone()
+    if not lst or _is_synthetic_local_id(lst["external_listing_id"]):
+        raise ValueError(f"Item {item['sku']} does not have a remote Etsy draft to publish.")
+
+    ext_id = str(lst["external_listing_id"])
+    if str(lst["status"] or "").lower() == "active":
+        return {
+            "activated": False,
+            "already_active": True,
+            "marketplace_id": "etsy",
+            "item_id": item_id,
+            "sku": item["sku"],
+            "external_listing_id": ext_id,
+            "listing_url": lst["listing_url"] or f"https://www.etsy.com/listing/{ext_id}",
+            "status": "active",
+        }
+    if str(lst["status"] or "").lower() != "draft":
+        raise ValueError(f"Etsy listing {ext_id} for {item['sku']} is in status '{lst['status']}', not 'draft'.")
+
+    cred = _get_live_cred("etsy", db_path=db_path)
+    if not cred:
+        raise MarketplaceAuthError("Enable and authenticate Etsy on the Channels tab before publishing drafts.")
+    shop_id = str(cred.get("shop_or_user_id") or "").strip()
+    if not shop_id:
+        raise MarketplaceAuthError("Etsy Shop ID is required to publish drafts. Re-authenticate Etsy first.")
+
+    base_headers = {
+        "x-api-key": cred["api_key"],
+        "Authorization": f"Bearer {cred['access_token']}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    try:
+        _, raw_resp = _http_request(
+            f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings/{urllib.parse.quote(ext_id)}",
+            method="PATCH",
+            headers=base_headers,
+            body=json.dumps({"state": "active"}).encode("utf-8"),
+        )
+    except Exception as exc:
+        msg = str(exc)
+        if "invalid_marketplace" in msg or "cannot sell this item on Etsy" in msg:
+            raise ValueError(
+                f"Etsy rejected activating '{item['title']}': Etsy only allows handmade items, craft supplies, "
+                "or vintage gear (20+ years old, year <= 2006)."
+            ) from exc
+        raise
+
+    resp_obj = json.loads(raw_resp) if raw_resp else {}
+    live_url = str(resp_obj.get("url") or f"https://www.etsy.com/listing/{ext_id}")
+    conn.execute(
+        """
+        UPDATE item_marketplace_listings
+        SET status = 'active', listing_url = ?, last_synced_at = ?
+        WHERE id = ?
+        """,
+        (live_url, time.time(), lst["id"]),
+    )
+    log_sync_event(
+        "etsy_draft_published",
+        f"Published Etsy draft {ext_id} live for {item['sku']} ({live_url})",
+        item_id=item_id,
+        marketplace_id="etsy",
+        details={"external_listing_id": ext_id, "listing_url": live_url, "status": "active"},
+        db_path=db_path,
+    )
+    return {
+        "activated": True,
+        "already_active": False,
+        "marketplace_id": "etsy",
+        "item_id": item_id,
+        "sku": item["sku"],
+        "external_listing_id": ext_id,
+        "listing_url": live_url,
+        "status": "active",
+    }
+
+
+def bulk_activate_etsy_drafts(
+    item_ids: List[str],
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Publish multiple selected Etsy draft listings live, skipping items without unpublished Etsy drafts."""
+    conn = get_connection(db_path)
+    results: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+    activated_count = 0
+    skipped_count = 0
+
+    for iid in item_ids:
+        # Demo items always explicitly blocked & recorded
+        if is_demo_item(item_id=iid, db_path=db_path):
+            try:
+                activate_etsy_draft(iid, db_path=db_path)
+            except Exception as exc:
+                errors.append({"item_id": iid, "error": str(exc)})
+            continue
+
+        lst = conn.execute(
+            "SELECT external_listing_id, status FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'etsy'",
+            (iid,),
+        ).fetchone()
+        if not lst or _is_synthetic_local_id(lst["external_listing_id"]) or str(lst["status"] or "").lower() != "draft":
+            skipped_count += 1
+            continue
+
+        try:
+            res = activate_etsy_draft(iid, db_path=db_path)
+            results.append(res)
+            if res.get("activated"):
+                activated_count += 1
+            else:
+                skipped_count += 1
+        except Exception as exc:
+            errors.append({"item_id": iid, "error": str(exc)})
+
+    return {
+        "marketplace_id": "etsy",
+        "activated_count": activated_count,
+        "skipped_count": skipped_count,
+        "error_count": len(errors),
+        "results": results,
+        "errors": errors,
+    }
+
+
+

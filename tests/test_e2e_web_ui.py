@@ -297,3 +297,105 @@ def test_e2e_paxos_cart_hold_shipping_offers_and_orders(ui_page: Page) -> None:
     email_frame = page.frame_locator("#email-preview-body iframe")
     expect(email_frame.locator("body")).to_contain_text("Order Confirmation")
     page.locator("#btn-email-close").click()
+
+
+def test_e2e_etsy_draft_publish_row_and_bulk_button(ui_page: Page, isolated_env) -> None:
+    """Verify per-row Publish Draft button next to View Draft and bulk Publish Etsy Drafts enablement & action."""
+    import time as _time
+    from unittest.mock import patch
+
+    from app import create_item_record
+    from db import get_connection
+    from marketplaces import toggle_marketplace
+    from tests.conftest import MockHttpResponse
+
+    db_path, _ = isolated_env
+    toggle_marketplace("etsy", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, api_key, shop_or_user_id, account_label, verified_at
+        ) VALUES ('etsy', 'oauth', 'etsy-tok', 'etsy-key:sec', '555123', 'ToneVault Vintage', ?)
+        """,
+        (_time.time(),),
+    )
+    it_d1 = create_item_record(
+        {
+            "sku": "ET-UI-1",
+            "title": "Alesis Midiverb 1986",
+            "brand": "Alesis",
+            "model": "Midiverb",
+            "category": "Pro Audio / Studio",
+            "condition": "Good",
+            "year": "1986",
+            "base_price": 175.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    it_d2 = create_item_record(
+        {
+            "sku": "ET-UI-2",
+            "title": "Yamaha CS2X 1999",
+            "brand": "Yamaha",
+            "model": "CS2X",
+            "category": "Synths & Keyboards",
+            "condition": "Very Good",
+            "year": "1999",
+            "base_price": 410.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '46371111', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/46371111' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (it_d1["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '46372222', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/46372222' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (it_d2["id"],),
+    )
+    conn.commit()
+
+    page = ui_page
+    page.reload(wait_until="networkidle")
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#panel-inventory")).to_be_visible()
+
+    # 1. Both Etsy draft rows show Publish Draft right next to View Draft
+    expect(page.locator(".btn-activate-etsy-draft")).to_have_count(2)
+
+    # 2. Bulk Publish Etsy Drafts starts disabled with (0)
+    bulk_btn = page.locator("#btn-bulk-activate-etsy-drafts")
+    expect(bulk_btn).to_be_visible()
+    expect(bulk_btn.locator("button")).to_be_disabled()
+    expect(bulk_btn).to_contain_text("Publish Etsy Drafts (0)")
+
+    # Selecting a demo SKU keeps bulk Publish Etsy Drafts disabled
+    page.locator("md-checkbox.sku-select-cb[data-item-id='item-fender-strat-62']").click()
+    expect(bulk_btn.locator("button")).to_be_disabled()
+    expect(bulk_btn).to_contain_text("Publish Etsy Drafts (0)")
+
+    # Selecting it_d2 (which has an unpublished Etsy draft) enables bulk Publish Etsy Drafts (1)
+    page.locator(f"md-checkbox.sku-select-cb[data-item-id='{it_d2['id']}']").click()
+    expect(bulk_btn.locator("button")).to_be_enabled()
+    expect(bulk_btn).to_contain_text("Publish Etsy Drafts (1)")
+
+    def fake_etsy_http(req, timeout=15.0, **kwargs):
+        lid = req.full_url.rsplit("/", 1)[-1]
+        return MockHttpResponse(200, {"listing_id": int(lid), "state": "active", "url": f"https://www.etsy.com/listing/{lid}"})
+
+    with patch("urllib.request.urlopen", side_effect=fake_etsy_http):
+        # 3. Click per-row Publish Draft on it_d1
+        page.locator(f".btn-activate-etsy-draft[data-item='{it_d1['id']}']").click()
+        expect(page.locator("#snackbar")).to_contain_text("Published Etsy draft live (ID: 46371111)")
+        expect(page.locator(".btn-activate-etsy-draft")).to_have_count(1)
+
+        # 4. Click bulk Publish Etsy Drafts (1) to publish it_d2
+        bulk_btn.click()
+        expect(page.locator("#snackbar")).to_contain_text("Published 1 Etsy draft(s) live")
+        expect(page.locator(".btn-activate-etsy-draft")).to_have_count(0)
+        expect(bulk_btn.locator("button")).to_be_disabled()
+        expect(bulk_btn).to_contain_text("Publish Etsy Drafts (0)")
+

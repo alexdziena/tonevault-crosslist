@@ -543,6 +543,76 @@ def test_fuzzy_category_publish_sync_and_export_headers_api(api_client: requests
     assert "Guitar effects pedals" in exp.text
 
 
+def test_etsy_draft_activation_single_and_bulk_api(api_client: requests.Session, live_server_url: str, isolated_env) -> None:
+    """Verify POST /api/items/<id>/activate/etsy and POST /api/inventory/activate-etsy-drafts."""
+    import time as _time
+    from db import get_connection
+
+    db_path, _ = isolated_env
+    _enable_channel(api_client, live_server_url, "etsy")
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, api_key, shop_or_user_id, account_label, verified_at
+        ) VALUES ('etsy', 'oauth', 'etsy-tok', 'etsy-key:sec', '555123', 'ToneVault Vintage', ?)
+        """,
+        (_time.time(),),
+    )
+
+    c1 = api_client.post(
+        f"{live_server_url}/api/items",
+        json={"sku": "ET-DR-1", "title": "Alesis Midiverb 1986", "brand": "Alesis", "model": "Midiverb", "category": "Pro Audio / Studio", "condition": "Good", "year": "1986", "base_price": 175.0, "total_quantity": 1},
+    ).json()["item"]
+    c2 = api_client.post(
+        f"{live_server_url}/api/items",
+        json={"sku": "ET-DR-2", "title": "Yamaha CS2X 1999", "brand": "Yamaha", "model": "CS2X", "category": "Synths & Keyboards", "condition": "Very Good", "year": "1999", "base_price": 410.0, "total_quantity": 1},
+    ).json()["item"]
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '46370001', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/46370001' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (c1["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '46370002', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/46370002' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (c2["id"],),
+    )
+    conn.commit()
+
+    def fake_etsy(req, timeout=15.0, **kwargs):
+        lid = req.full_url.rsplit("/", 1)[-1]
+        return MockHttpResponse(200, {"listing_id": int(lid), "state": "active", "url": f"https://www.etsy.com/listing/{lid}"})
+
+    with patch("urllib.request.urlopen", side_effect=fake_etsy):
+        # Single endpoint publishes c1 draft live
+        r_single = api_client.post(f"{live_server_url}/api/items/{c1['id']}/activate/etsy", json={})
+        assert r_single.status_code == 200
+        assert r_single.json()["result"]["activated"] is True
+        assert r_single.json()["result"]["status"] == "active"
+
+        # Demo item blocked with 428 Precondition Required
+        r_demo = api_client.post(f"{live_server_url}/api/items/item-fender-strat-62/activate/etsy", json={})
+        assert r_demo.status_code == 428
+
+        # Bulk endpoint publishes remaining c2 draft and skips already-active c1
+        r_bulk = api_client.post(
+            f"{live_server_url}/api/inventory/activate-etsy-drafts",
+            json={"item_ids": [c1["id"], c2["id"]]},
+        )
+        assert r_bulk.status_code == 200
+        assert r_bulk.json()["activated_count"] == 1
+        assert r_bulk.json()["skipped_count"] == 1
+        ch2 = next(
+            ch
+            for it in r_bulk.json()["state"]["items"]
+            if it["id"] == c2["id"]
+            for ch in it["channels"]
+            if ch["marketplace_id"] == "etsy"
+        )
+        assert ch2["status"] == "active"
+        assert ch2["listing_url"] == "https://www.etsy.com/listing/46370002"
+
+
+
 
 
 

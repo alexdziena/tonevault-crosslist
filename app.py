@@ -34,6 +34,8 @@ from inventory_ops import (
     preview_marketplace_import,
 )
 from live_sync import (
+    activate_etsy_draft,
+    bulk_activate_etsy_drafts,
     bulk_publish_items_to_marketplace,
     list_etsy_shipping_profiles,
     poll_live_marketplace_orders,
@@ -812,6 +814,10 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 )
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
 
+            if path == "/api/inventory/activate-etsy-drafts":
+                res = bulk_activate_etsy_drafts(item_ids=body.get("item_ids", []))
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
             m = re.fullmatch(r"/api/items/([^/]+)/publish/([^/]+)", path)
             if m:
                 res = publish_item_to_marketplace(
@@ -819,6 +825,11 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     marketplace_id=m.group(2),
                     activate=bool(body.get("activate", False)),
                 )
+                return self._send_json(HTTPStatus.OK, {"result": res, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/items/([^/]+)/activate/etsy", path)
+            if m:
+                res = activate_etsy_draft(item_id=m.group(1))
                 return self._send_json(HTTPStatus.OK, {"result": res, "state": build_dashboard_state()})
 
             m = re.fullmatch(r"/api/items/([^/]+)/sync-live(?:/([^/]+))?", path)

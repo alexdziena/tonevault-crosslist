@@ -505,6 +505,13 @@ function renderInventory() {
           const isPublishableApi = ['etsy', 'facebook', 'reverb', 'depop', 'ebay'].includes(ch.marketplace_id);
           const canPublish = ch.enabled && !ch.is_live_remote && !item.is_demo && isPublishableApi && !!mpObj?.auth?.authenticated;
           const canSyncLive = ch.enabled && ch.is_live_remote && !item.is_demo && isPublishableApi && !!mpObj?.auth?.authenticated;
+          const canActivateEtsyDraft =
+            ch.marketplace_id === 'etsy' &&
+            ch.enabled &&
+            ch.is_live_remote &&
+            ch.status === 'draft' &&
+            !item.is_demo &&
+            !!mpObj?.auth?.authenticated;
           const isDraftChannel = ['etsy', 'reverb', 'ebay'].includes(ch.marketplace_id);
           const statusBadge = !ch.enabled
             ? '<span class="badge badge-secondary">Disabled</span>'
@@ -515,6 +522,12 @@ function renderInventory() {
             : '<span class="badge badge-warning">Not Published (Local Draft)</span>';
           const matchedCatLine = ch.matched_category_name
             ? `<div style="font-size:11px;color:var(--md-sys-color-on-surface-variant);margin-top:3px;">Category: <strong>${esc(ch.matched_category_name)}</strong>${ch.matched_category_confidence ? ` (${ch.matched_category_confidence}%)` : ''}</div>`
+            : '';
+          const activateEtsyBtn = canActivateEtsyDraft
+            ? `<md-filled-tonal-button class="btn-activate-etsy-draft" data-item="${esc(item.id)}" title="Publish this Etsy draft live ($0.20 Etsy listing fee)" style="--md-filled-tonal-button-container-height:28px;margin-left:6px;">
+                 <md-icon slot="icon">rocket_launch</md-icon>
+                 Publish Draft
+               </md-filled-tonal-button>`
             : '';
           const syncLiveBtn = canSyncLive
             ? `<md-outlined-button class="btn-sync-channel" data-item="${esc(item.id)}" data-mp="${esc(ch.marketplace_id)}" title="Push attributes &amp; fuzzy-matched category to ${esc(ch.marketplace_name)}" style="--md-outlined-button-container-height:28px;margin-left:6px;">
@@ -528,6 +541,7 @@ function renderInventory() {
                    <a href="${esc(ch.listing_url)}" target="_blank" rel="noopener" class="listing-link">
                      ${ch.status === 'draft' ? 'View Draft' : 'Live Listing'} <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
                    </a>
+                   ${activateEtsyBtn}
                    ${syncLiveBtn}
                  </div>`
               : canPublish
@@ -641,6 +655,13 @@ function renderInventory() {
     const it = items.find((x) => x.id === id);
     return it && !it.is_demo;
   });
+  const etsyAuthed = !!mps.find((m) => m.id === 'etsy' && m.enabled && m.auth?.authenticated);
+  const selectedEtsyDraftIds = nonDemoSelectedIds.filter((id) => {
+    const it = items.find((x) => x.id === id);
+    return (it?.channels || []).some(
+      (ch) => ch.marketplace_id === 'etsy' && ch.enabled && ch.is_live_remote && ch.status === 'draft'
+    );
+  });
 
   document.getElementById('panel-inventory').innerHTML = `
     <div class="section-header">
@@ -695,6 +716,10 @@ function renderInventory() {
           <md-icon slot="icon">rocket_launch</md-icon>
           Publish Selected (${nonDemoSelectedIds.length})
         </md-filled-tonal-button>
+        ${etsyAuthed ? `<md-filled-button id="btn-bulk-activate-etsy-drafts" ${selectedEtsyDraftIds.length ? '' : 'disabled'} title="Publish selected unpublished Etsy drafts live ($0.20 Etsy listing fee each)">
+          <md-icon slot="icon">publish</md-icon>
+          Publish Etsy Drafts (${selectedEtsyDraftIds.length})
+        </md-filled-button>` : ''}
       </div>
     </div>` : ''}
 
@@ -786,6 +811,55 @@ function renderInventory() {
       }
     });
   }
+  const bulkActivateEtsyBtn = document.getElementById('btn-bulk-activate-etsy-drafts');
+  if (bulkActivateEtsyBtn) {
+    bulkActivateEtsyBtn.addEventListener('click', async () => {
+      if (!selectedEtsyDraftIds.length) return;
+      bulkActivateEtsyBtn.disabled = true;
+      showSnackbar(`Publishing ${selectedEtsyDraftIds.length} Etsy draft(s) live...`);
+      try {
+        const res = await api('/api/inventory/activate-etsy-drafts', {
+          method: 'POST',
+          body: JSON.stringify({ item_ids: selectedEtsyDraftIds }),
+        });
+        state.data = res.state;
+        renderAll();
+        const errHint = res.error_count ? ` (${res.error_count} failed: ${res.errors[0]?.error || ''})` : '';
+        showSnackbar(
+          `Published ${res.activated_count} Etsy draft(s) live, skipped ${res.skipped_count}${errHint}`,
+          res.error_count > 0,
+          8000
+        );
+      } catch (err) {
+        bulkActivateEtsyBtn.disabled = false;
+        showSnackbar(err.message, true);
+      }
+    });
+  }
+  document.querySelectorAll('.btn-activate-etsy-draft').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const itemId = btn.dataset.item;
+      btn.disabled = true;
+      showSnackbar('Publishing Etsy draft live...');
+      try {
+        const res = await api(`/api/items/${encodeURIComponent(itemId)}/activate/etsy`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        state.data = res.state;
+        renderAll();
+        const r = res.result || {};
+        if (r.already_active) {
+          showSnackbar(`Etsy listing ${r.external_listing_id} is already live.`);
+        } else {
+          showSnackbar(`Published Etsy draft live (ID: ${r.external_listing_id})!`, false, 8000);
+        }
+      } catch (err) {
+        btn.disabled = false;
+        showSnackbar(err.message, true);
+      }
+    })
+  );
   document.querySelectorAll('.btn-publish-channel').forEach((btn) =>
     btn.addEventListener('click', async () => {
       const itemId = btn.dataset.item;

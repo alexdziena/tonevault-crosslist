@@ -20,6 +20,7 @@ const TAB_TITLES = {
   shipping: 'Independent Shipping Cost Optimizer',
   orders: 'Orders, Printable Labels, Inserts & Email Receipts',
   offers: 'Direct Offers, Price Drops & Gross-Sales Optimizer',
+  settings: 'Store, Shipping & Policy Settings',
 };
 
 const VALID_TABS = new Set(Object.keys(TAB_TITLES));
@@ -125,6 +126,7 @@ function renderAll() {
   if (state.activeTab === 'shipping') renderShipping();
   if (state.activeTab === 'orders') renderOrders();
   if (state.activeTab === 'offers') renderOffers();
+  if (state.activeTab === 'settings') renderSettings();
 }
 
 function renderOfferPromptBanner() {
@@ -836,7 +838,9 @@ function openItemDialog(itemId = null) {
   document.getElementById('f-length').value = item ? item.length_in : 44;
   document.getElementById('f-width').value = item ? item.width_in : 17;
   document.getElementById('f-height').value = item ? item.height_in : 6;
-  document.getElementById('f-origin-zip').value = item ? item.origin_zip : '37203';
+  document.getElementById('f-origin-zip').value = item
+    ? item.origin_zip
+    : (state.data?.settings?.origin_zip || '37203');
   document.getElementById('f-description').value = item ? item.description : '';
   document.getElementById('item-dialog').show();
 }
@@ -2304,6 +2308,205 @@ document.getElementById('btn-chk-submit').addEventListener('click', async () => 
     showSnackbar(err.message, true);
   }
 });
+
+function renderSettings() {
+  const s = state.data?.settings || {};
+  const etsyMp = (state.data?.marketplaces || []).find((m) => m.id === 'etsy');
+  const etsyAuthed = !!(etsyMp && etsyMp.auth?.authenticated);
+  const deadlines = [7, 14, 21, 30, 45, 60, 90];
+
+  document.getElementById('panel-settings').innerHTML = `
+    <div class="section-header">
+      <div>
+        <h2>Store, Shipping Origin &amp; Policy Settings</h2>
+        <div class="section-sub">Configure your default shipping origin ZIP, flat-rate shipping terms, processing/delivery windows, and return policy across ToneVault and live marketplaces.</div>
+      </div>
+    </div>
+
+    <div class="split-grid">
+      <div class="m3-card">
+        <h3 style="margin:0;">Shipping Origin &amp; Seller Identity</h3>
+        <div class="section-sub">Used for new gear, marketplace imports, shipping rate comparisons, CSV/JSON exports, and live Etsy shipping profiles.</div>
+        <div class="form-grid" style="margin-top:10px;">
+          <label class="native-select-wrap">
+            <span>Origin ZIP Code (5-digit US)</span>
+            <input type="text" id="set-origin-zip" class="inline-input" maxlength="10" value="${esc(s.origin_zip || '37203')}" placeholder="e.g. 11218" />
+          </label>
+          <label class="native-select-wrap">
+            <span>Origin Country (ISO)</span>
+            <input type="text" id="set-origin-country" class="inline-input" maxlength="2" value="${esc(s.origin_country_iso || 'US')}" />
+          </label>
+          <label class="native-select-wrap">
+            <span>Seller / Shop Name</span>
+            <input type="text" id="set-seller-name" class="inline-input" value="${esc(s.seller_name || '')}" />
+          </label>
+          <label class="native-select-wrap">
+            <span>Seller Contact Email</span>
+            <input type="email" id="set-seller-email" class="inline-input" value="${esc(s.seller_email || '')}" />
+          </label>
+        </div>
+      </div>
+
+      <div class="m3-card">
+        <h3 style="margin:0;">Default Shipping Rates &amp; Transit Terms</h3>
+        <div class="section-sub">Applied to Etsy Shipping &amp; Processing profiles when publishing or syncing.</div>
+        <div class="form-grid" style="margin-top:10px;">
+          <label class="native-select-wrap span-2">
+            <span>Shipping Profile Title</span>
+            <input type="text" id="set-sp-title" class="inline-input" value="${esc(s.default_shipping_profile_title || 'ToneVault Standard US Shipping')}" />
+          </label>
+          <label class="native-select-wrap">
+            <span>Primary Item Shipping ($)</span>
+            <input type="number" step="0.01" min="0" id="set-sp-primary" class="inline-input" value="${Number(s.default_shipping_primary_cost ?? 25).toFixed(2)}" />
+          </label>
+          <label class="native-select-wrap">
+            <span>Additional Item Shipping ($)</span>
+            <input type="number" step="0.01" min="0" id="set-sp-secondary" class="inline-input" value="${Number(s.default_shipping_secondary_cost ?? 10).toFixed(2)}" />
+          </label>
+          <label class="native-select-wrap">
+            <span>Min Processing Days (1-10)</span>
+            <input type="number" min="1" max="10" id="set-min-proc" class="inline-input" value="${esc(s.min_processing_days ?? 1)}" />
+          </label>
+          <label class="native-select-wrap">
+            <span>Max Processing Days (1-10)</span>
+            <input type="number" min="1" max="10" id="set-max-proc" class="inline-input" value="${esc(s.max_processing_days ?? 3)}" />
+          </label>
+          <label class="native-select-wrap">
+            <span>Min Delivery Days (1-45)</span>
+            <input type="number" min="1" max="45" id="set-min-del" class="inline-input" value="${esc(s.min_delivery_days ?? 3)}" />
+          </label>
+          <label class="native-select-wrap">
+            <span>Max Delivery Days (1-45)</span>
+            <input type="number" min="1" max="45" id="set-max-del" class="inline-input" value="${esc(s.max_delivery_days ?? 7)}" />
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <div class="m3-card" style="margin-top:16px;">
+      <h3 style="margin:0;">Return &amp; Exchange Policy</h3>
+      <div class="section-sub">Applied to your Etsy Return Policy (required by Etsy for active US listings).</div>
+      <div class="form-grid" style="margin-top:10px;">
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
+          <input type="checkbox" id="set-accepts-returns" ${s.accepts_returns ? 'checked' : ''} />
+          Accept Returns
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
+          <input type="checkbox" id="set-accepts-exchanges" ${s.accepts_exchanges ? 'checked' : ''} />
+          Accept Exchanges
+        </label>
+        <label class="native-select-wrap">
+          <span>Return / Exchange Window</span>
+          <select id="set-return-deadline">
+            ${deadlines.map((d) => `<option value="${d}" ${Number(s.return_deadline_days) === d ? 'selected' : ''}>${d} days</option>`).join('')}
+          </select>
+        </label>
+      </div>
+
+      <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--md-sys-color-outline-variant);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
+          <input type="checkbox" id="set-apply-existing" checked />
+          Also update Origin ZIP &amp; Seller info on all ${state.data.items.length} existing inventory item(s)
+        </label>
+        <div class="btn-row">
+          <md-filled-button id="btn-save-settings">
+            <md-icon slot="icon">save</md-icon>
+            Save Settings
+          </md-filled-button>
+          ${etsyAuthed ? `<md-filled-tonal-button id="btn-save-sync-etsy">
+            <md-icon slot="icon">cloud_upload</md-icon>
+            Save &amp; Sync to Live Etsy Shop
+          </md-filled-tonal-button>` : ''}
+        </div>
+      </div>
+    </div>
+
+    <div class="m3-card" style="margin-top:16px;">
+      <h3 style="margin:0;">How Shipping Prices &amp; Terms Are Applied Per Channel</h3>
+      <div class="channel-table-wrap" style="margin-top:10px;">
+        <table class="m3-table">
+          <thead>
+            <tr>
+              <th>Channel</th>
+              <th>Shipping Price &amp; Origin</th>
+              <th>Processing &amp; Return Terms</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Etsy</strong></td>
+              <td>Uses your Etsy Shipping Profile (Origin ZIP <strong>${esc(s.origin_zip)}</strong>, <strong>${money(s.default_shipping_primary_cost)}</strong> primary / <strong>${money(s.default_shipping_secondary_cost)}</strong> additional, <strong>${esc(s.min_delivery_days)}–${esc(s.max_delivery_days)}d</strong> delivery). Click <em>Save &amp; Sync to Live Etsy Shop</em> to update your live Etsy profile.</td>
+              <td>Etsy Processing Profile (<code>ready_to_ship</code>, <strong>${esc(s.min_processing_days)}–${esc(s.max_processing_days)}d</strong>) &amp; Return Policy (${s.accepts_returns ? `Returns: ${esc(s.return_deadline_days)}d` : 'No returns'}${s.accepts_exchanges ? `, Exchanges: ${esc(s.return_deadline_days)}d` : ''}).</td>
+            </tr>
+            <tr>
+              <td><strong>Facebook Commerce Catalog</strong></td>
+              <td>Catalog items carry item price, photos, and checkout link; shipping rates &amp; return policies are configured at the catalog/shop level inside Meta Commerce Manager.</td>
+              <td>Managed in Meta Commerce Manager &rarr; Settings &rarr; Shipping &amp; Returns.</td>
+            </tr>
+            <tr>
+              <td><strong>Reverb</strong></td>
+              <td>Imported Reverb listings keep their existing Reverb shipping profiles. New Reverb listings use your Reverb shop's default shipping profile and item Origin ZIP (<strong>${esc(s.origin_zip)}</strong>).</td>
+              <td>Managed in Reverb Shop Policies.</td>
+            </tr>
+            <tr>
+              <td><strong>CSV/JSON Exports &amp; Shipping Optimizer</strong></td>
+              <td>Calculates carrier quotes from each item's Origin ZIP (default <strong>${esc(s.origin_zip)}</strong>) + package dimensions/weight via Pirate Ship, Shippo, and EasyPost.</td>
+              <td>Included per channel export format (Mercari, OfferUp local ZIP, Depop, Sweetwater GX).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  const collectPayload = (syncEtsy) => ({
+    origin_zip: document.getElementById('set-origin-zip').value.trim(),
+    origin_country_iso: document.getElementById('set-origin-country').value.trim().toUpperCase(),
+    seller_name: document.getElementById('set-seller-name').value.trim(),
+    seller_email: document.getElementById('set-seller-email').value.trim(),
+    default_shipping_profile_title: document.getElementById('set-sp-title').value.trim(),
+    default_shipping_primary_cost: Number(document.getElementById('set-sp-primary').value),
+    default_shipping_secondary_cost: Number(document.getElementById('set-sp-secondary').value),
+    min_processing_days: Number(document.getElementById('set-min-proc').value),
+    max_processing_days: Number(document.getElementById('set-max-proc').value),
+    min_delivery_days: Number(document.getElementById('set-min-del').value),
+    max_delivery_days: Number(document.getElementById('set-max-del').value),
+    accepts_returns: !!document.getElementById('set-accepts-returns').checked,
+    accepts_exchanges: !!document.getElementById('set-accepts-exchanges').checked,
+    return_deadline_days: Number(document.getElementById('set-return-deadline').value),
+    apply_to_existing_items: !!document.getElementById('set-apply-existing').checked,
+    sync_etsy: syncEtsy,
+  });
+
+  const handleSave = async (syncEtsy) => {
+    const saveBtn = document.getElementById('btn-save-settings');
+    const syncBtn = document.getElementById('btn-save-sync-etsy');
+    if (saveBtn) saveBtn.disabled = true;
+    if (syncBtn) syncBtn.disabled = true;
+    try {
+      const res = await api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify(collectPayload(syncEtsy)),
+      });
+      state.data = res.state;
+      renderAll();
+      const updatedCount = res.settings?.updated_existing_items || 0;
+      const itemNote = updatedCount ? ` Updated ${updatedCount} existing item(s).` : '';
+      const etsyNote = res.etsy_sync?.synced ? ` Synced live Etsy Shop #${res.etsy_sync.shop_id} shipping & policies!` : '';
+      showSnackbar(`Settings saved (Origin ZIP ${res.settings.origin_zip}).${itemNote}${etsyNote}`);
+    } catch (err) {
+      if (saveBtn) saveBtn.disabled = false;
+      if (syncBtn) syncBtn.disabled = false;
+      showSnackbar(err.message, true);
+    }
+  };
+
+  document.getElementById('btn-save-settings').addEventListener('click', () => handleSave(false));
+  const syncBtn = document.getElementById('btn-save-sync-etsy');
+  if (syncBtn) {
+    syncBtn.addEventListener('click', () => handleSave(true));
+  }
+}
 
 // Live 1-second timer for 60-minute cart reservation countdowns
 setInterval(() => {

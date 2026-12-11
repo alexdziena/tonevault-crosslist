@@ -152,6 +152,22 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     expect(page.locator("#panel-inventory")).to_be_visible()
     expect(page.locator("#page-title")).to_contain_text("Inventory")
 
+    # Configure Origin ZIP (11218) and shipping settings on the Settings tab
+    page.locator("button.rail-item[data-tab='settings']").click()
+    expect(page.locator("#panel-settings")).to_be_visible()
+    page.locator("#set-origin-zip").fill("11218")
+    page.locator("#set-sp-primary").fill("22.50")
+    page.locator("#btn-save-settings").click()
+    expect(page.locator("#snackbar")).to_contain_text("Origin ZIP 11218")
+
+    # Reload stays on Settings with saved value persisted, and Inventory shows Origin: 11218
+    page.reload()
+    expect(page.locator("#panel-settings")).to_be_visible()
+    expect(page.locator("#set-origin-zip")).to_have_value("11218")
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#panel-inventory")).to_contain_text("Origin: 11218")
+
+
 
 def test_e2e_import_dedup_and_intense_double_confirm_delete(ui_page: Page) -> None:
     page = ui_page

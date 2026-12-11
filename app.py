@@ -17,7 +17,14 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
-from db import get_connection, init_db, log_sync_event, row_to_dict
+from db import (
+    get_app_settings,
+    get_connection,
+    init_db,
+    log_sync_event,
+    row_to_dict,
+    update_app_settings,
+)
 from inventory_ops import (
     bulk_update_items,
     commit_marketplace_import,
@@ -30,6 +37,7 @@ from live_sync import (
     bulk_publish_items_to_marketplace,
     poll_live_marketplace_orders,
     publish_item_to_marketplace,
+    sync_etsy_shipping_and_policies,
 )
 from marketplace_auth import (
     MarketplaceAuthError,
@@ -235,6 +243,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
     return {
         "server_time": time.time(),
         "cart_grace_period_seconds": CART_GRACE_PERIOD_SECONDS,
+        "settings": get_app_settings(db_path=db_path),
         "marketplaces": mps,
         "items": items,
         "paxos": paxos,
@@ -248,6 +257,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
 def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) -> Dict[str, Any]:
     """Insert a new musical gear item and sync to any currently enabled marketplaces."""
     conn = get_connection(db_path)
+    app_cfg = get_app_settings(db_path=db_path)
     now = time.time()
     item_id = f"item-{uuid.uuid4().hex[:10]}"
     sku = (payload.get("sku") or f"GEAR-{uuid.uuid4().hex[:6].upper()}").strip()
@@ -268,8 +278,9 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             id, sku, title, description, brand, model, category, condition,
             year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
             base_price, total_quantity, reserved_quantity, sold_quantity,
-            attribute_revision, origin_zip, is_demo, image_urls_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?)
+            attribute_revision, origin_zip, seller_name, seller_email, is_demo, image_urls_json,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             item_id,
@@ -289,7 +300,9 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             float(payload.get("height_in") or 6.0),
             base_price,
             total_qty,
-            payload.get("origin_zip") or "37203",
+            payload.get("origin_zip") or app_cfg["origin_zip"],
+            payload.get("seller_name") or app_cfg["seller_name"],
+            payload.get("seller_email") or app_cfg["seller_email"],
             1 if payload.get("is_demo") else 0,
             json.dumps(image_urls),
             now,
@@ -520,6 +533,9 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/state":
                 return self._send_json(HTTPStatus.OK, build_dashboard_state())
+
+            if path == "/api/settings":
+                return self._send_json(HTTPStatus.OK, {"settings": get_app_settings()})
 
             if path == "/api/export/sweetwater-gx.csv":
                 raw_ids = qs.get("item_ids", [""])[0]
@@ -838,13 +854,18 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 res = fast_forward_reservation(m.group(1), seconds=int(body.get("seconds") or 3600))
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
 
+            if path == "/api/settings/sync-etsy":
+                sync_res = sync_etsy_shipping_and_policies()
+                return self._send_json(HTTPStatus.OK, {"etsy_sync": sync_res, "state": build_dashboard_state()})
+
             if path == "/api/shipping/compare":
+                default_zip = str(get_app_settings().get("origin_zip") or "37203")
                 res = compare_shipping_options(
                     weight_lbs=float(body.get("weight_lbs", 10.0)),
                     length_in=float(body.get("length_in", 44.0)),
                     width_in=float(body.get("width_in", 17.0)),
                     height_in=float(body.get("height_in", 6.0)),
-                    origin_zip=str(body.get("origin_zip", "37203")),
+                    origin_zip=str(body.get("origin_zip") or default_zip),
                     dest_zip=str(body.get("dest_zip", "90210")),
                     marketplace_id=str(body.get("marketplace_id", "reverb")),
                     declared_value=float(body.get("declared_value", 500.0)),
@@ -896,6 +917,27 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if not self._enforce_access_gate(parsed.path):
             return
+        if parsed.path == "/api/settings":
+            try:
+                body = self._read_json()
+                saved = update_app_settings(
+                    body,
+                    apply_to_existing_items=bool(body.get("apply_to_existing_items")),
+                )
+                etsy_sync = None
+                if body.get("sync_etsy"):
+                    etsy_sync = sync_etsy_shipping_and_policies()
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {"settings": saved, "etsy_sync": etsy_sync, "state": build_dashboard_state()},
+                )
+            except MarketplaceAuthError as exc:
+                return self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc)})
+            except (ValueError, KeyError) as exc:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:
+                return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
         m = re.fullmatch(r"/api/items/([^/]+)/pricing/([^/]+)", parsed.path)
         if not m:
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})

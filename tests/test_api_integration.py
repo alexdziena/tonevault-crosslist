@@ -434,4 +434,23 @@ def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
     assert "no-store" in js_res.headers.get("Cache-Control", "")
     assert "btn-publish-channel" in js_res.text
 
+    # 7. Store & shipping settings API persists origin ZIP + updates existing items
+    gs = api_client.get(f"{live_server_url}/api/settings")
+    assert gs.status_code == 200
+    assert gs.json()["settings"]["origin_zip"] == "37203"
+
+    ps = api_client.put(
+        f"{live_server_url}/api/settings",
+        json={
+            "origin_zip": "11218",
+            "default_shipping_primary_cost": 19.00,
+            "apply_to_existing_items": True,
+        },
+    )
+    assert ps.status_code == 200
+    assert ps.json()["settings"]["origin_zip"] == "11218"
+    assert ps.json()["settings"]["default_shipping_primary_cost"] == 19.0
+    assert all(it["origin_zip"] == "11218" for it in ps.json()["state"]["items"])
+
+
 

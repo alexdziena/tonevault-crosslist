@@ -1137,12 +1137,30 @@ def _save_published_listing_row(
 def _ensure_etsy_shop_profiles(
     shop_id: str,
     base_headers: Dict[str, str],
-    origin_zip: str = "37203",
+    origin_zip: Optional[str] = None,
+    db_path: Optional[Path] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Fetch existing Etsy shipping, processing (readiness), and return profiles; auto-create defaults if empty."""
+    """Fetch existing Etsy shipping, processing (readiness), and return profiles; auto-create defaults from app_settings if empty."""
+    from db import get_app_settings
+
+    settings = get_app_settings(db_path=db_path)
     q_shop = urllib.parse.quote(shop_id)
     form_headers = {**base_headers, "Content-Type": "application/x-www-form-urlencoded"}
-    clean_zip = "".join(ch for ch in str(origin_zip or "") if ch.isdigit())[:5] or "37203"
+    clean_zip = (
+        "".join(ch for ch in str(origin_zip or settings.get("origin_zip") or "") if ch.isdigit())[:5]
+        or "37203"
+    )
+    origin_country = str(settings.get("origin_country_iso") or "US").upper()[:2] or "US"
+    sp_title = str(settings.get("default_shipping_profile_title") or "ToneVault Standard US Shipping")[:100]
+    primary_cost = f"{float(settings.get('default_shipping_primary_cost', 25.0)):.2f}"
+    secondary_cost = f"{float(settings.get('default_shipping_secondary_cost', 10.0)):.2f}"
+    min_proc = str(int(settings.get("min_processing_days", 1)))
+    max_proc = str(int(settings.get("max_processing_days", 3)))
+    min_del = str(int(settings.get("min_delivery_days", 3)))
+    max_del = str(int(settings.get("max_delivery_days", 7)))
+    accepts_returns = bool(settings.get("accepts_returns", True))
+    accepts_exchanges = bool(settings.get("accepts_exchanges", False))
+    return_deadline = str(int(settings.get("return_deadline_days", 14)))
 
     def _scope_guidance(missing_label: str, exc: Exception) -> MarketplaceAuthError:
         msg = str(exc)
@@ -1171,17 +1189,17 @@ def _ensure_etsy_shop_profiles(
         try:
             sp_body = urllib.parse.urlencode(
                 {
-                    "title": "ToneVault Standard US Shipping",
-                    "origin_country_iso": "US",
+                    "title": sp_title,
+                    "origin_country_iso": origin_country,
                     "origin_postal_code": clean_zip,
-                    "primary_cost": "25.00",
-                    "secondary_cost": "10.00",
-                    "min_processing_time": "1",
-                    "max_processing_time": "3",
+                    "primary_cost": primary_cost,
+                    "secondary_cost": secondary_cost,
+                    "min_processing_time": min_proc,
+                    "max_processing_time": max_proc,
                     "processing_time_unit": "business_days",
-                    "destination_country_iso": "US",
-                    "min_delivery_days": "3",
-                    "max_delivery_days": "7",
+                    "destination_country_iso": origin_country,
+                    "min_delivery_days": min_del,
+                    "max_delivery_days": max_del,
                 }
             ).encode("utf-8")
             _, created_sp_raw = _http_request(
@@ -1213,8 +1231,8 @@ def _ensure_etsy_shop_profiles(
             rs_body = urllib.parse.urlencode(
                 {
                     "readiness_state": "ready_to_ship",
-                    "min_processing_time": "1",
-                    "max_processing_time": "3",
+                    "min_processing_time": min_proc,
+                    "max_processing_time": max_proc,
                     "processing_time_unit": "days",
                 }
             ).encode("utf-8")
@@ -1244,18 +1262,17 @@ def _ensure_etsy_shop_profiles(
 
     if not return_policy_id:
         try:
-            rp_body = urllib.parse.urlencode(
-                {
-                    "accepts_returns": "true",
-                    "accepts_exchanges": "false",
-                    "return_deadline": "14",
-                }
-            ).encode("utf-8")
+            rp_fields: Dict[str, str] = {
+                "accepts_returns": "true" if accepts_returns else "false",
+                "accepts_exchanges": "true" if accepts_exchanges else "false",
+            }
+            if accepts_returns or accepts_exchanges:
+                rp_fields["return_deadline"] = return_deadline
             _, created_rp_raw = _http_request(
                 f"https://openapi.etsy.com/v3/application/shops/{q_shop}/policies/return",
                 method="POST",
                 headers=form_headers,
-                body=rp_body,
+                body=urllib.parse.urlencode(rp_fields).encode("utf-8"),
             )
             created_rp = json.loads(created_rp_raw)
             return_policy_id = str(created_rp.get("return_policy_id") or "") or None
@@ -1263,6 +1280,137 @@ def _ensure_etsy_shop_profiles(
             pass
 
     return shipping_profile_id, readiness_state_id, return_policy_id
+
+
+def sync_etsy_shipping_and_policies(db_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Push ToneVault's saved shipping origin, rates, processing times, and return policy to your live Etsy shop."""
+    from db import get_app_settings
+
+    cred = _get_live_cred("etsy", db_path=db_path)
+    if not cred:
+        raise MarketplaceAuthError("Authenticate Etsy on the Channels tab before syncing shipping/policy settings.")
+    shop_id = str(cred.get("shop_or_user_id") or "").strip()
+    if not shop_id:
+        raise MarketplaceAuthError("Etsy Shop ID is missing. Re-authenticate Etsy first.")
+
+    settings = get_app_settings(db_path=db_path)
+    q_shop = urllib.parse.quote(shop_id)
+    base_headers = {
+        "x-api-key": cred["api_key"],
+        "Authorization": f"Bearer {cred['access_token']}",
+        "Accept": "application/json",
+    }
+    form_headers = {**base_headers, "Content-Type": "application/x-www-form-urlencoded"}
+    clean_zip = "".join(ch for ch in str(settings.get("origin_zip") or "") if ch.isdigit())[:5] or "37203"
+    origin_country = str(settings.get("origin_country_iso") or "US").upper()[:2] or "US"
+    sp_title = str(settings.get("default_shipping_profile_title") or "ToneVault Standard US Shipping")[:100]
+    primary_cost = f"{float(settings.get('default_shipping_primary_cost', 25.0)):.2f}"
+    secondary_cost = f"{float(settings.get('default_shipping_secondary_cost', 10.0)):.2f}"
+    min_proc = str(int(settings.get("min_processing_days", 1)))
+    max_proc = str(int(settings.get("max_processing_days", 3)))
+    min_del = str(int(settings.get("min_delivery_days", 3)))
+    max_del = str(int(settings.get("max_delivery_days", 7)))
+    accepts_returns = bool(settings.get("accepts_returns", True))
+    accepts_exchanges = bool(settings.get("accepts_exchanges", False))
+    return_deadline = str(int(settings.get("return_deadline_days", 14)))
+
+    # Ensure profiles exist first (creates any missing ones with current settings)
+    sp_id, rs_id, rp_id = _ensure_etsy_shop_profiles(shop_id, base_headers, origin_zip=clean_zip, db_path=db_path)
+    updated_parts: List[str] = []
+
+    # 1. Update existing Shipping Profile + primary destination
+    if sp_id:
+        q_sp = urllib.parse.quote(sp_id)
+        _, sp_raw = _http_request(
+            f"https://openapi.etsy.com/v3/application/shops/{q_shop}/shipping-profiles/{q_sp}",
+            method="PUT",
+            headers=form_headers,
+            body=urllib.parse.urlencode(
+                {
+                    "title": sp_title,
+                    "origin_country_iso": origin_country,
+                    "origin_postal_code": clean_zip,
+                    "min_processing_time": min_proc,
+                    "max_processing_time": max_proc,
+                    "processing_time_unit": "business_days",
+                }
+            ).encode("utf-8"),
+        )
+        sp_obj = json.loads(sp_raw)
+        updated_parts.append(f"shipping_profile:{sp_id}")
+        dests = sp_obj.get("shipping_profile_destinations") or []
+        if dests:
+            dest_id = str(dests[0].get("shipping_profile_destination_id") or "")
+            if dest_id:
+                _http_request(
+                    f"https://openapi.etsy.com/v3/application/shops/{q_shop}/shipping-profiles/{q_sp}/destinations/{urllib.parse.quote(dest_id)}",
+                    method="PUT",
+                    headers=form_headers,
+                    body=urllib.parse.urlencode(
+                        {
+                            "primary_cost": primary_cost,
+                            "secondary_cost": secondary_cost,
+                            "destination_country_iso": origin_country,
+                            "min_delivery_days": min_del,
+                            "max_delivery_days": max_del,
+                        }
+                    ).encode("utf-8"),
+                )
+                updated_parts.append(f"destination:{dest_id}")
+
+    # 2. Update Processing Profile (readiness state)
+    if rs_id:
+        _http_request(
+            f"https://openapi.etsy.com/v3/application/shops/{q_shop}/readiness-state-definitions/{urllib.parse.quote(rs_id)}",
+            method="PUT",
+            headers=form_headers,
+            body=urllib.parse.urlencode(
+                {
+                    "readiness_state": "ready_to_ship",
+                    "min_processing_time": min_proc,
+                    "max_processing_time": max_proc,
+                    "processing_time_unit": "days",
+                }
+            ).encode("utf-8"),
+        )
+        updated_parts.append(f"readiness_state:{rs_id}")
+
+    # 3. Update Return Policy
+    if rp_id:
+        rp_fields: Dict[str, str] = {
+            "accepts_returns": "true" if accepts_returns else "false",
+            "accepts_exchanges": "true" if accepts_exchanges else "false",
+        }
+        if accepts_returns or accepts_exchanges:
+            rp_fields["return_deadline"] = return_deadline
+        try:
+            _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{q_shop}/policies/return/{urllib.parse.quote(rp_id)}",
+                method="PUT",
+                headers=form_headers,
+                body=urllib.parse.urlencode(rp_fields).encode("utf-8"),
+            )
+            updated_parts.append(f"return_policy:{rp_id}")
+        except Exception:
+            # If updating an existing policy conflicts with an identical policy on Etsy, ignore safely
+            pass
+
+    log_sync_event(
+        "etsy_profiles_synced",
+        f"Synced Etsy Shop #{shop_id} shipping origin ({clean_zip}), rates (${primary_cost}/${secondary_cost}), "
+        f"processing ({min_proc}-{max_proc}d), delivery ({min_del}-{max_del}d), and return policy.",
+        marketplace_id="etsy",
+        details={"updated": updated_parts, "origin_zip": clean_zip},
+        db_path=db_path,
+    )
+    return {
+        "synced": True,
+        "shop_id": shop_id,
+        "shipping_profile_id": sp_id,
+        "readiness_state_id": rs_id,
+        "return_policy_id": rp_id,
+        "updated": updated_parts,
+    }
 
 
 def publish_item_to_marketplace(
@@ -1347,7 +1495,8 @@ def publish_item_to_marketplace(
         shipping_profile_id, readiness_state_id, return_policy_id = _ensure_etsy_shop_profiles(
             shop_id,
             base_headers,
-            origin_zip=str(item.get("origin_zip") or "37203"),
+            origin_zip=item.get("origin_zip") or None,
+            db_path=db_path,
         )
 
         form_fields: Dict[str, Any] = {

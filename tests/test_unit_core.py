@@ -1341,6 +1341,107 @@ def test_live_publish_to_etsy_facebook_depop_with_reverb_photo_backfill_and_demo
     assert by_mp["depop"]["is_live_remote"] is True and by_mp["depop"]["external_listing_id"] == "7711223"
 
 
+def test_app_settings_persistence_existing_items_and_etsy_profile_sync(isolated_env) -> None:
+    from app import create_item_record
+    from db import get_app_settings, get_connection, update_app_settings
+    from live_sync import sync_etsy_shipping_and_policies
+    from marketplace_auth import save_and_verify_credentials
+
+    db_path, _ = isolated_env
+
+    # Validation checks
+    with pytest.raises(ValueError, match="5-digit US postal code"):
+        update_app_settings({"origin_zip": "abc"}, db_path=db_path)
+    with pytest.raises(ValueError, match="Return deadline"):
+        update_app_settings({"accepts_returns": True, "return_deadline_days": 10}, db_path=db_path)
+
+    # Save 11218 + custom shipping & policy terms and apply to existing items
+    saved = update_app_settings(
+        {
+            "origin_zip": "11218",
+            "seller_name": "Brooklyn ToneVault",
+            "seller_email": "alex@tonevault.local",
+            "default_shipping_profile_title": "Brooklyn Gear Shipping",
+            "default_shipping_primary_cost": 18.50,
+            "default_shipping_secondary_cost": 6.00,
+            "min_processing_days": 1,
+            "max_processing_days": 2,
+            "min_delivery_days": 2,
+            "max_delivery_days": 5,
+            "accepts_returns": True,
+            "accepts_exchanges": True,
+            "return_deadline_days": 30,
+        },
+        apply_to_existing_items=True,
+        db_path=db_path,
+    )
+    assert saved["origin_zip"] == "11218"
+    assert saved["updated_existing_items"] >= 4
+    assert get_app_settings(db_path=db_path)["default_shipping_primary_cost"] == 18.50
+
+    conn = get_connection(db_path)
+    zips = {r["origin_zip"] for r in conn.execute("SELECT origin_zip FROM items").fetchall()}
+    assert zips == {"11218"}
+
+    # Newly created item inherits 11218 automatically when origin_zip omitted
+    new_item = create_item_record({"title": "Boss CE-2W Chorus", "base_price": 175.0}, db_path=db_path)
+    assert new_item["origin_zip"] == "11218"
+    assert new_item["seller_name"] == "Brooklyn ToneVault"
+
+    # Sync settings to live Etsy shop profiles via PUT endpoints
+    toggle_marketplace("etsy", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    with patch("urllib.request.urlopen", return_value=MockHttpResponse(200, {"shop_id": 69605296, "shop_name": "ToneVault"})):
+        save_and_verify_credentials(
+            "etsy",
+            {"access_token": "et-tok", "api_key": "etkey:etsec", "shop_or_user_id": "69605296"},
+            db_path=db_path,
+        )
+
+    put_bodies = {}
+
+    def fake_etsy_sync(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        method = req.get_method()
+        if url.endswith("/shipping-profiles") and method == "GET":
+            return MockHttpResponse(200, {"results": [{"shipping_profile_id": 323402407570}]})
+        if url.endswith("/readiness-state-definitions") and method == "GET":
+            return MockHttpResponse(200, {"results": [{"readiness_state_id": 1541259977094}]})
+        if url.endswith("/policies/return") and method == "GET":
+            return MockHttpResponse(200, {"results": [{"return_policy_id": 1541259978448}]})
+        if "/shipping-profiles/323402407570" in url and "/destinations/" not in url and method == "PUT":
+            put_bodies["sp"] = req.data.decode("utf-8")
+            return MockHttpResponse(
+                200,
+                {
+                    "shipping_profile_id": 323402407570,
+                    "shipping_profile_destinations": [{"shipping_profile_destination_id": 66249573692}],
+                },
+            )
+        if "/destinations/66249573692" in url and method == "PUT":
+            put_bodies["dest"] = req.data.decode("utf-8")
+            return MockHttpResponse(200, {"shipping_profile_destination_id": 66249573692})
+        if "/readiness-state-definitions/1541259977094" in url and method == "PUT":
+            put_bodies["rs"] = req.data.decode("utf-8")
+            return MockHttpResponse(200, {"readiness_state_id": 1541259977094})
+        if "/policies/return/1541259978448" in url and method == "PUT":
+            put_bodies["rp"] = req.data.decode("utf-8")
+            return MockHttpResponse(200, {"return_policy_id": 1541259978448})
+        raise AssertionError(f"Unexpected Etsy sync HTTP call: {method} {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_etsy_sync):
+        res = sync_etsy_shipping_and_policies(db_path=db_path)
+
+    assert res["synced"] is True
+    assert "origin_postal_code=11218" in put_bodies["sp"]
+    assert "primary_cost=18.50" in put_bodies["dest"]
+    assert "secondary_cost=6.00" in put_bodies["dest"]
+    assert "max_delivery_days=5" in put_bodies["dest"]
+    assert "max_processing_time=2" in put_bodies["rs"]
+    assert "return_deadline=30" in put_bodies["rp"]
+    assert "accepts_exchanges=true" in put_bodies["rp"]
+
+
+
 
 
 

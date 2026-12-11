@@ -245,8 +245,29 @@ def init_db(db_path: Optional[Path] = None) -> None:
             remote_response_json TEXT NOT NULL DEFAULT '{}',
             created_at REAL NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            origin_zip TEXT NOT NULL DEFAULT '37203',
+            origin_country_iso TEXT NOT NULL DEFAULT 'US',
+            seller_name TEXT NOT NULL DEFAULT 'ToneVault Used Gear',
+            seller_email TEXT NOT NULL DEFAULT 'orders@tonevaultgear.local',
+            default_shipping_profile_title TEXT NOT NULL DEFAULT 'ToneVault Standard US Shipping',
+            default_shipping_primary_cost REAL NOT NULL DEFAULT 25.0,
+            default_shipping_secondary_cost REAL NOT NULL DEFAULT 10.0,
+            min_processing_days INTEGER NOT NULL DEFAULT 1,
+            max_processing_days INTEGER NOT NULL DEFAULT 3,
+            min_delivery_days INTEGER NOT NULL DEFAULT 3,
+            max_delivery_days INTEGER NOT NULL DEFAULT 7,
+            accepts_returns INTEGER NOT NULL DEFAULT 1,
+            accepts_exchanges INTEGER NOT NULL DEFAULT 0,
+            return_deadline_days INTEGER NOT NULL DEFAULT 14,
+            updated_at REAL NOT NULL DEFAULT 0
+        );
         """
     )
+
+    conn.execute("INSERT OR IGNORE INTO app_settings (id, updated_at) VALUES (1, ?)", (time.time(),))
 
     # Migrate legacy items columns & tag pre-existing built-in demo seed items
     item_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(items)").fetchall()}
@@ -569,6 +590,124 @@ def log_sync_event(
             time.time(),
         ),
     )
+
+
+VALID_RETURN_DEADLINES = (7, 14, 21, 30, 45, 60, 90)
+
+
+def get_app_settings(db_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Return global store, shipping origin, default rates, and return policy settings."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
+    if not row:
+        conn.execute("INSERT OR IGNORE INTO app_settings (id, updated_at) VALUES (1, ?)", (time.time(),))
+        row = conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
+    d = dict(row)
+    d.pop("id", None)
+    d["accepts_returns"] = bool(d.get("accepts_returns"))
+    d["accepts_exchanges"] = bool(d.get("accepts_exchanges"))
+    d["default_shipping_primary_cost"] = round(float(d.get("default_shipping_primary_cost") or 0.0), 2)
+    d["default_shipping_secondary_cost"] = round(float(d.get("default_shipping_secondary_cost") or 0.0), 2)
+    d["min_processing_days"] = int(d.get("min_processing_days") or 1)
+    d["max_processing_days"] = int(d.get("max_processing_days") or 3)
+    d["min_delivery_days"] = int(d.get("min_delivery_days") or 3)
+    d["max_delivery_days"] = int(d.get("max_delivery_days") or 7)
+    d["return_deadline_days"] = int(d.get("return_deadline_days") or 14)
+    return d
+
+
+def update_app_settings(
+    updates: Dict[str, Any],
+    apply_to_existing_items: bool = False,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Validate and save global shipping/policy settings; optionally update origin ZIP & seller fields on all existing items."""
+    cur = get_app_settings(db_path=db_path)
+
+    raw_zip = str(updates.get("origin_zip", cur["origin_zip"])).strip()
+    clean_zip = "".join(ch for ch in raw_zip if ch.isdigit())[:5]
+    if len(clean_zip) != 5:
+        raise ValueError("Origin ZIP must be a valid 5-digit US postal code (e.g. 11218).")
+
+    origin_country = str(updates.get("origin_country_iso", cur["origin_country_iso"]) or "US").strip().upper()[:2] or "US"
+    seller_name = str(updates.get("seller_name", cur["seller_name"]) or "").strip() or "ToneVault Used Gear"
+    seller_email = str(updates.get("seller_email", cur["seller_email"]) or "").strip() or "orders@tonevaultgear.local"
+    profile_title = (
+        str(updates.get("default_shipping_profile_title", cur["default_shipping_profile_title"]) or "").strip()
+        or "ToneVault Standard US Shipping"
+    )[:100]
+
+    primary_cost = round(float(updates.get("default_shipping_primary_cost", cur["default_shipping_primary_cost"])), 2)
+    secondary_cost = round(float(updates.get("default_shipping_secondary_cost", cur["default_shipping_secondary_cost"])), 2)
+    if primary_cost < 0 or secondary_cost < 0:
+        raise ValueError("Shipping costs must be >= $0.00.")
+
+    min_proc = int(updates.get("min_processing_days", cur["min_processing_days"]))
+    max_proc = int(updates.get("max_processing_days", cur["max_processing_days"]))
+    if not (1 <= min_proc <= max_proc <= 10):
+        raise ValueError("Processing time must be between 1 and 10 business days (min <= max).")
+
+    min_del = int(updates.get("min_delivery_days", cur["min_delivery_days"]))
+    max_del = int(updates.get("max_delivery_days", cur["max_delivery_days"]))
+    if not (1 <= min_del <= max_del <= 45):
+        raise ValueError("Delivery estimate must be between 1 and 45 business days (min <= max).")
+
+    accepts_returns = bool(updates.get("accepts_returns", cur["accepts_returns"]))
+    accepts_exchanges = bool(updates.get("accepts_exchanges", cur["accepts_exchanges"]))
+    return_deadline = int(updates.get("return_deadline_days", cur["return_deadline_days"]))
+    if (accepts_returns or accepts_exchanges) and return_deadline not in VALID_RETURN_DEADLINES:
+        raise ValueError(f"Return deadline must be one of {VALID_RETURN_DEADLINES} days (Etsy policy requirement).")
+
+    now = time.time()
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        UPDATE app_settings
+        SET origin_zip = ?, origin_country_iso = ?, seller_name = ?, seller_email = ?,
+            default_shipping_profile_title = ?, default_shipping_primary_cost = ?,
+            default_shipping_secondary_cost = ?, min_processing_days = ?, max_processing_days = ?,
+            min_delivery_days = ?, max_delivery_days = ?, accepts_returns = ?,
+            accepts_exchanges = ?, return_deadline_days = ?, updated_at = ?
+        WHERE id = 1
+        """,
+        (
+            clean_zip,
+            origin_country,
+            seller_name,
+            seller_email,
+            profile_title,
+            primary_cost,
+            secondary_cost,
+            min_proc,
+            max_proc,
+            min_del,
+            max_del,
+            1 if accepts_returns else 0,
+            1 if accepts_exchanges else 0,
+            return_deadline,
+            now,
+        ),
+    )
+
+    updated_items = 0
+    if apply_to_existing_items:
+        cur_res = conn.execute(
+            "UPDATE items SET origin_zip = ?, seller_name = ?, seller_email = ?, updated_at = ?",
+            (clean_zip, seller_name, seller_email, now),
+        )
+        updated_items = cur_res.rowcount
+
+    log_sync_event(
+        "settings_updated",
+        f"Updated store settings: origin ZIP {clean_zip}, shipping ${primary_cost:.2f}/${secondary_cost:.2f}, "
+        f"processing {min_proc}-{max_proc}d, delivery {min_del}-{max_del}d, returns={'yes' if accepts_returns else 'no'} ({return_deadline}d)"
+        + (f"; updated {updated_items} existing item(s)." if apply_to_existing_items else "."),
+        details={"origin_zip": clean_zip, "updated_items": updated_items},
+        db_path=db_path,
+    )
+    saved = get_app_settings(db_path=db_path)
+    saved["updated_existing_items"] = updated_items
+    return saved
 
 
 def row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:

@@ -285,6 +285,9 @@ def commit_marketplace_import(
             if conn.execute("SELECT 1 FROM items WHERE sku = ?", (sku,)).fetchone():
                 sku = f"{sku}-{uuid.uuid4().hex[:4].upper()}"
 
+            from db import get_app_settings
+
+            app_cfg = get_app_settings(db_path=db_path)
             item_id = f"item-{uuid.uuid4().hex[:10]}"
             price = max(0.01, float(cand.get("price") or 100.0))
             qty = max(1, int(cand.get("quantity") or 1))
@@ -294,8 +297,9 @@ def commit_marketplace_import(
                     id, sku, title, description, brand, model, category, condition,
                     year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
                     base_price, total_quantity, reserved_quantity, sold_quantity,
-                    attribute_revision, image_urls_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)
+                    attribute_revision, origin_zip, seller_name, seller_email, image_urls_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item_id,
@@ -315,6 +319,9 @@ def commit_marketplace_import(
                     float(cand.get("height_in") or 6.0),
                     price,
                     qty,
+                    str(cand.get("origin_zip") or app_cfg["origin_zip"]),
+                    str(app_cfg["seller_name"]),
+                    str(app_cfg["seller_email"]),
                     json.dumps(cand_images[:10]),
                     now,
                     now,
@@ -777,6 +784,9 @@ def export_marketplace_listings(
     truncated = total_matching > max_rows
     export_items = eligible[:max_rows]
 
+    from db import get_app_settings
+
+    default_origin_zip = str(get_app_settings(db_path=db_path).get("origin_zip") or "37203")
     records: List[Dict[str, Any]] = []
     exported_skus: List[str] = []
     for item in export_items:
@@ -784,6 +794,7 @@ def export_marketplace_listings(
         mp_price = resolved.get(mp_id)
         price_val = float(mp_price) if mp_price is not None else float(item["base_price"])
         weight_lbs = max(0.5, float(item.get("weight_lbs") or 10.0))
+        item_origin_zip = str(item.get("origin_zip") or default_origin_zip)
 
         shipping_price = 0.0
         if mp_id != "offerup":
@@ -792,7 +803,7 @@ def export_marketplace_listings(
                 length_in=max(1.0, float(item.get("length_in") or 20.0)),
                 width_in=max(1.0, float(item.get("width_in") or 12.0)),
                 height_in=max(1.0, float(item.get("height_in") or 6.0)),
-                origin_zip=str(item.get("origin_zip") or "37203"),
+                origin_zip=item_origin_zip,
                 dest_zip="46818",
                 marketplace_id=mp_id,
                 declared_value=price_val,
@@ -832,7 +843,7 @@ def export_marketplace_listings(
                 "shipping_payer": "buyer",
                 "shipping_price": f"{shipping_price:.2f}",
                 "weight_lbs": f"{weight_lbs:.1f}",
-                "origin_zip": str(item.get("origin_zip") or "37203"),
+                "origin_zip": item_origin_zip,
                 "model": item.get("model") or "",
                 "year": item.get("year") or "",
                 "finish": item.get("finish_color") or "",
@@ -848,7 +859,7 @@ def export_marketplace_listings(
                 "condition": mapped_cond,
                 "price": f"{price_val:.2f}",
                 "delivery_method": "local_pickup",
-                "origin_zip": str(item.get("origin_zip") or "37203"),
+                "origin_zip": item_origin_zip,
                 "model": item.get("model") or "",
                 "year": item.get("year") or "",
                 "finish": item.get("finish_color") or "",
@@ -888,7 +899,7 @@ def export_marketplace_listings(
                 "price": f"{price_val:.2f}",
                 "shipping_price": f"{shipping_price:.2f}",
                 "weight_lbs": f"{weight_lbs:.1f}",
-                "origin_zip": str(item.get("origin_zip") or "37203"),
+                "origin_zip": item_origin_zip,
                 "model": item.get("model") or "",
                 "year": item.get("year") or "",
                 "finish": item.get("finish_color") or "",

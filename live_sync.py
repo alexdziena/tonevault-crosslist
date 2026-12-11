@@ -1485,7 +1485,7 @@ def publish_item_to_marketplace(
         ext_id = str(fb_res["id"])
         final_state = "active"
         uploaded_photos = min(len(image_urls), 10)
-        listing_url = f"https://www.facebook.com/commerce/products/{ext_id}/"
+        listing_url = f"https://business.facebook.com/commerce/catalogs/{urllib.parse.quote(catalog_id)}/products/"
 
     elif marketplace_id == "reverb":
         base = "https://sandbox.reverb.com/api" if use_sandbox else "https://api.reverb.com/api"

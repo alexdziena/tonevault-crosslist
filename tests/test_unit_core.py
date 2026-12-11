@@ -1337,6 +1337,7 @@ def test_live_publish_to_etsy_facebook_depop_with_reverb_photo_backfill_and_demo
     by_mp = {c["marketplace_id"]: c for c in it_state["channels"]}
     assert by_mp["etsy"]["is_live_remote"] is True and by_mp["etsy"]["status"] == "draft"
     assert by_mp["facebook"]["is_live_remote"] is True and by_mp["facebook"]["external_listing_id"] == "990011223344"
+    assert by_mp["facebook"]["listing_url"] == "https://business.facebook.com/commerce/catalogs/1104382315959903/products/"
     assert by_mp["depop"]["is_live_remote"] is True and by_mp["depop"]["external_listing_id"] == "7711223"
 
 

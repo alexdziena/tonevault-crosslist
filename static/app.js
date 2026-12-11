@@ -47,14 +47,36 @@ function money(val) {
   return `$${Number(val || 0).toFixed(2)}`;
 }
 
+function hideSnackbar() {
+  const el = document.getElementById('snackbar');
+  clearTimeout(showSnackbar._timer);
+  showSnackbar._timer = null;
+  if (el) {
+    el.classList.remove('show', 'snackbar-error');
+  }
+}
+
 function showSnackbar(message, isError = false) {
   const el = document.getElementById('snackbar');
-  el.textContent = message;
+  el.setAttribute('role', isError ? 'alert' : 'status');
+  el.setAttribute('aria-live', isError ? 'assertive' : 'polite');
   el.style.background = isError ? 'var(--md-sys-color-error)' : 'var(--md-sys-color-on-surface)';
   el.style.color = isError ? '#ffffff' : 'var(--md-sys-color-surface)';
+  el.innerHTML = `
+    <span class="snackbar-text">${esc(message)}</span>
+    <button type="button" id="btn-snackbar-close" class="snackbar-close" aria-label="Close message" title="Close">&times;</button>
+  `;
+  const closeBtn = document.getElementById('btn-snackbar-close');
+  if (closeBtn) {
+    closeBtn.addEventListener('click', hideSnackbar);
+  }
+  el.classList.toggle('snackbar-error', !!isError);
   el.classList.add('show');
   clearTimeout(showSnackbar._timer);
-  showSnackbar._timer = setTimeout(() => el.classList.remove('show'), 4200);
+  showSnackbar._timer = null;
+  if (!isError) {
+    showSnackbar._timer = setTimeout(hideSnackbar, 4200);
+  }
 }
 
 async function api(url, options = {}) {
@@ -703,7 +725,7 @@ function renderInventory() {
         const errHint = res.error_count ? ` (${res.error_count} failed: ${res.errors[0]?.error || ''})` : '';
         showSnackbar(
           `Published ${res.published_count} to ${mpId}, skipped ${res.skipped_count}${errHint}`,
-          res.error_count > 0 && res.published_count === 0
+          res.error_count > 0
         );
       } catch (err) {
         bulkPubBtn.disabled = false;

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from playwright.sync_api import Page, expect
 
@@ -153,6 +155,19 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
 
 def test_e2e_import_dedup_and_intense_double_confirm_delete(ui_page: Page) -> None:
     page = ui_page
+    # Verify error snackbar does not auto-hide and can be closed manually
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    page.locator(".btn-sim-ext-edit").first.click()
+    snackbar = page.locator("#snackbar")
+    expect(snackbar).to_have_class(re.compile(r"\bshow\b"))
+    expect(snackbar).to_have_class(re.compile(r"\bsnackbar-error\b"))
+    expect(snackbar).to_contain_text("Enable at least one marketplace first")
+    page.wait_for_timeout(4600)
+    expect(snackbar).to_have_class(re.compile(r"\bshow\b"))
+    page.locator("#btn-snackbar-close").click()
+    expect(snackbar).not_to_have_class(re.compile(r"\bshow\b"))
+
+    page.locator("button.rail-item[data-tab='marketplaces']").click()
     _enable_channel_via_ui(page, "reverb")
     _enable_channel_via_ui(page, "sweetwater")
 

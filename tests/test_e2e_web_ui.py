@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 
 import pytest
 from playwright.sync_api import Page, expect
@@ -102,8 +103,24 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     page.mouse.up()
     expect(page.locator("#item-dialog")).to_be_visible()
     assert page.locator("#f-weight input").input_value() == "2.5"
-    page.locator("#btn-item-cancel").click()
-    expect(page.locator("#item-dialog")).not_to_be_visible()
+
+    # Verify Save & Propagate shows a spinning circle and disables while saving
+    def _delay_patch(route):
+        if route.request.method == "PATCH":
+            time.sleep(0.5)
+        route.continue_()
+
+    page.route("**/api/items/*", _delay_patch)
+    try:
+        page.locator("#btn-item-save").click()
+        expect(page.locator("#btn-item-save-spinner")).to_be_visible()
+        expect(page.locator("#btn-item-save button")).to_be_disabled()
+        expect(page.locator("#btn-item-save-label")).to_have_text("Saving & Propagating...")
+        expect(page.locator("#item-dialog")).not_to_be_visible()
+        expect(page.locator("#btn-item-save-spinner")).to_be_hidden()
+        expect(page.locator("#btn-item-save button")).to_be_enabled()
+    finally:
+        page.unroute("**/api/items/*", _delay_patch)
 
     # Newly created local items have NOT been published remotely -> show Not Published (Local Draft) and 0 fake Live Listing links
     expect(first_card.locator("a.listing-link")).to_have_count(0)

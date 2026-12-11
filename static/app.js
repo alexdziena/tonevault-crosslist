@@ -1005,6 +1005,19 @@ function openItemDialog(itemId = null) {
     ? item.origin_zip
     : (state.data?.settings?.origin_zip || '37203');
   document.getElementById('f-description').value = item ? item.description : '';
+  const saveBtn = document.getElementById('btn-item-save');
+  const cancelBtn = document.getElementById('btn-item-cancel');
+  const spinner = document.getElementById('btn-item-save-spinner');
+  const label = document.getElementById('btn-item-save-label');
+  if (saveBtn) {
+    saveBtn.disabled = false;
+    saveBtn.ariaBusy = null;
+    saveBtn.removeAttribute('aria-busy');
+    saveBtn.removeAttribute('data-aria-busy');
+  }
+  if (cancelBtn) cancelBtn.disabled = false;
+  if (spinner) spinner.hidden = true;
+  if (label) label.textContent = 'Save & Propagate';
   document.getElementById('item-dialog').show();
 }
 
@@ -1814,6 +1827,10 @@ document.getElementById('item-form')?.addEventListener('submit', (e) => e.preven
 
   document.querySelectorAll('md-dialog').forEach((dlg) => {
     dlg.addEventListener('cancel', (e) => {
+      if (dlg.id === 'item-dialog' && document.getElementById('btn-item-save')?.disabled) {
+        e.preventDefault();
+        return;
+      }
       const isEscape = Date.now() - recentEscapeAt < 150 && !inClickDispatch;
       if (isEscape) return;
       if (pointerDownInDialog || wasPointerDrag || FORM_DIALOG_IDS.has(dlg.id)) {
@@ -2502,6 +2519,12 @@ document.getElementById('btn-disclosure-confirm').addEventListener('click', asyn
 });
 
 document.getElementById('btn-item-save').addEventListener('click', async () => {
+  const saveBtn = document.getElementById('btn-item-save');
+  const cancelBtn = document.getElementById('btn-item-cancel');
+  const spinner = document.getElementById('btn-item-save-spinner');
+  const label = document.getElementById('btn-item-save-label');
+  if (saveBtn?.disabled) return;
+
   const editId = document.getElementById('edit-item-id').value;
   const payload = {
     title: document.getElementById('f-title').value,
@@ -2522,6 +2545,14 @@ document.getElementById('btn-item-save').addEventListener('click', async () => {
     origin_zip: document.getElementById('f-origin-zip').value,
     description: document.getElementById('f-description').value,
   };
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.ariaBusy = 'true';
+  }
+  if (cancelBtn) cancelBtn.disabled = true;
+  if (spinner) spinner.hidden = false;
+  if (label) label.textContent = editId ? 'Saving & Propagating...' : 'Creating & Syncing...';
+
   try {
     const res = editId
       ? await api(`/api/items/${editId}`, { method: 'PATCH', body: JSON.stringify(payload) })
@@ -2542,6 +2573,16 @@ document.getElementById('btn-item-save').addEventListener('click', async () => {
     }
   } catch (err) {
     showSnackbar(err.message, true);
+  } finally {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.ariaBusy = null;
+      saveBtn.removeAttribute('aria-busy');
+      saveBtn.removeAttribute('data-aria-busy');
+    }
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (spinner) spinner.hidden = true;
+    if (label) label.textContent = 'Save & Propagate';
   }
 });
 

@@ -182,7 +182,12 @@
     </form>
     <div slot="actions">
       <md-text-button id="btn-item-cancel">Cancel</md-text-button>
-      <md-filled-button id="btn-item-save">Save &amp; Propagate</md-filled-button>
+      <md-filled-button id="btn-item-save">
+        <span class="btn-inline-content">
+          <span class="btn-spinner" id="btn-item-save-spinner" hidden aria-hidden="true"></span>
+          <span id="btn-item-save-label">Save &amp; Propagate</span>
+        </span>
+      </md-filled-button>
     </div>
   </md-dialog>
 

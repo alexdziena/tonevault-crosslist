@@ -39,6 +39,7 @@ from live_sync import (
     poll_live_marketplace_orders,
     publish_item_to_marketplace,
     sync_etsy_shipping_and_policies,
+    sync_item_live_channels,
 )
 from marketplace_auth import (
     MarketplaceAuthError,
@@ -184,6 +185,9 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
                     "views_count": int(lst.get("views_count") or 0) if lst else 0,
                     "ebay_eligible_buyers": int(lst.get("ebay_eligible_buyers") or 0) if lst else 0,
                     "auto_offer_pct": float(lst.get("auto_offer_pct") or 0.0) if lst else 0.0,
+                    "matched_category_id": str(lst.get("matched_category_id") or "") if lst else "",
+                    "matched_category_name": str(lst.get("matched_category_name") or "") if lst else "",
+                    "matched_category_confidence": int(lst.get("matched_category_confidence") or 0) if lst else 0,
                     "estimated_fees": fee_calc,
                 }
             )
@@ -559,6 +563,10 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Disposition", f'attachment; filename="{exp["filename"]}"')
                 self.send_header("X-Export-Count", str(exp["exported_count"]))
                 self.send_header("X-Export-Truncated", "1" if exp["truncated"] else "0")
+                matched_hdr = "; ".join(exp.get("matched_categories") or [])[:500]
+                matched_hdr = re.sub(r"[\r\n]+", " ", matched_hdr).encode("ascii", "ignore").decode("ascii").strip()
+                if matched_hdr:
+                    self.send_header("X-Matched-Categories", matched_hdr)
                 self.end_headers()
                 self.wfile.write(raw)
                 return
@@ -582,6 +590,10 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Disposition", f'attachment; filename="{exp["filename"]}"')
                 self.send_header("X-Export-Count", str(exp["exported_count"]))
                 self.send_header("X-Export-Truncated", "1" if exp["truncated"] else "0")
+                matched_hdr = "; ".join(exp.get("matched_categories") or [])[:500]
+                matched_hdr = re.sub(r"[\r\n]+", " ", matched_hdr).encode("ascii", "ignore").decode("ascii").strip()
+                if matched_hdr:
+                    self.send_header("X-Matched-Categories", matched_hdr)
                 self.end_headers()
                 self.wfile.write(raw)
                 return
@@ -767,11 +779,30 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
 
             if path == "/api/inventory/bulk-edit":
+                item_ids = body.get("item_ids", [])
                 res = bulk_update_items(
-                    item_ids=body.get("item_ids", []),
+                    item_ids=item_ids,
                     updates=body.get("updates", {}),
                 )
-                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+                synced_all = []
+                errors_all = []
+                for iid in item_ids:
+                    ls = sync_item_live_channels(iid)
+                    synced_all.extend(ls.get("synced") or [])
+                    errors_all.extend(ls.get("errors") or [])
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        **res,
+                        "live_sync": {
+                            "synced_count": len(synced_all),
+                            "error_count": len(errors_all),
+                            "synced": synced_all,
+                            "errors": errors_all,
+                        },
+                        "state": build_dashboard_state(),
+                    },
+                )
 
             if path == "/api/inventory/publish":
                 res = bulk_publish_items_to_marketplace(
@@ -789,6 +820,14 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     activate=bool(body.get("activate", False)),
                 )
                 return self._send_json(HTTPStatus.OK, {"result": res, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/items/([^/]+)/sync-live(?:/([^/]+))?", path)
+            if m:
+                sync_res = sync_item_live_channels(
+                    item_id=m.group(1),
+                    marketplace_id=m.group(2),
+                )
+                return self._send_json(HTTPStatus.OK, {"live_sync": sync_res, "state": build_dashboard_state()})
 
             m = re.fullmatch(r"/api/items/([^/]+)/simulate-external-edit", path)
             if m:
@@ -920,8 +959,13 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
         try:
             body = self._read_json()
-            updated = update_item_attributes(m.group(1), body, source="app")
-            return self._send_json(HTTPStatus.OK, {"item": updated, "state": build_dashboard_state()})
+            item_id = m.group(1)
+            updated = update_item_attributes(item_id, body, source="app")
+            live_sync = sync_item_live_channels(item_id)
+            return self._send_json(
+                HTTPStatus.OK,
+                {"item": updated, "live_sync": live_sync, "state": build_dashboard_state()},
+            )
         except ValueError as exc:
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 

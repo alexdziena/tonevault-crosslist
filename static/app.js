@@ -59,7 +59,7 @@ function hideSnackbar() {
   }
 }
 
-function showSnackbar(message, isError = false) {
+function showSnackbar(message, isError = false, durationMs = 4200) {
   const el = document.getElementById('snackbar');
   el.setAttribute('role', isError ? 'alert' : 'status');
   el.setAttribute('aria-live', isError ? 'assertive' : 'polite');
@@ -78,8 +78,38 @@ function showSnackbar(message, isError = false) {
   clearTimeout(showSnackbar._timer);
   showSnackbar._timer = null;
   if (!isError) {
-    showSnackbar._timer = setTimeout(hideSnackbar, 4200);
+    showSnackbar._timer = setTimeout(hideSnackbar, durationMs);
   }
+}
+
+function formatCategoryBadgeText(matched) {
+  if (!matched || !matched.category_name) return '';
+  const conf = matched.confidence ? ` (${matched.confidence}%)` : '';
+  return `"${matched.category_name}"${conf}`;
+}
+
+function formatLiveSyncSummary(liveSync) {
+  if (!liveSync) return { text: '', hasErrors: false };
+  const synced = liveSync.synced || [];
+  const errs = liveSync.errors || [];
+  const parts = [];
+  if (synced.length) {
+    const uniq = [];
+    const seen = new Set();
+    for (const s of synced) {
+      const catText = formatCategoryBadgeText(s.matched_category);
+      const entry = catText ? `${s.marketplace_id} → ${catText}` : s.marketplace_id;
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        uniq.push(entry);
+      }
+    }
+    parts.push(`Live synced (${synced.length}): ${uniq.slice(0, 4).join('; ')}${uniq.length > 4 ? '…' : ''}`);
+  }
+  if (errs.length) {
+    parts.push(`${errs.length} sync error(s): ${errs[0].marketplace_id}: ${errs[0].error}`);
+  }
+  return { text: parts.join(' • '), hasErrors: errs.length > 0 };
 }
 
 async function api(url, options = {}) {
@@ -474,6 +504,7 @@ function renderInventory() {
           const mpObj = mps.find((m) => m.id === ch.marketplace_id);
           const isPublishableApi = ['etsy', 'facebook', 'reverb', 'depop', 'ebay'].includes(ch.marketplace_id);
           const canPublish = ch.enabled && !ch.is_live_remote && !item.is_demo && isPublishableApi && !!mpObj?.auth?.authenticated;
+          const canSyncLive = ch.enabled && ch.is_live_remote && !item.is_demo && isPublishableApi && !!mpObj?.auth?.authenticated;
           const isDraftChannel = ['etsy', 'reverb', 'ebay'].includes(ch.marketplace_id);
           const statusBadge = !ch.enabled
             ? '<span class="badge badge-secondary">Disabled</span>'
@@ -482,11 +513,23 @@ function renderInventory() {
             : ch.is_live_remote
             ? '<span class="badge badge-success">Live on Channel</span>'
             : '<span class="badge badge-warning">Not Published (Local Draft)</span>';
+          const matchedCatLine = ch.matched_category_name
+            ? `<div style="font-size:11px;color:var(--md-sys-color-on-surface-variant);margin-top:3px;">Category: <strong>${esc(ch.matched_category_name)}</strong>${ch.matched_category_confidence ? ` (${ch.matched_category_confidence}%)` : ''}</div>`
+            : '';
+          const syncLiveBtn = canSyncLive
+            ? `<md-outlined-button class="btn-sync-channel" data-item="${esc(item.id)}" data-mp="${esc(ch.marketplace_id)}" title="Push attributes &amp; fuzzy-matched category to ${esc(ch.marketplace_name)}" style="--md-outlined-button-container-height:28px;margin-left:6px;">
+                 <md-icon slot="icon">sync</md-icon>
+                 Sync
+               </md-outlined-button>`
+            : '';
           const linkCell =
             ch.enabled && ch.is_live_remote && ch.listing_url
-              ? `<a href="${esc(ch.listing_url)}" target="_blank" rel="noopener" class="listing-link">
-                   ${ch.status === 'draft' ? 'View Draft' : 'Live Listing'} <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
-                 </a>`
+              ? `<div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;">
+                   <a href="${esc(ch.listing_url)}" target="_blank" rel="noopener" class="listing-link">
+                     ${ch.status === 'draft' ? 'View Draft' : 'Live Listing'} <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
+                   </a>
+                   ${syncLiveBtn}
+                 </div>`
               : canPublish
               ? `<md-outlined-button class="btn-publish-channel" data-item="${esc(item.id)}" data-mp="${esc(ch.marketplace_id)}" style="--md-outlined-button-container-height:30px;">
                    <md-icon slot="icon">publish</md-icon>
@@ -504,6 +547,7 @@ function renderInventory() {
               <td>
                 <strong>${esc(ch.marketplace_name)}</strong>
                 ${statusBadge}
+                ${matchedCatLine}
               </td>
               <td class="mono">${ch.is_live_remote ? esc(ch.external_listing_id) : '—'}</td>
               <td>${linkCell}</td>
@@ -726,10 +770,15 @@ function renderInventory() {
         });
         state.data = res.state;
         renderAll();
+        const catSummaryList = [...new Set((res.results || []).map((r) => formatCategoryBadgeText(r.matched_category)).filter(Boolean))];
+        const catHint = catSummaryList.length
+          ? ` • Category matched: ${catSummaryList.slice(0, 3).join(', ')}${catSummaryList.length > 3 ? '…' : ''}`
+          : '';
         const errHint = res.error_count ? ` (${res.error_count} failed: ${res.errors[0]?.error || ''})` : '';
         showSnackbar(
-          `Published ${res.published_count} to ${mpId}, skipped ${res.skipped_count}${errHint}`,
-          res.error_count > 0
+          `Published ${res.published_count} to ${mpId}, skipped ${res.skipped_count}${catHint}${errHint}`,
+          res.error_count > 0,
+          8000
         );
       } catch (err) {
         bulkPubBtn.disabled = false;
@@ -755,9 +804,46 @@ function renderInventory() {
         if (r.already_live) {
           showSnackbar(`Already listed on ${mpId} (ID: ${r.external_listing_id}).`);
         } else {
+          const catText = formatCategoryBadgeText(r.matched_category);
+          const catPart = catText ? ` • Category matched: ${catText}` : '';
           showSnackbar(
-            `Published to ${mpId} (${r.status || 'live'}, ID: ${r.external_listing_id}, ${r.uploaded_photos || 0} photos)!`
+            `Published to ${mpId} (${r.status || 'live'}, ID: ${r.external_listing_id}, ${r.uploaded_photos || 0} photos)${catPart}`,
+            false,
+            8000
           );
+        }
+      } catch (err) {
+        btn.disabled = false;
+        showSnackbar(err.message, true);
+      }
+    })
+  );
+  document.querySelectorAll('.btn-sync-channel').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const itemId = btn.dataset.item;
+      const mpId = btn.dataset.mp;
+      btn.disabled = true;
+      showSnackbar(`Syncing attributes & category to ${mpId}...`);
+      try {
+        const res = await api(`/api/items/${encodeURIComponent(itemId)}/sync-live/${encodeURIComponent(mpId)}`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        state.data = res.state;
+        renderAll();
+        const ls = res.live_sync || {};
+        const syncedRow = (ls.synced || [])[0];
+        if (ls.error_count > 0) {
+          showSnackbar(`Sync to ${mpId} failed: ${ls.errors[0]?.error || 'Unknown error'}`, true);
+        } else if (syncedRow) {
+          const catText = formatCategoryBadgeText(syncedRow.matched_category);
+          showSnackbar(
+            `Synced to ${mpId} (ID: ${syncedRow.external_listing_id})${catText ? ` • Category matched: ${catText}` : ''}`,
+            false,
+            8000
+          );
+        } else {
+          showSnackbar(`No remote changes pushed for ${mpId}.`);
         }
       } catch (err) {
         btn.disabled = false;
@@ -1595,11 +1681,13 @@ async function exportMarketplaceListings(mpId, fmt = 'csv') {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 
     const extra = truncated ? ' (capped at channel per-file limit)' : '';
+    const matchedCatsHdr = resp.headers.get('X-Matched-Categories') || '';
+    const catPart = matchedCatsHdr ? ` • Categories: ${matchedCatsHdr}` : '';
     const hint =
       mpId === 'sweetwater'
         ? ' Upload in Sweetwater Gear Exchange → Selling → Bulk Imports.'
         : '';
-    showSnackbar(`Exported ${count} item(s) to ${filename}${extra}.${hint}`);
+    showSnackbar(`Exported ${count} item(s) to ${filename}${extra}.${catPart}${hint}`, false, 8000);
   } catch (err) {
     showSnackbar(err.message || `Export failed for ${mpId}.`, true);
   }
@@ -1720,7 +1808,13 @@ document.getElementById('btn-bulk-edit-save').addEventListener('click', async ()
     document.getElementById('bulk-edit-dialog').close();
     state.data = res.state;
     renderAll();
-    showSnackbar(`Bulk updated ${res.updated_fields.join(', ')} across ${res.updated_count} SKU(s) & propagated.`);
+    const liveSummary = formatLiveSyncSummary(res.live_sync);
+    showSnackbar(
+      `Bulk updated ${res.updated_fields.join(', ')} across ${res.updated_count} SKU(s).` +
+        (liveSummary.text ? ` ${liveSummary.text}` : ''),
+      liveSummary.hasErrors,
+      8000
+    );
   } catch (err) {
     showSnackbar(err.message, true);
   }
@@ -2257,7 +2351,17 @@ document.getElementById('btn-item-save').addEventListener('click', async () => {
     document.getElementById('item-dialog').close();
     state.data = res.state;
     renderAll();
-    showSnackbar(editId ? 'Updated attributes & propagated to all marketplaces.' : 'Created item & synced.');
+    if (editId) {
+      const liveSummary = formatLiveSyncSummary(res.live_sync);
+      showSnackbar(
+        'Updated attributes & propagated to all marketplaces.' +
+          (liveSummary.text ? ` ${liveSummary.text}` : ''),
+        liveSummary.hasErrors,
+        8000
+      );
+    } else {
+      showSnackbar('Created item & synced.');
+    }
   } catch (err) {
     showSnackbar(err.message, true);
   }

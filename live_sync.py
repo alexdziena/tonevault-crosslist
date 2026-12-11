@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from category_matcher import match_channel_category
 from db import get_connection, log_sync_event, row_to_dict
 from marketplace_auth import MarketplaceAuthError, _get_ssl_context, _http_request, refresh_marketplace_token
 
@@ -993,15 +994,35 @@ def _encode_multipart_image(
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def _flatten_etsy_taxonomy(nodes: List[Dict[str, Any]], out: List[Dict[str, Any]]) -> None:
+def _flatten_etsy_taxonomy(
+    nodes: List[Dict[str, Any]],
+    out: List[Dict[str, Any]],
+    ancestors: Tuple[str, ...] = (),
+) -> None:
     for node in nodes or []:
-        out.append({"id": int(node["id"]), "name": str(node.get("name") or "").lower(), "full_path": " ".join(str(x).lower() for x in (node.get("full_path_taxonomy_ids") or []))})
+        raw_name = str(node.get("name") or "").strip()
+        path_parts = ancestors + ((raw_name,) if raw_name else ())
+        out.append(
+            {
+                "id": int(node["id"]),
+                "name": raw_name.lower(),
+                "display_name": raw_name,
+                "path": " > ".join(path_parts) if path_parts else raw_name,
+                "full_path": " ".join(str(x).lower() for x in (node.get("full_path_taxonomy_ids") or [])),
+            }
+        )
         children = node.get("children") or []
         if children:
-            _flatten_etsy_taxonomy(children, out)
+            _flatten_etsy_taxonomy(children, out, ancestors=path_parts)
 
 
-def _resolve_etsy_taxonomy_id(category: str, headers: Dict[str, str]) -> int:
+def _resolve_etsy_taxonomy(
+    category: str,
+    headers: Dict[str, str],
+    title: str = "",
+    brand: str = "",
+    model: str = "",
+) -> Dict[str, Any]:
     global _ETSY_TAXONOMY_CACHE
     if not _ETSY_TAXONOMY_CACHE:
         try:
@@ -1016,23 +1037,25 @@ def _resolve_etsy_taxonomy_id(category: str, headers: Dict[str, str]) -> int:
         except Exception:
             pass
 
-    cat_low = (category or "").lower()
-    keyword_sets = {
-        "electric guitars": ("electric guitar", "guitars", "musical instruments"),
-        "acoustic guitars": ("acoustic guitar", "guitars", "musical instruments"),
-        "basses": ("bass guitar", "guitars", "musical instruments"),
-        "amplifiers": ("amplifier", "musical instruments"),
-        "effects pedals": ("effects", "guitar", "musical instruments"),
-        "synths & keyboards": ("synthesizer", "keyboard", "musical instruments"),
-        "drums & percussion": ("drums", "percussion", "musical instruments"),
-        "pro audio / studio": ("audio", "studio", "musical instruments"),
-    }
-    wanted = keyword_sets.get(cat_low, ("musical instruments",))
-    for kw in wanted:
-        for node in _ETSY_TAXONOMY_CACHE:
-            if kw in node["name"]:
-                return int(node["id"])
-    return 1162  # Standard Etsy Musical Instruments fallback node
+    return match_channel_category(
+        "etsy",
+        category,
+        title=title,
+        brand=brand,
+        model=model,
+        live_nodes=_ETSY_TAXONOMY_CACHE or None,
+    )
+
+
+def _resolve_etsy_taxonomy_id(
+    category: str,
+    headers: Dict[str, str],
+    title: str = "",
+    brand: str = "",
+    model: str = "",
+) -> int:
+    matched = _resolve_etsy_taxonomy(category, headers, title=title, brand=brand, model=model)
+    return int(matched["category_id"])
 
 
 def _map_etsy_when_made(year_str: str) -> str:
@@ -1082,10 +1105,14 @@ def _save_published_listing_row(
     resolved_price: float,
     quantity: int,
     status: str,
+    matched_category: Optional[Dict[str, Any]] = None,
     db_path: Optional[Path] = None,
 ) -> None:
     conn = get_connection(db_path)
     now = time.time()
+    cat_id = str((matched_category or {}).get("category_id") or "")
+    cat_name = str((matched_category or {}).get("category_name") or "")
+    cat_conf = int((matched_category or {}).get("confidence") or 0)
     existing = conn.execute(
         "SELECT id FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
         (item["id"], marketplace_id),
@@ -1096,7 +1123,8 @@ def _save_published_listing_row(
             UPDATE item_marketplace_listings
             SET external_listing_id = ?, status = ?, resolved_price = ?,
                 synced_quantity = ?, synced_attribute_revision = ?,
-                listing_url = ?, last_synced_at = ?
+                listing_url = ?, matched_category_id = ?, matched_category_name = ?,
+                matched_category_confidence = ?, last_synced_at = ?
             WHERE id = ?
             """,
             (
@@ -1106,6 +1134,9 @@ def _save_published_listing_row(
                 quantity,
                 int(item.get("attribute_revision") or 1),
                 listing_url,
+                cat_id,
+                cat_name,
+                cat_conf,
                 now,
                 existing["id"],
             ),
@@ -1116,8 +1147,10 @@ def _save_published_listing_row(
             INSERT INTO item_marketplace_listings (
                 id, item_id, marketplace_id, external_listing_id, status,
                 pricing_mode, resolved_price, synced_quantity,
-                synced_attribute_revision, last_fencing_token, listing_url, last_synced_at
-            ) VALUES (?, ?, ?, ?, ?, 'match_base', ?, ?, ?, 0, ?, ?)
+                synced_attribute_revision, last_fencing_token, listing_url,
+                matched_category_id, matched_category_name, matched_category_confidence,
+                last_synced_at
+            ) VALUES (?, ?, ?, ?, ?, 'match_base', ?, ?, ?, 0, ?, ?, ?, ?, ?)
             """,
             (
                 f"lst-{marketplace_id}-{item['id']}",
@@ -1129,6 +1162,9 @@ def _save_published_listing_row(
                 quantity,
                 int(item.get("attribute_revision") or 1),
                 listing_url,
+                cat_id,
+                cat_name,
+                cat_conf,
                 now,
             ),
         )
@@ -1649,6 +1685,13 @@ def publish_item_to_marketplace(
     use_sandbox = bool(cred.get("use_sandbox"))
     uploaded_photos = 0
     photo_warnings: List[str] = []
+    matched_cat: Dict[str, Any] = match_channel_category(
+        marketplace_id,
+        item.get("category", ""),
+        title=item.get("title", ""),
+        brand=item.get("brand", ""),
+        model=item.get("model", ""),
+    )
 
     if marketplace_id == "etsy":
         shop_id = str(cred.get("shop_or_user_id") or "").strip()
@@ -1659,7 +1702,14 @@ def publish_item_to_marketplace(
             "Authorization": f"Bearer {cred['access_token']}",
             "Accept": "application/json",
         }
-        taxonomy_id = _resolve_etsy_taxonomy_id(item.get("category", ""), base_headers)
+        matched_cat = _resolve_etsy_taxonomy(
+            item.get("category", ""),
+            base_headers,
+            title=item.get("title", ""),
+            brand=item.get("brand", ""),
+            model=item.get("model", ""),
+        )
+        taxonomy_id = int(matched_cat["category_id"])
         shipping_profile_id, readiness_state_id, return_policy_id = _ensure_etsy_shop_profiles(
             shop_id,
             base_headers,
@@ -1775,6 +1825,9 @@ def publish_item_to_marketplace(
             "currency": "USD",
             "inventory": str(avail_qty),
             "brand": str(item.get("brand") or "Custom")[:100],
+            "fb_product_category": matched_cat["category_name"],
+            "category": matched_cat.get("google_category_name") or matched_cat["category_name"],
+            "product_type": str(item.get("category") or matched_cat["category_name"])[:750],
             "image_url": image_urls[0],
             "url": product_link,
         }
@@ -1810,7 +1863,7 @@ def publish_item_to_marketplace(
             "title": str(item["title"]),
             "make": str(item.get("brand") or "Custom"),
             "model": str(item.get("model") or "Standard"),
-            "description": str(item.get("description") or item["title"]),
+            "description": str(item["description"] or item["title"]),
             "price": {"amount": f"{price:.2f}", "currency": "USD"},
             "sku": item["sku"],
             "has_inventory": True,
@@ -1884,6 +1937,7 @@ def publish_item_to_marketplace(
                 "title": str(item["title"])[:80],
                 "description": str(item.get("description") or item["title"]),
                 "brand": str(item.get("brand") or "Unbranded"),
+                "aspects": {"Type": [matched_cat["category_name"].split(">")[-1].strip()]},
                 "imageUrls": image_urls[:12],
             },
         }
@@ -1914,11 +1968,15 @@ def publish_item_to_marketplace(
         resolved_price=price,
         quantity=avail_qty,
         status=final_state,
+        matched_category=matched_cat,
         db_path=db_path,
     )
     log_sync_event(
         "live_listing_published",
-        f"Published {item['sku']} to {marketplace_id} ({final_state}, ID={ext_id}, photos={uploaded_photos})",
+        (
+            f"Published {item['sku']} to {marketplace_id} ({final_state}, ID={ext_id}, "
+            f"category='{matched_cat['category_name']}' [{matched_cat['confidence']}%], photos={uploaded_photos})"
+        ),
         item_id=item_id,
         marketplace_id=marketplace_id,
         details={
@@ -1928,6 +1986,7 @@ def publish_item_to_marketplace(
             "price": price,
             "uploaded_photos": uploaded_photos,
             "photo_warnings": photo_warnings,
+            "matched_category": matched_cat,
         },
         db_path=db_path,
     )
@@ -1942,6 +2001,7 @@ def publish_item_to_marketplace(
         "price": price,
         "uploaded_photos": uploaded_photos,
         "photo_warnings": photo_warnings,
+        "matched_category": matched_cat,
     }
 
 
@@ -1976,4 +2036,278 @@ def bulk_publish_items_to_marketplace(
         "results": results,
         "errors": errors,
     }
+
+
+def push_live_attributes_to_marketplace(
+    item_id: str,
+    marketplace_id: str,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Push current item attributes and fuzzy-matched category to an already-published live channel listing."""
+    from pricing import resolve_all_marketplace_prices
+
+    if marketplace_id not in _PUBLISHABLE_MARKETPLACES:
+        return {"pushed": False, "marketplace_id": marketplace_id, "reason": "no_public_write_api"}
+
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Item {item_id} not found.")
+    item = row_to_dict(row)
+
+    # Hard gate: demo items can NEVER be pushed to live marketplaces
+    if is_demo_item(item_id=item_id, sku=item["sku"], db_path=db_path):
+        log_sync_event(
+            "demo_item_push_blocked",
+            f"Blocked live {marketplace_id} attribute/category sync for demo item {item['sku']}.",
+            item_id=item_id,
+            marketplace_id=marketplace_id,
+            details={"reason": "is_demo", "action": "sync_attributes"},
+            db_path=db_path,
+        )
+        return {"pushed": False, "marketplace_id": marketplace_id, "reason": "demo_item_blocked"}
+
+    lst = conn.execute(
+        "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
+        (item_id, marketplace_id),
+    ).fetchone()
+    if not lst or _is_synthetic_local_id(lst["external_listing_id"]):
+        return {"pushed": False, "marketplace_id": marketplace_id, "reason": "not_published_remotely"}
+
+    cred = _get_live_cred(marketplace_id, db_path=db_path)
+    if not cred:
+        return {"pushed": False, "marketplace_id": marketplace_id, "reason": "not_authenticated"}
+
+    ext_id = str(lst["external_listing_id"])
+    avail_qty = max(0, int(item["total_quantity"]) - int(item["reserved_quantity"]) - int(item["sold_quantity"]))
+    resolved_prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
+    price = round(float(resolved_prices.get(marketplace_id, item["base_price"])), 2)
+    use_sandbox = bool(cred.get("use_sandbox"))
+
+    matched_cat: Dict[str, Any] = match_channel_category(
+        marketplace_id,
+        item.get("category", ""),
+        title=item.get("title", ""),
+        brand=item.get("brand", ""),
+        model=item.get("model", ""),
+    )
+
+    if marketplace_id == "facebook":
+        cond_low = str(item.get("condition") or "").lower()
+        fb_cond = "new" if ("mint" in cond_low or "brand new" in cond_low) else "used"
+        fb_update: Dict[str, str] = {
+            "access_token": cred["access_token"],
+            "name": str(item["title"])[:150],
+            "description": str(item["description"] or item["title"])[:5000],
+            "brand": str(item.get("brand") or "Custom")[:100],
+            "condition": fb_cond,
+            "price": str(int(round(price * 100))),
+            "currency": "USD",
+            "inventory": str(avail_qty),
+            "availability": "in stock" if avail_qty > 0 else "out of stock",
+            "fb_product_category": matched_cat["category_name"],
+            "category": matched_cat.get("google_category_name") or matched_cat["category_name"],
+            "product_type": str(item.get("category") or matched_cat["category_name"])[:750],
+        }
+        status_code, _ = _http_request(
+            f"https://graph.facebook.com/v20.0/{urllib.parse.quote(ext_id)}",
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            body=urllib.parse.urlencode(fb_update).encode("utf-8"),
+        )
+
+    elif marketplace_id == "etsy":
+        shop_id = str(cred.get("shop_or_user_id") or "").strip()
+        if not shop_id:
+            raise MarketplaceAuthError("Etsy Shop ID is required to sync listings.")
+        base_headers = {
+            "x-api-key": cred["api_key"],
+            "Authorization": f"Bearer {cred['access_token']}",
+            "Accept": "application/json",
+        }
+        matched_cat = _resolve_etsy_taxonomy(
+            item.get("category", ""),
+            base_headers,
+            title=item.get("title", ""),
+            brand=item.get("brand", ""),
+            model=item.get("model", ""),
+        )
+        patch_payload: Dict[str, Any] = {
+            "title": str(item["title"])[:140],
+            "description": str(item["description"] or item["title"]),
+            "taxonomy_id": int(matched_cat["category_id"]),
+            "item_weight": round(float(item.get("weight_lbs") or 5.0), 2),
+            "item_weight_unit": "lb",
+            "item_length": round(float(item.get("length_in") or 12.0), 2),
+            "item_width": round(float(item.get("width_in") or 10.0), 2),
+            "item_height": round(float(item.get("height_in") or 6.0), 2),
+            "item_dimensions_unit": "in",
+        }
+        status_code, _ = _http_request(
+            f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings/{urllib.parse.quote(ext_id)}",
+            method="PATCH",
+            headers={**base_headers, "Content-Type": "application/json"},
+            body=json.dumps(patch_payload).encode("utf-8"),
+        )
+
+    elif marketplace_id == "reverb":
+        base = "https://sandbox.reverb.com/api" if use_sandbox else "https://api.reverb.com/api"
+        rev_update: Dict[str, Any] = {
+            "title": str(item["title"]),
+            "make": str(item.get("brand") or "Custom"),
+            "model": str(item.get("model") or "Standard"),
+            "description": str(item["description"] or item["title"]),
+        }
+        if item.get("year"):
+            rev_update["year"] = str(item["year"])
+        if item.get("finish_color"):
+            rev_update["finish"] = str(item["finish_color"])
+        status_code, _ = _http_request(
+            f"{base}/listings/{urllib.parse.quote(ext_id)}",
+            method="PUT",
+            headers={
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Accept-Version": "3.0",
+                "Content-Type": "application/hal+json",
+                "Accept": "application/hal+json",
+            },
+            body=json.dumps(rev_update).encode("utf-8"),
+        )
+
+    elif marketplace_id == "depop":
+        base = "https://partnerapi-staging.depop.com" if use_sandbox else "https://partnerapi.depop.com"
+        by_path = _depop_product_path(ext_id)
+        dp_update: Dict[str, Any] = {
+            "description": f"{item['title']}\n\n{item.get('description') or ''}".strip()[:1000],
+            "brand_name": str(item.get("brand") or "Other"),
+            "condition": _map_depop_condition(item.get("condition", "")),
+            "price_amount": f"{price:.2f}",
+        }
+        status_code, _ = _http_request(
+            f"{base}/api/v1/products/{by_path}/",
+            method="PATCH",
+            headers={
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            body=json.dumps(dp_update).encode("utf-8"),
+        )
+
+    elif marketplace_id == "ebay":
+        base = "https://api.sandbox.ebay.com" if use_sandbox else "https://api.ebay.com"
+        sku_q = urllib.parse.quote(item["sku"])
+        image_urls = _ensure_item_image_urls(item, db_path=db_path)
+        ebay_body: Dict[str, Any] = {
+            "availability": {"shipToLocationAvailability": {"quantity": avail_qty}},
+            "condition": "USED_EXCELLENT",
+            "product": {
+                "title": str(item["title"])[:80],
+                "description": str(item.get("description") or item["title"]),
+                "brand": str(item.get("brand") or "Unbranded"),
+                "aspects": {"Type": [matched_cat["category_name"].split(">")[-1].strip()]},
+                "imageUrls": image_urls[:12],
+            },
+        }
+        status_code, _ = _http_request(
+            f"{base}/sell/inventory/v1/inventory_item/{sku_q}",
+            method="PUT",
+            headers={
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Content-Type": "application/json",
+                "Content-Language": "en-US",
+                "Accept": "application/json",
+            },
+            body=json.dumps(ebay_body).encode("utf-8"),
+        )
+    else:
+        return {"pushed": False, "marketplace_id": marketplace_id, "reason": "unsupported"}
+
+    conn.execute(
+        """
+        UPDATE item_marketplace_listings
+        SET synced_attribute_revision = ?, matched_category_id = ?, matched_category_name = ?,
+            matched_category_confidence = ?, last_synced_at = ?
+        WHERE id = ?
+        """,
+        (
+            int(item.get("attribute_revision") or 1),
+            str(matched_cat["category_id"]),
+            str(matched_cat["category_name"]),
+            int(matched_cat["confidence"]),
+            time.time(),
+            lst["id"],
+        ),
+    )
+    log_sync_event(
+        "live_attributes_synced",
+        (
+            f"Synced {item['sku']} to {marketplace_id} (ID={ext_id}, "
+            f"category='{matched_cat['category_name']}' [{matched_cat['confidence']}%], HTTP {status_code})"
+        ),
+        item_id=item_id,
+        marketplace_id=marketplace_id,
+        details={
+            "external_listing_id": ext_id,
+            "http_status": status_code,
+            "matched_category": matched_cat,
+        },
+        db_path=db_path,
+    )
+    return {
+        "pushed": True,
+        "marketplace_id": marketplace_id,
+        "item_id": item_id,
+        "sku": item["sku"],
+        "external_listing_id": ext_id,
+        "http_status": status_code,
+        "matched_category": matched_cat,
+    }
+
+
+def sync_item_live_channels(
+    item_id: str,
+    marketplace_id: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Sync attributes + fuzzy-matched categories for an item across one or all live remote channels."""
+    conn = get_connection(db_path)
+    if marketplace_id:
+        targets = [marketplace_id]
+    else:
+        rows = conn.execute(
+            """
+            SELECT l.marketplace_id, l.external_listing_id
+            FROM item_marketplace_listings l
+            JOIN marketplaces m ON m.id = l.marketplace_id
+            WHERE l.item_id = ? AND m.enabled = 1
+            """,
+            (item_id,),
+        ).fetchall()
+        targets = [
+            r["marketplace_id"]
+            for r in rows
+            if r["marketplace_id"] in _PUBLISHABLE_MARKETPLACES and not _is_synthetic_local_id(r["external_listing_id"])
+        ]
+
+    synced: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+    for mp_id in targets:
+        try:
+            res = push_live_attributes_to_marketplace(item_id, mp_id, db_path=db_path)
+            if res.get("pushed"):
+                synced.append(res)
+            elif marketplace_id:
+                errors.append({"marketplace_id": mp_id, "error": str(res.get("reason") or "Sync skipped")})
+        except Exception as exc:
+            errors.append({"marketplace_id": mp_id, "error": str(exc)})
+
+    return {
+        "item_id": item_id,
+        "synced_count": len(synced),
+        "error_count": len(errors),
+        "synced": synced,
+        "errors": errors,
+    }
+
 

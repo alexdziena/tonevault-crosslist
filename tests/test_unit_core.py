@@ -1557,6 +1557,150 @@ def test_etsy_calculated_shipping_profile_selection_preservation_and_reassignmen
     assert patched_listings["4637463749"]["item_weight"] == 14.5
 
 
+def test_fuzzy_category_matcher_all_channels_and_etsy_live_tree() -> None:
+    """Verify fuzzy category matching across Meta/Facebook, Etsy live tree (blocking cross-domain traps), eBay, and export channels."""
+    from category_matcher import match_channel_category
+
+    # Facebook: Meta FPC + Google Product Category
+    fb_pedal = match_channel_category(
+        "facebook", "Effects Pedals", title="Joyo R-11 Baatsin Overdrive", brand="Joyo", model="R-11"
+    )
+    assert fb_pedal["category_name"] == "Musical Instruments > Pro Audio Equipment"
+    assert fb_pedal["category_id"] == "133"
+    assert "Musical Instrument" in fb_pedal["google_category_name"]
+    assert fb_pedal["confidence"] >= 80
+
+    fb_synth = match_channel_category(
+        "facebook", "Synths & Keyboards", title="Yamaha CS2X Control Synthesizer", brand="Yamaha", model="CS2X"
+    )
+    assert fb_synth["category_name"] == "Musical Instruments > Pianos & Keyboard Instruments"
+    assert "Synthesizers" in fb_synth["google_category_name"]
+
+    fb_fuzzy = match_channel_category("facebook", "Overdrive Stompbox Pedal")
+    assert fb_fuzzy["category_name"] == "Musical Instruments > Pro Audio Equipment"
+
+    fb_gtr = match_channel_category("facebook", "Electric Guitars", title="1962 Stratocaster")
+    assert fb_gtr["category_name"] == "Musical Instruments > Guitars & Basses"
+    assert fb_gtr["google_category_name"].endswith("> Guitars")
+
+    # Etsy live taxonomy tree with cross-domain traps (Bike Pedals / Hearing Amplifiers must NEVER win!)
+    live_etsy_nodes = [
+        {"id": 9001, "path": "Sporting Goods > Cycling > Bike Pedals"},
+        {"id": 9002, "path": "Health & Personal Care > Hearing Amplifiers"},
+        {"id": 1162, "path": "Books, Movies & Music > Music > Musical Instruments"},
+        {"id": 1164, "path": "Books, Movies & Music > Music > Musical Instruments > Guitars"},
+        {"id": 1165, "path": "Books, Movies & Music > Music > Musical Instruments > Synthesizers & Keyboards"},
+        {"id": 1167, "path": "Books, Movies & Music > Music > Musical Instruments > Amplifiers & Effects"},
+        {"id": 1168, "path": "Books, Movies & Music > Music > Musical Instruments > Sound & Audio Equipment"},
+    ]
+    et_pedal = match_channel_category("etsy", "Effects Pedals", title="DigiTech RP-20 Valve", live_nodes=live_etsy_nodes)
+    assert et_pedal["category_id"] == "1167"
+    assert "Amplifiers & Effects" in et_pedal["category_name"]
+    assert et_pedal["method"] == "etsy_live_taxonomy_fuzzy"
+
+    et_amp = match_channel_category("etsy", "Amplifiers", title="Fender Princeton Reverb", live_nodes=live_etsy_nodes)
+    assert et_amp["category_id"] == "1167"
+
+    et_synth = match_channel_category("etsy", "Synths & Keyboards", title="Yamaha CS2X", live_nodes=live_etsy_nodes)
+    assert et_synth["category_id"] == "1165"
+
+    # eBay & CSV export channels
+    assert match_channel_category("ebay", "Effects Pedals")["category_id"] == "41412"
+    assert match_channel_category("sweetwater", "Effects Pedals")["category_name"] == "Effects & Pedals"
+    assert "effects pedals" in match_channel_category("mercari", "Effects Pedals")["category_name"].lower()
+    assert match_channel_category("offerup", "Electric Guitars")["category_name"] == "Musical instruments"
+
+
+def test_facebook_publish_and_live_sync_persist_categories_and_block_demo(isolated_env) -> None:
+    """Verify Facebook publish + live update send fb_product_category/category/product_type and block demo items."""
+    import urllib.parse
+
+    from app import create_item_record
+    from live_sync import publish_item_to_marketplace, push_live_attributes_to_marketplace, sync_item_live_channels
+    from marketplaces import toggle_marketplace, update_item_attributes
+
+    db_path, _ = isolated_env
+    toggle_marketplace("facebook", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, shop_or_user_id, account_label, verified_at
+        ) VALUES ('facebook', 'token', 'fb-tok-123', '9876543210', 'ToneVault Catalog', ?)
+        """,
+        (time.time(),),
+    )
+    real = create_item_record(
+        {
+            "sku": "REV-JOYO-11",
+            "title": "Joyo R-Series R-11 Baatsin 2020 - Green",
+            "brand": "Joyo",
+            "model": "R-11 Baatsin",
+            "category": "Effects Pedals",
+            "condition": "Excellent",
+            "base_price": 49.0,
+            "total_quantity": 1,
+            "image_urls": ["https://images.reverb.com/example-joyo.jpg"],
+        },
+        db_path=db_path,
+    )
+    conn.commit()
+
+    captured_calls = []
+
+    def fake_fb_http(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        body = urllib.parse.parse_qs(req.data.decode("utf-8")) if req.data else {}
+        captured_calls.append((req.get_method(), url, {k: v[0] for k, v in body.items()}))
+        if url.endswith("/9876543210/products"):
+            return MockHttpResponse(200, {"id": "40716160378029400"})
+        if url.endswith("/40716160378029400"):
+            return MockHttpResponse(200, {"success": True})
+        raise AssertionError(f"Unexpected HTTP call: {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_fb_http):
+        pub = publish_item_to_marketplace(real["id"], "facebook", db_path=db_path)
+        assert pub["published"] is True
+        assert pub["matched_category"]["category_name"] == "Musical Instruments > Pro Audio Equipment"
+
+        # Verify POST /{catalog_id}/products included fb_product_category, category, and product_type
+        _, pub_url, pub_fields = captured_calls[0]
+        assert pub_url.endswith("/9876543210/products")
+        assert pub_fields["fb_product_category"] == "Musical Instruments > Pro Audio Equipment"
+        assert "Musical Instrument" in pub_fields["category"]
+        assert pub_fields["product_type"] == "Effects Pedals"
+
+        # Verify persisted in item_marketplace_listings
+        lst_row = conn.execute(
+            "SELECT matched_category_id, matched_category_name, matched_category_confidence FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'facebook'",
+            (real["id"],),
+        ).fetchone()
+        assert lst_row["matched_category_id"] == "133"
+        assert lst_row["matched_category_name"] == "Musical Instruments > Pro Audio Equipment"
+        assert int(lst_row["matched_category_confidence"]) >= 80
+
+        # Change category to Synths & Keyboards and sync live to Facebook -> updates existing ProductItem!
+        update_item_attributes(real["id"], {"category": "Synths & Keyboards", "title": "Yamaha CS2X Synth"}, db_path=db_path)
+        sync_res = sync_item_live_channels(real["id"], db_path=db_path)
+        assert sync_res["synced_count"] == 1
+        assert sync_res["error_count"] == 0
+        assert sync_res["synced"][0]["matched_category"]["category_name"] == "Musical Instruments > Pianos & Keyboard Instruments"
+
+        _, upd_url, upd_fields = captured_calls[1]
+        assert upd_url.endswith("/40716160378029400")
+        assert upd_fields["fb_product_category"] == "Musical Instruments > Pianos & Keyboard Instruments"
+        assert "Synthesizers" in upd_fields["category"]
+        assert upd_fields["product_type"] == "Synths & Keyboards"
+
+        # Demo item MUST be blocked from live attribute/category sync
+        blocked = push_live_attributes_to_marketplace("item-fender-strat-62", "facebook", db_path=db_path)
+        assert blocked["pushed"] is False
+        assert blocked["reason"] == "demo_item_blocked"
+        assert len(captured_calls) == 2
+
+
+
 
 
 

@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from category_matcher import match_channel_category
 from db import get_connection, log_sync_event, row_to_dict
 from marketplace_auth import (
     AUTH_SPECS,
@@ -789,6 +790,8 @@ def export_marketplace_listings(
     default_origin_zip = str(get_app_settings(db_path=db_path).get("origin_zip") or "37203")
     records: List[Dict[str, Any]] = []
     exported_skus: List[str] = []
+    matched_categories_summary: List[str] = []
+    seen_cat_pairs: set[str] = set()
     for item in export_items:
         resolved = resolve_all_marketplace_prices(item["id"], db_path=db_path)
         mp_price = resolved.get(mp_id)
@@ -813,6 +816,18 @@ def export_marketplace_listings(
         mapped_cond = _map_channel_condition(mp_id, item.get("condition", ""))
         desc = _fallback_description(item, mapped_cond)
         qty_int = max(1, int(item["_available_qty"]))
+        cat_match = match_channel_category(
+            mp_id,
+            item.get("category", ""),
+            title=item.get("title", ""),
+            brand=item.get("brand", ""),
+            model=item.get("model", ""),
+        )
+        matched_cat_name = cat_match["category_name"]
+        pair_label = f"{cat_match['source_category']} -> {matched_cat_name} ({cat_match['confidence']}%)"
+        if pair_label not in seen_cat_pairs:
+            seen_cat_pairs.add(pair_label)
+            matched_categories_summary.append(pair_label)
 
         if mp_id == "sweetwater":
             rec: Dict[str, Any] = {
@@ -821,7 +836,7 @@ def export_marketplace_listings(
                 "brand": item.get("brand") or "Unbranded",
                 "description": desc,
                 "price": f"{price_val:.2f}",
-                "category": _map_gx_category(item.get("category", "")),
+                "category": matched_cat_name,
                 "offers_enabled": "true",
                 "delivery_method": "shipping",
                 "shipping_price": f"{shipping_price:.2f}",
@@ -837,7 +852,7 @@ def export_marketplace_listings(
                 "title": item["title"],
                 "description": desc,
                 "brand": item.get("brand") or "No Brand",
-                "category": item.get("category") or "Musical Instruments",
+                "category": matched_cat_name,
                 "condition": mapped_cond,
                 "price": f"{price_val:.2f}",
                 "shipping_payer": "buyer",
@@ -855,7 +870,7 @@ def export_marketplace_listings(
                 "title": item["title"],
                 "description": desc,
                 "brand": item.get("brand") or "Unbranded",
-                "category": item.get("category") or "Musical Instruments",
+                "category": matched_cat_name,
                 "condition": mapped_cond,
                 "price": f"{price_val:.2f}",
                 "delivery_method": "local_pickup",
@@ -877,7 +892,7 @@ def export_marketplace_listings(
                 "title": item["title"],
                 "description": desc,
                 "brand": item.get("brand") or "Other",
-                "category": item.get("category") or "Musical Instruments",
+                "category": matched_cat_name,
                 "condition": mapped_cond,
                 "price": f"{price_val:.2f}",
                 "original_price": f"{float(item['base_price']):.2f}",
@@ -894,7 +909,7 @@ def export_marketplace_listings(
                 "title": item["title"],
                 "description": desc,
                 "brand": item.get("brand") or "Other",
-                "category": item.get("category") or "Musical Instruments",
+                "category": matched_cat_name,
                 "condition": mapped_cond,
                 "price": f"{price_val:.2f}",
                 "shipping_price": f"{shipping_price:.2f}",
@@ -932,6 +947,7 @@ def export_marketplace_listings(
             "exported_count": len(records),
             "total_matching": total_matching,
             "truncated": truncated,
+            "matched_categories": matched_categories_summary,
             "listings": records,
         }
         payload_text = json.dumps(json_obj, indent=2) + "\n"
@@ -941,7 +957,13 @@ def export_marketplace_listings(
         "marketplace_listings_exported",
         f"Exported {len(exported_skus)} item(s) for {spec['label']} as {fmt_clean.upper()} ({filename})",
         marketplace_id=mp_id,
-        details={"format": fmt_clean, "exported_count": len(exported_skus), "total_matching": total_matching, "truncated": truncated},
+        details={
+            "format": fmt_clean,
+            "exported_count": len(exported_skus),
+            "total_matching": total_matching,
+            "truncated": truncated,
+            "matched_categories": matched_categories_summary,
+        },
         db_path=db_path,
     )
     return {
@@ -955,6 +977,7 @@ def export_marketplace_listings(
         "total_matching": total_matching,
         "truncated": truncated,
         "skus": exported_skus,
+        "matched_categories": matched_categories_summary,
     }
 
 

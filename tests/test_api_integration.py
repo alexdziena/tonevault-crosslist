@@ -463,5 +463,86 @@ def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
     assert ps2.json()["settings"]["etsy_shipping_profile_id"] == "222002"
 
 
+def test_fuzzy_category_publish_sync_and_export_headers_api(api_client: requests.Session, live_server_url: str) -> None:
+    """Verify live publish, 1-click sync-live, PATCH auto-sync, /api/state, and CSV export matched categories."""
+    _enable_channel(api_client, live_server_url, "facebook")
+
+    def fake_http(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        if "graph.facebook.com" in url and "/products" in url:
+            return MockHttpResponse(200, {"id": "555000999"})
+        if "graph.facebook.com" in url and "/555000999" in url:
+            return MockHttpResponse(200, {"success": True})
+        if "graph.facebook.com" in url:
+            return MockHttpResponse(200, {"id": "777001", "name": "ToneVault FB Catalog"})
+        return MockHttpResponse(200, {})
+
+    with patch("urllib.request.urlopen", side_effect=fake_http):
+        auth_resp = api_client.post(
+            f"{live_server_url}/api/marketplaces/facebook/auth",
+            json={"access_token": "fb-live-tok", "shop_or_user_id": "777001"},
+        )
+        assert auth_resp.status_code == 200
+
+        created = api_client.post(
+            f"{live_server_url}/api/items",
+            json={
+                "sku": "SYN-YAM-CS2X",
+                "title": "Yamaha CS2X Control Synthesizer 1999",
+                "brand": "Yamaha",
+                "model": "CS2X",
+                "category": "Synths & Keyboards",
+                "condition": "Very Good",
+                "base_price": 420.0,
+                "total_quantity": 1,
+                "image_urls": ["https://images.reverb.com/cs2x.jpg"],
+            },
+        )
+        assert created.status_code == 201
+        item_id = created.json()["item"]["id"]
+
+        pub = api_client.post(f"{live_server_url}/api/items/{item_id}/publish/facebook", json={})
+        assert pub.status_code == 200
+        pub_data = pub.json()
+        assert pub_data["result"]["matched_category"]["category_name"] == "Musical Instruments > Pianos & Keyboard Instruments"
+
+        # State exposes matched_category_name on the Facebook channel row
+        fb_ch = next(
+            ch
+            for it in pub_data["state"]["items"]
+            if it["id"] == item_id
+            for ch in it["channels"]
+            if ch["marketplace_id"] == "facebook"
+        )
+        assert fb_ch["matched_category_name"] == "Musical Instruments > Pianos & Keyboard Instruments"
+        assert fb_ch["matched_category_confidence"] >= 80
+
+        # 1-click /sync-live/facebook pushes category & attributes
+        sync_resp = api_client.post(f"{live_server_url}/api/items/{item_id}/sync-live/facebook", json={})
+        assert sync_resp.status_code == 200
+        assert sync_resp.json()["live_sync"]["synced_count"] == 1
+        assert (
+            sync_resp.json()["live_sync"]["synced"][0]["matched_category"]["category_name"]
+            == "Musical Instruments > Pianos & Keyboard Instruments"
+        )
+
+        # PATCH /api/items/<id> changing category auto-syncs live Facebook listing with new fuzzy category
+        patch_resp = api_client.patch(
+            f"{live_server_url}/api/items/{item_id}",
+            json={"category": "Effects Pedals"},
+        )
+        assert patch_resp.status_code == 200
+        ls = patch_resp.json()["live_sync"]
+        assert ls["synced_count"] == 1
+        assert ls["synced"][0]["matched_category"]["category_name"] == "Musical Instruments > Pro Audio Equipment"
+
+    # CSV export includes X-Matched-Categories header with fuzzy-matched Mercari category
+    exp = api_client.get(f"{live_server_url}/api/export/mercari.csv?item_ids={item_id}")
+    assert exp.status_code == 200
+    assert "Guitar effects pedals" in exp.headers.get("X-Matched-Categories", "")
+    assert "Guitar effects pedals" in exp.text
+
+
+
 
 

@@ -123,6 +123,9 @@ def init_db(db_path: Optional[Path] = None) -> None:
             ebay_eligible_buyers INTEGER NOT NULL DEFAULT 0,
             auto_offer_pct REAL NOT NULL DEFAULT 0.0,
             last_price_changed_at REAL,
+            matched_category_id TEXT NOT NULL DEFAULT '',
+            matched_category_name TEXT NOT NULL DEFAULT '',
+            matched_category_confidence INTEGER NOT NULL DEFAULT 0,
             remote_snapshot_json TEXT NOT NULL DEFAULT '{}',
             last_synced_at REAL,
             UNIQUE(item_id, marketplace_id)
@@ -304,6 +307,9 @@ def init_db(db_path: Optional[Path] = None) -> None:
         ("ebay_eligible_buyers", "INTEGER NOT NULL DEFAULT 0"),
         ("auto_offer_pct", "REAL NOT NULL DEFAULT 0.0"),
         ("last_price_changed_at", "REAL"),
+        ("matched_category_id", "TEXT NOT NULL DEFAULT ''"),
+        ("matched_category_name", "TEXT NOT NULL DEFAULT ''"),
+        ("matched_category_confidence", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if col_name not in lst_cols:
             conn.execute(f"ALTER TABLE item_marketplace_listings ADD COLUMN {col_name} {col_def};")

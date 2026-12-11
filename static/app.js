@@ -512,6 +512,13 @@ function renderInventory() {
             ch.status === 'draft' &&
             !item.is_demo &&
             !!mpObj?.auth?.authenticated;
+          const canActivateEbayDraft =
+            ch.marketplace_id === 'ebay' &&
+            ch.enabled &&
+            ch.is_live_remote &&
+            ch.status === 'draft' &&
+            !item.is_demo &&
+            !!mpObj?.auth?.authenticated;
           const isDraftChannel = ['etsy', 'reverb', 'ebay'].includes(ch.marketplace_id);
           const statusBadge = !ch.enabled
             ? '<span class="badge badge-secondary">Disabled</span>'
@@ -529,6 +536,12 @@ function renderInventory() {
                  Publish Draft
                </md-filled-tonal-button>`
             : '';
+          const activateEbayBtn = canActivateEbayDraft
+            ? `<md-filled-tonal-button class="btn-activate-ebay-draft" data-item="${esc(item.id)}" title="Publish this eBay draft live (uses Business Policies Offer or Trading API fallback)" style="--md-filled-tonal-button-container-height:28px;margin-left:6px;">
+                 <md-icon slot="icon">rocket_launch</md-icon>
+                 Publish Draft
+               </md-filled-tonal-button>`
+            : '';
           const syncLiveBtn = canSyncLive
             ? `<md-outlined-button class="btn-sync-channel" data-item="${esc(item.id)}" data-mp="${esc(ch.marketplace_id)}" title="Push attributes &amp; fuzzy-matched category to ${esc(ch.marketplace_name)}" style="--md-outlined-button-container-height:28px;margin-left:6px;">
                  <md-icon slot="icon">sync</md-icon>
@@ -542,6 +555,7 @@ function renderInventory() {
                      ${ch.status === 'draft' ? 'View Draft' : 'Live Listing'} <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
                    </a>
                    ${activateEtsyBtn}
+                   ${activateEbayBtn}
                    ${syncLiveBtn}
                  </div>`
               : canPublish
@@ -663,6 +677,13 @@ function renderInventory() {
       (ch) => ch.marketplace_id === 'etsy' && ch.enabled && ch.is_live_remote && ch.status === 'draft'
     );
   });
+  const ebayAuthed = !!mps.find((m) => m.id === 'ebay' && m.enabled && m.auth?.authenticated);
+  const selectedEbayDraftIds = nonDemoSelectedIds.filter((id) => {
+    const it = items.find((x) => x.id === id);
+    return (it?.channels || []).some(
+      (ch) => ch.marketplace_id === 'ebay' && ch.enabled && ch.is_live_remote && ch.status === 'draft'
+    );
+  });
 
   document.getElementById('panel-inventory').innerHTML = `
     <div class="section-header">
@@ -720,6 +741,10 @@ function renderInventory() {
         ${etsyAuthed ? `<md-filled-button id="btn-bulk-activate-etsy-drafts" ${selectedEtsyDraftIds.length ? '' : 'disabled'} title="Publish selected unpublished Etsy drafts live ($0.20 Etsy listing fee each)">
           <md-icon slot="icon">publish</md-icon>
           Publish Etsy Drafts (${selectedEtsyDraftIds.length})
+        </md-filled-button>` : ''}
+        ${ebayAuthed ? `<md-filled-button id="btn-bulk-activate-ebay-drafts" ${selectedEbayDraftIds.length ? '' : 'disabled'} title="Publish selected unpublished eBay drafts live">
+          <md-icon slot="icon">publish</md-icon>
+          Publish eBay Drafts (${selectedEbayDraftIds.length})
         </md-filled-button>` : ''}
       </div>
     </div>` : ''}
@@ -854,6 +879,57 @@ function renderInventory() {
           showSnackbar(`Etsy listing ${r.external_listing_id} is already live.`);
         } else {
           showSnackbar(`Published Etsy draft live (ID: ${r.external_listing_id})!`, false, 8000);
+        }
+      } catch (err) {
+        btn.disabled = false;
+        showSnackbar(err.message, true);
+      }
+    })
+  );
+  const bulkActivateEbayBtn = document.getElementById('btn-bulk-activate-ebay-drafts');
+  if (bulkActivateEbayBtn) {
+    bulkActivateEbayBtn.addEventListener('click', async () => {
+      if (!selectedEbayDraftIds.length) return;
+      bulkActivateEbayBtn.disabled = true;
+      showSnackbar(`Publishing ${selectedEbayDraftIds.length} eBay draft(s) live...`);
+      try {
+        const res = await api('/api/inventory/activate-ebay-drafts', {
+          method: 'POST',
+          body: JSON.stringify({ item_ids: selectedEbayDraftIds }),
+        });
+        state.data = res.state;
+        renderAll();
+        const errHint = res.error_count ? ` (${res.error_count} failed: ${res.errors[0]?.error || ''})` : '';
+        showSnackbar(
+          `Published ${res.activated_count} eBay draft(s) live, skipped ${res.skipped_count}${errHint}`,
+          res.error_count > 0,
+          8000
+        );
+      } catch (err) {
+        bulkActivateEbayBtn.disabled = false;
+        showSnackbar(err.message, true);
+      }
+    });
+  }
+  document.querySelectorAll('.btn-activate-ebay-draft').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const itemId = btn.dataset.item;
+      btn.disabled = true;
+      showSnackbar('Publishing eBay draft live...');
+      try {
+        const res = await api(`/api/items/${encodeURIComponent(itemId)}/activate/ebay`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        state.data = res.state;
+        renderAll();
+        const r = res.result || {};
+        if (r.already_active) {
+          showSnackbar(`eBay listing ${r.external_listing_id} is already live.`);
+        } else {
+          const catText = formatCategoryBadgeText(r.matched_category);
+          const catPart = catText ? ` • Category: ${catText}` : '';
+          showSnackbar(`Published eBay draft live (Item ID: ${r.external_listing_id})${catPart}!`, false, 8000);
         }
       } catch (err) {
         btn.disabled = false;

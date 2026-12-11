@@ -13,9 +13,10 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
 
 from category_matcher import match_channel_category
-from db import get_connection, log_sync_event, row_to_dict
+from db import get_app_settings, get_connection, log_sync_event, row_to_dict
 from marketplace_auth import MarketplaceAuthError, _get_ssl_context, _http_request, refresh_marketplace_token
 from shipping_optimizer import compute_boxed_dimensions
 
@@ -2040,6 +2041,11 @@ def publish_item_to_marketplace(
         matched_category=matched_cat,
         db_path=db_path,
     )
+    if marketplace_id == "ebay" and activate:
+        act_res = activate_ebay_draft(item_id=item_id, db_path=db_path)
+        ext_id = str(act_res.get("external_listing_id") or ext_id)
+        listing_url = str(act_res.get("listing_url") or listing_url)
+        final_state = str(act_res.get("status") or "active")
     log_sync_event(
         "live_listing_published",
         (
@@ -2532,6 +2538,538 @@ def bulk_activate_etsy_drafts(
         "results": results,
         "errors": errors,
     }
+
+
+def _get_ebay_business_policies(base: str, headers: Dict[str, str]) -> Optional[Dict[str, str]]:
+    """Fetch default US eBay Business Policies, returning None if account is not opted in (errorId 20403)."""
+    policy_specs = [
+        ("fulfillment", f"{base}/sell/account/v1/fulfillment_policy?marketplace_id=EBAY_US", "fulfillmentPolicies", "fulfillmentPolicyId"),
+        ("payment", f"{base}/sell/account/v1/payment_policy?marketplace_id=EBAY_US", "paymentPolicies", "paymentPolicyId"),
+        ("return", f"{base}/sell/account/v1/return_policy?marketplace_id=EBAY_US", "returnPolicies", "returnPolicyId"),
+    ]
+    resolved: Dict[str, str] = {}
+    for key, url, list_key, id_key in policy_specs:
+        try:
+            _, raw = _http_request(url, headers=headers)
+        except Exception as exc:
+            msg = str(exc)
+            if "20403" in msg or "not eligible for Business Policy" in msg or "404" in msg:
+                return None
+            raise
+        data = json.loads(raw) if raw.strip() else {}
+        policies = data.get(list_key) or []
+        if not policies:
+            return None
+        chosen = next((p for p in policies if p.get("categoryTypes") and any(ct.get("default") for ct in p.get("categoryTypes") or [])), policies[0])
+        pid = str(chosen.get(id_key) or "").strip()
+        if not pid:
+            return None
+        resolved[id_key] = pid
+    return resolved
+
+
+def _ensure_ebay_inventory_location(base: str, headers: Dict[str, str], settings: Dict[str, Any]) -> str:
+    """Return an existing enabled eBay merchantLocationKey or create one from ToneVault's origin ZIP."""
+    try:
+        _, raw = _http_request(f"{base}/sell/inventory/v1/location?limit=10", headers=headers)
+        data = json.loads(raw) if raw.strip() else {}
+        for loc in data.get("locations") or []:
+            key = str(loc.get("merchantLocationKey") or "").strip()
+            status = str(loc.get("merchantLocationStatus") or "ENABLED").upper()
+            if key and status == "ENABLED":
+                return key
+    except Exception:
+        pass
+
+    origin_zip = str(settings.get("origin_zip") or "11218").strip() or "11218"
+    origin_country = str(settings.get("origin_country_iso") or "US").strip().upper() or "US"
+    loc_key = f"tonevault-{origin_country.lower()}-{re.sub(r'[^A-Za-z0-9_-]', '', origin_zip)[:16]}"
+    loc_body = {
+        "location": {
+            "address": {
+                "postalCode": origin_zip,
+                "country": origin_country,
+            }
+        },
+        "locationTypes": ["WAREHOUSE"],
+        "name": f"ToneVault Primary ({origin_zip})",
+        "merchantLocationStatus": "ENABLED",
+    }
+    _http_request(
+        f"{base}/sell/inventory/v1/location/{urllib.parse.quote(loc_key)}",
+        method="POST",
+        headers=headers,
+        body=json.dumps(loc_body).encode("utf-8"),
+    )
+    return loc_key
+
+
+def _publish_ebay_via_sell_inventory_offer(
+    base: str,
+    cred: Dict[str, Any],
+    item: Dict[str, Any],
+    avail_qty: int,
+    price: float,
+    matched_cat: Dict[str, Any],
+    image_urls: List[str],
+    policies: Dict[str, str],
+    settings: Dict[str, Any],
+) -> str:
+    """Create (or reuse) an eBay Sell Inventory Offer and publish it, returning the live eBay listingId."""
+    headers = {
+        "Authorization": f"Bearer {cred['access_token']}",
+        "Content-Type": "application/json",
+        "Content-Language": "en-US",
+        "Accept": "application/json",
+    }
+    sku = str(item["sku"])
+    sku_q = urllib.parse.quote(sku)
+
+    # Ensure Inventory Item is current (including boxed packageWeightAndSize)
+    inv_body = _build_ebay_inventory_item_body(item, avail_qty, matched_cat, image_urls)
+    _ebay_inventory_put(
+        f"{base}/sell/inventory/v1/inventory_item/{sku_q}",
+        headers=headers,
+        body=json.dumps(inv_body).encode("utf-8"),
+    )
+
+    merchant_loc_key = _ensure_ebay_inventory_location(base, headers, settings)
+    offer_payload: Dict[str, Any] = {
+        "sku": sku,
+        "marketplaceId": "EBAY_US",
+        "format": "FIXED_PRICE",
+        "availableQuantity": avail_qty,
+        "categoryId": str(matched_cat["category_id"]),
+        "listingDescription": str(item.get("description") or item["title"]),
+        "merchantLocationKey": merchant_loc_key,
+        "pricingSummary": {
+            "price": {"value": f"{price:.2f}", "currency": "USD"},
+        },
+        "listingPolicies": {
+            "fulfillmentPolicyId": policies["fulfillmentPolicyId"],
+            "paymentPolicyId": policies["paymentPolicyId"],
+            "returnPolicyId": policies["returnPolicyId"],
+        },
+    }
+
+    offer_id = ""
+    try:
+        _, offers_raw = _http_request(f"{base}/sell/inventory/v1/offer?sku={sku_q}", headers=headers)
+        existing_offers = (json.loads(offers_raw) if offers_raw.strip() else {}).get("offers") or []
+        for off in existing_offers:
+            if str(off.get("status") or "").upper() == "PUBLISHED":
+                existing_lid = str((off.get("listing") or {}).get("listingId") or "").strip()
+                if existing_lid:
+                    return existing_lid
+        if existing_offers:
+            offer_id = str(existing_offers[0].get("offerId") or "").strip()
+    except Exception as exc:
+        if "404" not in str(exc) and "25713" not in str(exc):
+            raise
+
+    if offer_id:
+        _http_request(
+            f"{base}/sell/inventory/v1/offer/{urllib.parse.quote(offer_id)}",
+            method="PUT",
+            headers=headers,
+            body=json.dumps(offer_payload).encode("utf-8"),
+        )
+    else:
+        _, create_raw = _http_request(
+            f"{base}/sell/inventory/v1/offer",
+            method="POST",
+            headers=headers,
+            body=json.dumps(offer_payload).encode("utf-8"),
+        )
+        offer_id = str((json.loads(create_raw) if create_raw.strip() else {}).get("offerId") or "").strip()
+        if not offer_id:
+            raise MarketplaceAuthError("eBay did not return an offerId when creating the Offer.")
+
+    _, pub_raw = _http_request(
+        f"{base}/sell/inventory/v1/offer/{urllib.parse.quote(offer_id)}/publish",
+        method="POST",
+        headers=headers,
+        body=b"",
+    )
+    pub_obj = json.loads(pub_raw) if pub_raw.strip() else {}
+    listing_id = str(pub_obj.get("listingId") or "").strip()
+    if not listing_id:
+        raise MarketplaceAuthError(f"eBay published Offer {offer_id} without returning a listingId.")
+    return listing_id
+
+
+def _publish_ebay_via_trading_api(
+    base: str,
+    cred: Dict[str, Any],
+    item: Dict[str, Any],
+    avail_qty: int,
+    price: float,
+    matched_cat: Dict[str, Any],
+    image_urls: List[str],
+    settings: Dict[str, Any],
+) -> str:
+    """Publish a live fixed-price listing via eBay Trading API AddFixedPriceItem (no Business Policies required)."""
+    boxed = compute_boxed_dimensions(
+        float(item.get("weight_lbs") or 10.0),
+        float(item.get("length_in") or 12.0),
+        float(item.get("width_in") or 12.0),
+        float(item.get("height_in") or 6.0),
+    )
+    weight_major = int(boxed["weight_lbs"])
+    weight_minor = max(0, int(round((boxed["weight_lbs"] - weight_major) * 16.0)))
+    if weight_minor >= 16:
+        weight_major += 1
+        weight_minor = 0
+
+    origin_zip = str(item.get("origin_zip") or settings.get("origin_zip") or "11218").strip() or "11218"
+    origin_country = str(settings.get("origin_country_iso") or "US").strip().upper() or "US"
+    valid_dispatch = [1, 2, 3, 4, 5, 10, 15, 20, 30]
+    raw_proc = max(1, int(settings.get("max_processing_days") or 3))
+    dispatch_days = next((d for d in valid_dispatch if d >= raw_proc), 30)
+
+    cond_low = str(item.get("condition") or "").lower()
+    cond_id = 7000 if ("poor" in cond_low or "parts" in cond_low) else 3000
+
+    accepts_returns = bool(settings.get("accepts_returns", True))
+    ret_days = int(settings.get("return_deadline_days") or 30)
+    if ret_days >= 60:
+        ret_within = "Days_60"
+    elif ret_days >= 30:
+        ret_within = "Days_30"
+    else:
+        ret_within = "Days_14"
+
+    if accepts_returns:
+        return_xml = (
+            "<ReturnPolicy>"
+            "<ReturnsAcceptedOption>ReturnsAccepted</ReturnsAcceptedOption>"
+            f"<ReturnsWithinOption>{ret_within}</ReturnsWithinOption>"
+            "<ShippingCostPaidByOption>Buyer</ShippingCostPaidByOption>"
+            "</ReturnPolicy>"
+        )
+    else:
+        return_xml = "<ReturnPolicy><ReturnsAcceptedOption>ReturnsNotAccepted</ReturnsAcceptedOption></ReturnPolicy>"
+
+    longest_side = max(boxed["length_in"], boxed["width_in"], boxed["height_in"])
+    if longest_side > 22 or boxed["weight_lbs"] > 15.0:
+        svc1, svc2 = "UPSGround", "FedExHomeDelivery"
+    else:
+        svc1, svc2 = "USPSPriority", "UPSGround"
+
+    pic_xml = ""
+    if image_urls:
+        pics = "".join(f"<PictureURL>{xml_escape(u)}</PictureURL>" for u in image_urls[:12])
+        pic_xml = f"<PictureDetails>{pics}</PictureDetails>"
+
+    brand_val = str(item.get("brand") or "Unbranded").strip()[:65] or "Unbranded"
+    model_val = str(item.get("model") or item["title"]).strip()[:65]
+    type_val = matched_cat["category_name"].split(">")[-1].strip()[:65] or "Musical Equipment"
+    specifics_xml = (
+        "<ItemSpecifics>"
+        f"<NameValueList><Name>Brand</Name><Value>{xml_escape(brand_val)}</Value></NameValueList>"
+        f"<NameValueList><Name>Model</Name><Value>{xml_escape(model_val)}</Value></NameValueList>"
+        f"<NameValueList><Name>Type</Name><Value>{xml_escape(type_val)}</Value></NameValueList>"
+        "</ItemSpecifics>"
+    )
+
+    xml_body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<AddFixedPriceItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">'
+        "<ErrorLanguage>en_US</ErrorLanguage>"
+        "<WarningLevel>High</WarningLevel>"
+        "<Item>"
+        f"<Title>{xml_escape(str(item['title'])[:80])}</Title>"
+        f"<Description>{xml_escape(str(item.get('description') or item['title']))}</Description>"
+        f"<PrimaryCategory><CategoryID>{xml_escape(str(matched_cat['category_id']))}</CategoryID></PrimaryCategory>"
+        f'<StartPrice currencyID="USD">{price:.2f}</StartPrice>'
+        f"<ConditionID>{cond_id}</ConditionID>"
+        f"<Country>{xml_escape(origin_country)}</Country>"
+        "<Currency>USD</Currency>"
+        f"<DispatchTimeMax>{dispatch_days}</DispatchTimeMax>"
+        "<ListingDuration>GTC</ListingDuration>"
+        "<ListingType>FixedPriceItem</ListingType>"
+        f"<PostalCode>{xml_escape(origin_zip)}</PostalCode>"
+        f"<Quantity>{avail_qty}</Quantity>"
+        f"<SKU>{xml_escape(str(item['sku'])[:50])}</SKU>"
+        "<Site>US</Site>"
+        f"{pic_xml}"
+        f"{specifics_xml}"
+        "<ShippingPackageDetails>"
+        "<MeasurementUnit>English</MeasurementUnit>"
+        f'<PackageDepth unit="inches">{boxed["height_in"]}</PackageDepth>'
+        f'<PackageLength unit="inches">{boxed["length_in"]}</PackageLength>'
+        f'<PackageWidth unit="inches">{boxed["width_in"]}</PackageWidth>'
+        f'<WeightMajor unit="lbs">{weight_major}</WeightMajor>'
+        f'<WeightMinor unit="oz">{weight_minor}</WeightMinor>'
+        "</ShippingPackageDetails>"
+        "<ShippingDetails>"
+        "<ShippingType>Calculated</ShippingType>"
+        f"<CalculatedShippingRate><OriginatingPostalCode>{xml_escape(origin_zip)}</OriginatingPostalCode></CalculatedShippingRate>"
+        "<ShippingServiceOptions>"
+        "<ShippingServicePriority>1</ShippingServicePriority>"
+        f"<ShippingService>{svc1}</ShippingService>"
+        "</ShippingServiceOptions>"
+        "<ShippingServiceOptions>"
+        "<ShippingServicePriority>2</ShippingServicePriority>"
+        f"<ShippingService>{svc2}</ShippingService>"
+        "</ShippingServiceOptions>"
+        "</ShippingDetails>"
+        f"{return_xml}"
+        "</Item>"
+        "</AddFixedPriceItemRequest>"
+    )
+
+    _, raw_xml = _http_request(
+        f"{base}/ws/api.dll",
+        method="POST",
+        headers={
+            "X-EBAY-API-SITEID": "0",
+            "X-EBAY-API-COMPATIBILITY-LEVEL": "1199",
+            "X-EBAY-API-CALL-NAME": "AddFixedPriceItem",
+            "X-EBAY-API-IAF-TOKEN": cred["access_token"],
+            "Content-Type": "text/xml; charset=utf-8",
+        },
+        body=xml_body.encode("utf-8"),
+        timeout=25.0,
+    )
+
+    ns = {"e": "urn:ebay:apis:eBLBaseComponents"}
+    try:
+        root = ET.fromstring(raw_xml)
+    except ET.ParseError as exc:
+        raise MarketplaceAuthError(f"Unexpected non-XML response from eBay Trading API: {raw_xml[:200]}") from exc
+
+    ack = (root.findtext("e:Ack", default="", namespaces=ns) or "").strip()
+    item_id_text = (root.findtext("e:ItemID", default="", namespaces=ns) or "").strip()
+    if ack in ("Success", "Warning") and item_id_text:
+        return item_id_text
+
+    err_msgs: List[str] = []
+    err_codes: List[str] = []
+    for err_el in root.findall("e:Errors", namespaces=ns):
+        sev = (err_el.findtext("e:SeverityCode", default="", namespaces=ns) or "").strip()
+        if sev == "Warning":
+            continue
+        code = (err_el.findtext("e:ErrorCode", default="", namespaces=ns) or "").strip()
+        long_msg = (err_el.findtext("e:LongMessage", default="", namespaces=ns) or "").strip()
+        short_msg = (err_el.findtext("e:ShortMessage", default="", namespaces=ns) or "").strip()
+        if code:
+            err_codes.append(code)
+        err_msgs.append(f"[{code}] {long_msg or short_msg}" if code else (long_msg or short_msg))
+
+    joined = "; ".join(m for m in err_msgs if m) or f"eBay Trading API returned Ack={ack or 'Failure'}"
+    if any(c in ("931", "932", "21916984") for c in err_codes) or "iaf token" in joined.lower() or "auth token" in joined.lower() or "scope" in joined.lower():
+        raise MarketplaceAuthError(
+            "Your eBay account does not have Business Policies enabled, so ToneVault uses eBay's Trading API to publish drafts. "
+            "Please click Channels -> eBay -> Sign in via eBay OAuth Browser once to grant the updated eBay Trading API scope "
+            f"(or opt into Business Policies at https://www.ebay.com/bp/manage). (eBay detail: {joined})"
+        )
+    raise MarketplaceAuthError(f"eBay AddFixedPriceItem failed: {joined}")
+
+
+def activate_ebay_draft(
+    item_id: str,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Publish an existing eBay draft live via Sell Inventory Offers (if Business Policies enabled) or Trading API AddFixedPriceItem."""
+    from pricing import resolve_all_marketplace_prices
+
+    conn = get_connection(db_path)
+    item_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not item_row:
+        raise ValueError(f"Item {item_id} not found")
+    item = row_to_dict(item_row)
+
+    # Hard gate: demo items can NEVER be published live
+    if is_demo_item(item_id=item_id, sku=item["sku"], db_path=db_path):
+        log_sync_event(
+            "demo_item_push_blocked",
+            f"Blocked live eBay draft publish for demo item {item['sku']}.",
+            item_id=item_id,
+            marketplace_id="ebay",
+            details={"reason": "is_demo", "action": "activate_ebay_draft"},
+            db_path=db_path,
+        )
+        raise PermissionError(
+            f"Demo item '{item['title']}' (is_demo=True) is strictly blocked from publishing to live marketplaces."
+        )
+
+    avail_qty = max(0, int(item["total_quantity"]) - int(item["reserved_quantity"]) - int(item["sold_quantity"]))
+    if avail_qty < 1:
+        raise ValueError(f"Item {item['sku']} has 0 available quantity and cannot be published live on eBay.")
+
+    lst = conn.execute(
+        "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (item_id,),
+    ).fetchone()
+    if not lst or _is_synthetic_local_id(lst["external_listing_id"], marketplace_id="ebay"):
+        raise ValueError(f"Item {item['sku']} does not have a remote eBay draft to publish.")
+
+    ext_id = str(lst["external_listing_id"])
+    if str(lst["status"] or "").lower() == "active":
+        return {
+            "activated": False,
+            "already_active": True,
+            "marketplace_id": "ebay",
+            "item_id": item_id,
+            "sku": item["sku"],
+            "external_listing_id": ext_id,
+            "listing_url": lst["listing_url"] or f"https://www.ebay.com/itm/{ext_id}",
+            "status": "active",
+        }
+    if str(lst["status"] or "").lower() != "draft":
+        raise ValueError(f"eBay listing {ext_id} for {item['sku']} is in status '{lst['status']}', not 'draft'.")
+
+    cred = _get_live_cred("ebay", db_path=db_path)
+    if not cred:
+        raise MarketplaceAuthError("Enable and authenticate eBay on the Channels tab before publishing drafts.")
+
+    use_sandbox = bool(cred.get("use_sandbox"))
+    base = "https://api.sandbox.ebay.com" if use_sandbox else "https://api.ebay.com"
+    resolved_prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
+    price = round(float(resolved_prices.get("ebay", item["base_price"])), 2)
+    image_urls = _ensure_item_image_urls(item, db_path=db_path)
+    settings = get_app_settings(db_path=db_path)
+    matched_cat = match_channel_category(
+        "ebay",
+        item.get("category", ""),
+        title=item.get("title", ""),
+        brand=item.get("brand", ""),
+        model=item.get("model", ""),
+    )
+
+    api_headers = {
+        "Authorization": f"Bearer {cred['access_token']}",
+        "Accept": "application/json",
+    }
+    policies = _get_ebay_business_policies(base, api_headers)
+    if policies:
+        publish_method = "sell_inventory_offer"
+        listing_id = _publish_ebay_via_sell_inventory_offer(
+            base=base,
+            cred=cred,
+            item=item,
+            avail_qty=avail_qty,
+            price=price,
+            matched_cat=matched_cat,
+            image_urls=image_urls,
+            policies=policies,
+            settings=settings,
+        )
+    else:
+        publish_method = "trading_add_fixed_price_item"
+        listing_id = _publish_ebay_via_trading_api(
+            base=base,
+            cred=cred,
+            item=item,
+            avail_qty=avail_qty,
+            price=price,
+            matched_cat=matched_cat,
+            image_urls=image_urls,
+            settings=settings,
+        )
+
+    live_url = (
+        f"https://www.sandbox.ebay.com/itm/{urllib.parse.quote(listing_id)}"
+        if use_sandbox
+        else f"https://www.ebay.com/itm/{urllib.parse.quote(listing_id)}"
+    )
+    conn.execute(
+        """
+        UPDATE item_marketplace_listings
+        SET external_listing_id = ?, status = 'active', listing_url = ?,
+            matched_category_id = ?, matched_category_name = ?, matched_category_confidence = ?,
+            last_synced_at = ?
+        WHERE id = ?
+        """,
+        (
+            listing_id,
+            live_url,
+            str(matched_cat["category_id"]),
+            str(matched_cat["category_name"]),
+            int(matched_cat["confidence"]),
+            time.time(),
+            lst["id"],
+        ),
+    )
+    log_sync_event(
+        "ebay_draft_published",
+        f"Published eBay draft live for {item['sku']} via {publish_method} (ItemID={listing_id}, {live_url})",
+        item_id=item_id,
+        marketplace_id="ebay",
+        details={
+            "external_listing_id": listing_id,
+            "listing_url": live_url,
+            "status": "active",
+            "publish_method": publish_method,
+            "matched_category": matched_cat,
+        },
+        db_path=db_path,
+    )
+    return {
+        "activated": True,
+        "already_active": False,
+        "marketplace_id": "ebay",
+        "item_id": item_id,
+        "sku": item["sku"],
+        "external_listing_id": listing_id,
+        "listing_url": live_url,
+        "status": "active",
+        "publish_method": publish_method,
+        "matched_category": matched_cat,
+    }
+
+
+def bulk_activate_ebay_drafts(
+    item_ids: List[str],
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Publish multiple selected eBay draft listings live, skipping items without unpublished eBay drafts."""
+    conn = get_connection(db_path)
+    results: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+    activated_count = 0
+    skipped_count = 0
+
+    for iid in item_ids:
+        if is_demo_item(item_id=iid, db_path=db_path):
+            try:
+                activate_ebay_draft(iid, db_path=db_path)
+            except Exception as exc:
+                errors.append({"item_id": iid, "error": str(exc)})
+            continue
+
+        lst = conn.execute(
+            "SELECT external_listing_id, status FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'ebay'",
+            (iid,),
+        ).fetchone()
+        if (
+            not lst
+            or _is_synthetic_local_id(lst["external_listing_id"], marketplace_id="ebay")
+            or str(lst["status"] or "").lower() != "draft"
+        ):
+            skipped_count += 1
+            continue
+
+        try:
+            res = activate_ebay_draft(iid, db_path=db_path)
+            results.append(res)
+            if res.get("activated"):
+                activated_count += 1
+            else:
+                skipped_count += 1
+        except Exception as exc:
+            errors.append({"item_id": iid, "error": str(exc)})
+
+    return {
+        "marketplace_id": "ebay",
+        "activated_count": activated_count,
+        "skipped_count": skipped_count,
+        "error_count": len(errors),
+        "results": results,
+        "errors": errors,
+    }
+
 
 
 

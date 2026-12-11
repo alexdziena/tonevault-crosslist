@@ -37,7 +37,12 @@ _DEFAULT_TOKEN_TTL_SECONDS: Dict[str, int] = {
     "ebay": 7200,  # eBay OAuth user access tokens expire after 2 hours; refresh tokens last ~18m
     "depop": 3600,  # Depop OAuth access tokens expire after 1 hour; refresh tokens rotate (1y)
 }
+_EBAY_OAUTH_SCOPES_BASE = (
+    "https://api.ebay.com/oauth/api_scope/sell.inventory "
+    "https://api.ebay.com/oauth/api_scope/sell.account.readonly"
+)
 _EBAY_OAUTH_SCOPES = (
+    "https://api.ebay.com/oauth/api_scope "
     "https://api.ebay.com/oauth/api_scope/sell.inventory "
     "https://api.ebay.com/oauth/api_scope/sell.account.readonly"
 )
@@ -722,7 +727,7 @@ def build_oauth_authorize_url(
                 "client_id": stored_client_id,
                 "redirect_uri": redirect_uri,  # eBay RuName
                 "response_type": "code",
-                "scope": "https://api.ebay.com/oauth/api_scope/sell.inventory https://api.ebay.com/oauth/api_scope/sell.account.readonly",
+                "scope": _EBAY_OAUTH_SCOPES,
                 "state": state_tok,
             },
             quote_via=urllib.parse.quote,
@@ -970,23 +975,33 @@ def refresh_marketplace_token(
                 return cred
             host = "api.sandbox.ebay.com" if use_sandbox else "api.ebay.com"
             basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
-            body = urllib.parse.urlencode(
-                {
-                    "grant_type": "refresh_token",
-                    "refresh_token": refresh_tok,
-                    "scope": _EBAY_OAUTH_SCOPES,
-                }
-            ).encode()
-            _, raw = _http_request(
-                f"https://{host}/identity/v1/oauth2/token",
-                method="POST",
-                headers={
-                    "Authorization": f"Basic {basic}",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "Accept": "application/json",
-                },
-                body=body,
-            )
+            def _refresh_ebay(scope_str: str) -> str:
+                req_body = urllib.parse.urlencode(
+                    {
+                        "grant_type": "refresh_token",
+                        "refresh_token": refresh_tok,
+                        "scope": scope_str,
+                    }
+                ).encode()
+                _, resp_raw = _http_request(
+                    f"https://{host}/identity/v1/oauth2/token",
+                    method="POST",
+                    headers={
+                        "Authorization": f"Basic {basic}",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Accept": "application/json",
+                    },
+                    body=req_body,
+                )
+                return resp_raw
+
+            try:
+                raw = _refresh_ebay(_EBAY_OAUTH_SCOPES)
+            except MarketplaceAuthError as exc:
+                if "invalid_scope" in str(exc).lower():
+                    raw = _refresh_ebay(_EBAY_OAUTH_SCOPES_BASE)
+                else:
+                    raise
             tok = json.loads(raw)
             new_access = str(tok.get("access_token") or "").strip()
             if tok.get("refresh_token"):

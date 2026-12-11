@@ -439,3 +439,89 @@ def test_e2e_etsy_draft_publish_row_and_bulk_button(ui_page: Page, isolated_env)
         expect(bulk_btn.locator("button")).to_be_disabled()
         expect(bulk_btn).to_contain_text("Publish Etsy Drafts (0)")
 
+
+def test_e2e_ebay_draft_publish_row_and_bulk_button(ui_page: Page, isolated_env) -> None:
+    """Verify per-row Publish Draft on eBay draft rows and bulk Publish eBay Drafts enablement and execution."""
+    import io
+    import urllib.error
+    from unittest.mock import patch
+
+    from app import create_item_record
+    from db import get_connection
+    from marketplaces import toggle_marketplace
+    from test_unit_core import MockHttpResponse
+
+    db_path, _ = isolated_env
+    toggle_marketplace("ebay", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, account_label, verified_at
+        ) VALUES ('ebay', 'oauth', 'ebay-tok', 'eBaySeller', ?)
+        """,
+        (time.time(),),
+    )
+    it_e1 = create_item_record(
+        {"sku": "REV-EB-UI1", "title": "Joyo R-11 Pedal", "category": "Effects Pedals", "base_price": 45.0, "total_quantity": 1},
+        db_path=db_path,
+    )
+    it_e2 = create_item_record(
+        {"sku": "REV-EB-UI2", "title": "Yamaha CS2X Synth", "category": "Synths & Keyboards", "base_price": 235.0, "total_quantity": 1},
+        db_path=db_path,
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-EB-UI1', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it_e1["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-EB-UI2', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it_e2["id"],),
+    )
+    conn.commit()
+
+    page = ui_page
+    page.reload(wait_until="networkidle")
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#panel-inventory")).to_be_visible()
+
+    expect(page.locator(".btn-activate-ebay-draft")).to_have_count(2)
+    bulk_btn = page.locator("#btn-bulk-activate-ebay-drafts")
+    expect(bulk_btn).to_be_visible()
+    expect(bulk_btn.locator("button")).to_be_disabled()
+    expect(bulk_btn).to_contain_text("Publish eBay Drafts (0)")
+
+    page.locator(f"md-checkbox.sku-select-cb[data-item-id='{it_e2['id']}']").click()
+    expect(bulk_btn.locator("button")).to_be_enabled()
+    expect(bulk_btn).to_contain_text("Publish eBay Drafts (1)")
+
+    seq = {"n": 0}
+
+    def fake_ebay_http(req, timeout=15.0, **kwargs):
+        if "fulfillment_policy" in req.full_url:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"errors":[{"errorId":20403,"longMessage":"User is not eligible for Business Policy."}]}'),
+            )
+        seq["n"] += 1
+        lid = f"335700000{seq['n']}"
+        return MockHttpResponse(
+            200,
+            f"<AddFixedPriceItemResponse xmlns='urn:ebay:apis:eBLBaseComponents'><Ack>Success</Ack><ItemID>{lid}</ItemID></AddFixedPriceItemResponse>",
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_ebay_http):
+        page.locator(f".btn-activate-ebay-draft[data-item='{it_e1['id']}']").click()
+        expect(page.locator("#snackbar")).to_contain_text("Published eBay draft live (Item ID: 3357000001)")
+        expect(page.locator(".btn-activate-ebay-draft")).to_have_count(1)
+
+        bulk_btn.click()
+        expect(page.locator("#snackbar")).to_contain_text("Published 1 eBay draft(s) live")
+        expect(page.locator(".btn-activate-ebay-draft")).to_have_count(0)
+        expect(bulk_btn.locator("button")).to_be_disabled()
+        expect(bulk_btn).to_contain_text("Publish eBay Drafts (0)")
+
+

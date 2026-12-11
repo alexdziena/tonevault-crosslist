@@ -1983,6 +1983,192 @@ def test_ebay_publish_retries_transient_500_25001_and_recognizes_reverb_sku_as_l
     assert len(bad_calls) == 1
 
 
+def test_activate_ebay_draft_business_policies_and_trading_fallback_and_demo_gate(isolated_env) -> None:
+    """Verify eBay draft activation supports Sell Inventory Offers, automatic Trading API fallback on 20403, demo gate, and refresh scope fallback."""
+    import io
+    import urllib.error
+
+    from app import create_item_record
+    from db import update_app_settings
+    from live_sync import activate_ebay_draft, bulk_activate_ebay_drafts
+    from marketplace_auth import refresh_marketplace_token
+    from marketplaces import toggle_marketplace
+
+    db_path, _ = isolated_env
+    toggle_marketplace("ebay", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    update_app_settings({"origin_zip": "11218", "max_processing_days": 2, "return_deadline_days": 30}, db_path=db_path)
+
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, refresh_token, api_key, api_secret,
+            account_label, verified_at, token_expires_at
+        ) VALUES ('ebay', 'oauth', 'ebay-tok', 'ebay-ref', 'cid', 'csec', 'eBaySeller', ?, ?)
+        """,
+        (time.time(), time.time() + 3600),
+    )
+
+    it1 = create_item_record(
+        {
+            "sku": "REV-105274144",
+            "title": "Joyo R-11 Baatsin Overdrive",
+            "brand": "Joyo",
+            "model": "R-11 Baatsin",
+            "category": "Effects Pedals",
+            "condition": "Excellent",
+            "base_price": 25.0,
+            "total_quantity": 1,
+            "weight_lbs": 1.25,
+            "length_in": 5.0,
+            "width_in": 3.0,
+            "height_in": 2.0,
+            "image_urls": ["https://images.reverb.com/joyo.jpg"],
+        },
+        db_path=db_path,
+    )
+    it2 = create_item_record(
+        {
+            "sku": "REV-76111042",
+            "title": "Yamaha CS2X Control Synthesizer",
+            "brand": "Yamaha",
+            "model": "CS2X",
+            "category": "Synths & Keyboards",
+            "condition": "Good",
+            "base_price": 235.0,
+            "total_quantity": 1,
+            "weight_lbs": 14.5,
+            "length_in": 40.0,
+            "width_in": 15.0,
+            "height_in": 6.0,
+            "image_urls": ["https://images.reverb.com/cs2x.jpg"],
+        },
+        db_path=db_path,
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-105274144', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it1["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-76111042', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it2["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-DEMO-99', status = 'draft' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'ebay'"
+    )
+    conn.commit()
+
+    # 1. Path 1: Business Policies enabled -> Sell Inventory location + offer + publish
+    inv_calls = []
+
+    def fake_bp_enabled(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        method = req.get_method()
+        body_s = req.data.decode("utf-8") if req.data else ""
+        inv_calls.append((method, url, body_s))
+        if "fulfillment_policy" in url:
+            return MockHttpResponse(200, {"fulfillmentPolicies": [{"fulfillmentPolicyId": "FP-1", "name": "Calc"}]})
+        if "payment_policy" in url:
+            return MockHttpResponse(200, {"paymentPolicies": [{"paymentPolicyId": "PP-1", "name": "Pay"}]})
+        if "return_policy" in url:
+            return MockHttpResponse(200, {"returnPolicies": [{"returnPolicyId": "RP-1", "name": "Ret30"}]})
+        if "/inventory_item/" in url and method == "PUT":
+            return MockHttpResponse(204, {})
+        if "/location?limit=10" in url:
+            return MockHttpResponse(200, {"locations": []})
+        if "/location/tonevault-us-11218" in url and method == "POST":
+            return MockHttpResponse(204, {})
+        if "/offer?sku=" in url and method == "GET":
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b'{"errors":[{"errorId":25713}]}'))
+        if url.endswith("/sell/inventory/v1/offer") and method == "POST":
+            return MockHttpResponse(201, {"offerId": "OFF-555"})
+        if url.endswith("/sell/inventory/v1/offer/OFF-555/publish") and method == "POST":
+            return MockHttpResponse(200, {"listingId": "335900112233"})
+        raise AssertionError(f"Unexpected eBay BP call: {method} {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_bp_enabled):
+        r1 = activate_ebay_draft(it1["id"], db_path=db_path)
+
+    assert r1["activated"] is True
+    assert r1["publish_method"] == "sell_inventory_offer"
+    assert r1["external_listing_id"] == "335900112233"
+    assert r1["listing_url"] == "https://www.ebay.com/itm/335900112233"
+    assert any("/location/tonevault-us-11218" in u for _, u, _ in inv_calls)
+    offer_post = next(b for m, u, b in inv_calls if m == "POST" and u.endswith("/sell/inventory/v1/offer"))
+    assert '"categoryId": "41412"' in offer_post and '"fulfillmentPolicyId": "FP-1"' in offer_post
+
+    # Already-active no-op
+    with patch("urllib.request.urlopen", side_effect=AssertionError("Should not call HTTP when already active")):
+        r1_again = activate_ebay_draft(it1["id"], db_path=db_path)
+    assert r1_again["activated"] is False and r1_again["already_active"] is True
+
+    # Demo item strictly blocked
+    with pytest.raises(PermissionError):
+        activate_ebay_draft("item-fender-strat-62", db_path=db_path)
+
+    # 2. Path 2: Account not eligible for Business Policy (20403) -> automatic Trading API AddFixedPriceItem fallback
+    trading_xmls = []
+
+    def fake_bp_20403_trading(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        if "fulfillment_policy" in url:
+            raise urllib.error.HTTPError(
+                url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"errors":[{"errorId":20403,"longMessage":"User is not eligible for Business Policy."}]}'),
+            )
+        if "/ws/api.dll" in url:
+            xml_s = req.data.decode("utf-8")
+            trading_xmls.append(xml_s)
+            return MockHttpResponse(
+                200,
+                "<AddFixedPriceItemResponse xmlns='urn:ebay:apis:eBLBaseComponents'><Ack>Success</Ack><ItemID>335900998877</ItemID></AddFixedPriceItemResponse>",
+            )
+        raise AssertionError(f"Unexpected Trading fallback call: {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_bp_20403_trading):
+        bulk = bulk_activate_ebay_drafts([it1["id"], it2["id"], "item-fender-strat-62"], db_path=db_path)
+
+    assert bulk["activated_count"] == 1
+    assert bulk["skipped_count"] == 1
+    assert bulk["error_count"] == 1
+    assert len(trading_xmls) == 1
+    assert "<CategoryID>38071</CategoryID>" in trading_xmls[0]
+    assert "<PostalCode>11218</PostalCode>" in trading_xmls[0]
+    assert "<PackageLength unit=\"inches\">44</PackageLength>" in trading_xmls[0]
+    assert "<WeightMajor unit=\"lbs\">16</WeightMajor>" in trading_xmls[0]
+    assert "<WeightMinor unit=\"oz\">8</WeightMinor>" in trading_xmls[0]
+    assert "<ShippingService>UPSGround</ShippingService>" in trading_xmls[0]
+
+    lst2 = conn.execute(
+        "SELECT external_listing_id, status, listing_url FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it2["id"],),
+    ).fetchone()
+    assert lst2["external_listing_id"] == "335900998877"
+    assert lst2["status"] == "active"
+    assert lst2["listing_url"] == "https://www.ebay.com/itm/335900998877"
+
+    # 3. Verify backward-compatible eBay refresh_token fallback when stored token predates base api_scope
+    conn.execute("UPDATE marketplace_credentials SET token_expires_at = ? WHERE marketplace_id = 'ebay'", (time.time() - 10,))
+    conn.commit()
+    ref_bodies = []
+
+    def fake_refresh_fallback(req, timeout=15.0, **kwargs):
+        b = req.data.decode("utf-8")
+        ref_bodies.append(b)
+        if len(ref_bodies) == 1:
+            raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"error":"invalid_scope"}'))
+        return MockHttpResponse(200, {"access_token": "refreshed-legacy-tok", "expires_in": 7200})
+
+    with patch("urllib.request.urlopen", side_effect=fake_refresh_fallback):
+        refreshed = refresh_marketplace_token("ebay", db_path=db_path)
+    assert refreshed is not None and refreshed["access_token"] == "refreshed-legacy-tok"
+    assert len(ref_bodies) == 2
+
+
+
 
 
 

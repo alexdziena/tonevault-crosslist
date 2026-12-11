@@ -34,7 +34,9 @@ from inventory_ops import (
     preview_marketplace_import,
 )
 from live_sync import (
+    activate_ebay_draft,
     activate_etsy_draft,
+    bulk_activate_ebay_drafts,
     bulk_activate_etsy_drafts,
     bulk_publish_items_to_marketplace,
     list_etsy_shipping_profiles,
@@ -885,6 +887,10 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 res = bulk_activate_etsy_drafts(item_ids=body.get("item_ids", []))
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
 
+            if path == "/api/inventory/activate-ebay-drafts":
+                res = bulk_activate_ebay_drafts(item_ids=body.get("item_ids", []))
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
             m = re.fullmatch(r"/api/items/([^/]+)/publish/([^/]+)", path)
             if m:
                 res = publish_item_to_marketplace(
@@ -897,6 +903,11 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/items/([^/]+)/activate/etsy", path)
             if m:
                 res = activate_etsy_draft(item_id=m.group(1))
+                return self._send_json(HTTPStatus.OK, {"result": res, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/items/([^/]+)/activate/ebay", path)
+            if m:
+                res = activate_ebay_draft(item_id=m.group(1))
                 return self._send_json(HTTPStatus.OK, {"result": res, "state": build_dashboard_state()})
 
             m = re.fullmatch(r"/api/items/([^/]+)/sync-live(?:/([^/]+))?", path)

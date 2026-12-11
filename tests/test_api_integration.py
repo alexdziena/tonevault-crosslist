@@ -703,6 +703,101 @@ def test_ebay_marketplace_account_deletion_webhook_and_cf_bypass_api(
     assert all(custom_tok not in ev["summary"] for ev in st["sync_events"])
 
 
+def test_ebay_draft_activation_single_and_bulk_api(
+    api_client: requests.Session,
+    live_server_url: str,
+    isolated_env,
+) -> None:
+    """Verify POST /api/items/<id>/activate/ebay and POST /api/inventory/activate-ebay-drafts."""
+    import io
+    import time
+    import urllib.error
+    from unittest.mock import patch
+
+    from db import get_connection
+    from test_unit_core import MockHttpResponse
+
+    db_path, _ = isolated_env
+    _enable_channel(api_client, live_server_url, "ebay")
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, account_label, verified_at
+        ) VALUES ('ebay', 'oauth', 'ebay-tok', 'eBaySeller', ?)
+        """,
+        (time.time(),),
+    )
+    conn.commit()
+
+    c1 = api_client.post(
+        f"{live_server_url}/api/items",
+        json={"sku": "REV-EB-ACT1", "title": "Joyo R-11 Pedal", "category": "Effects Pedals", "base_price": 45.0, "total_quantity": 1},
+    ).json()["item"]
+    c2 = api_client.post(
+        f"{live_server_url}/api/items",
+        json={"sku": "REV-EB-ACT2", "title": "Yamaha CS2X Synth", "category": "Synths & Keyboards", "base_price": 235.0, "total_quantity": 1},
+    ).json()["item"]
+
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-EB-ACT1', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (c1["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-EB-ACT2', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (c2["id"],),
+    )
+    conn.commit()
+
+    seq = {"n": 0}
+
+    def fake_ebay_trading(req, timeout=15.0, **kwargs):
+        if "fulfillment_policy" in req.full_url:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"errors":[{"errorId":20403,"longMessage":"User is not eligible for Business Policy."}]}'),
+            )
+        if "/ws/api.dll" in req.full_url:
+            seq["n"] += 1
+            lid = f"335800000{seq['n']}"
+            return MockHttpResponse(
+                200,
+                f"<AddFixedPriceItemResponse xmlns='urn:ebay:apis:eBLBaseComponents'><Ack>Success</Ack><ItemID>{lid}</ItemID></AddFixedPriceItemResponse>",
+            )
+        raise AssertionError(f"Unexpected eBay URL: {req.full_url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_ebay_trading):
+        r_single = api_client.post(f"{live_server_url}/api/items/{c1['id']}/activate/ebay", json={})
+        assert r_single.status_code == 200
+        assert r_single.json()["result"]["activated"] is True
+        assert r_single.json()["result"]["external_listing_id"] == "3358000001"
+        assert r_single.json()["result"]["listing_url"] == "https://www.ebay.com/itm/3358000001"
+
+        r_demo = api_client.post(f"{live_server_url}/api/items/item-fender-strat-62/activate/ebay", json={})
+        assert r_demo.status_code == 428
+
+        r_bulk = api_client.post(
+            f"{live_server_url}/api/inventory/activate-ebay-drafts",
+            json={"item_ids": [c1["id"], c2["id"]]},
+        )
+        assert r_bulk.status_code == 200
+        assert r_bulk.json()["activated_count"] == 1
+        assert r_bulk.json()["skipped_count"] == 1
+        ch2 = next(
+            ch
+            for it in r_bulk.json()["state"]["items"]
+            if it["id"] == c2["id"]
+            for ch in it["channels"]
+            if ch["marketplace_id"] == "ebay"
+        )
+        assert ch2["status"] == "active"
+        assert ch2["listing_url"] == "https://www.ebay.com/itm/3358000002"
+
+
+
 
 
 

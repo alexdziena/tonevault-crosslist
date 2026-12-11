@@ -1447,22 +1447,44 @@ def sync_etsy_shipping_and_policies(
                     )
                     updated_parts.append(f"destination:{dest_id}")
 
-    # 2. Update Processing Profile (readiness state)
+    # 2. Update Processing Profile (readiness state) — reuse gracefully if Etsy returns 409 (already matches an existing definition)
     if rs_id:
-        _http_request(
-            f"https://openapi.etsy.com/v3/application/shops/{q_shop}/readiness-state-definitions/{urllib.parse.quote(rs_id)}",
-            method="PUT",
-            headers=form_headers,
-            body=urllib.parse.urlencode(
-                {
-                    "readiness_state": "ready_to_ship",
-                    "min_processing_time": min_proc,
-                    "max_processing_time": max_proc,
-                    "processing_time_unit": "days",
-                }
-            ).encode("utf-8"),
-        )
-        updated_parts.append(f"readiness_state:{rs_id}")
+        try:
+            _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{q_shop}/readiness-state-definitions/{urllib.parse.quote(rs_id)}",
+                method="PUT",
+                headers=form_headers,
+                body=urllib.parse.urlencode(
+                    {
+                        "readiness_state": "ready_to_ship",
+                        "min_processing_time": min_proc,
+                        "max_processing_time": max_proc,
+                        "processing_time_unit": "days",
+                    }
+                ).encode("utf-8"),
+            )
+            updated_parts.append(f"readiness_state:{rs_id}")
+        except Exception as exc:
+            msg = str(exc)
+            if "409" in msg or "existing readiness state" in msg.lower():
+                try:
+                    _, rs_list_raw = _http_request(
+                        f"https://openapi.etsy.com/v3/application/shops/{q_shop}/readiness-state-definitions",
+                        headers=base_headers,
+                    )
+                    for rdef in json.loads(rs_list_raw).get("results") or []:
+                        if (
+                            str(rdef.get("readiness_state") or "").lower() == "ready_to_ship"
+                            and int(rdef.get("min_processing_days") or 0) == int(min_proc)
+                            and int(rdef.get("max_processing_days") or 0) == int(max_proc)
+                        ):
+                            rs_id = str(rdef.get("readiness_state_id") or rs_id)
+                            break
+                except Exception:
+                    pass
+                updated_parts.append(f"readiness_state_unchanged:{rs_id}")
+            else:
+                raise
 
     # 3. Update Return Policy
     if rp_id:

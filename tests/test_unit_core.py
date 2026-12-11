@@ -1442,6 +1442,9 @@ def test_app_settings_persistence_existing_items_and_etsy_profile_sync(isolated_
 
 
 def test_etsy_calculated_shipping_profile_selection_preservation_and_reassignment(isolated_env) -> None:
+    import io
+    import urllib.error
+
     from app import create_item_record
     from db import get_connection, update_app_settings
     from live_sync import list_etsy_shipping_profiles, sync_etsy_shipping_and_policies
@@ -1504,9 +1507,27 @@ def test_etsy_calculated_shipping_profile_selection_preservation_and_reassignmen
         if "/shipping-profiles/" in url and method == "PUT":
             raise AssertionError("Calculated shipping profile must NEVER be overwritten with PUT!")
         if url.endswith("/readiness-state-definitions") and method == "GET":
-            return MockHttpResponse(200, {"results": [{"readiness_state_id": 88801}]})
+            return MockHttpResponse(
+                200,
+                {
+                    "results": [
+                        {
+                            "readiness_state_id": 88801,
+                            "readiness_state": "ready_to_ship",
+                            "min_processing_days": 1,
+                            "max_processing_days": 3,
+                        }
+                    ]
+                },
+            )
         if "/readiness-state-definitions/88801" in url and method == "PUT":
-            return MockHttpResponse(200, {"readiness_state_id": 88801})
+            raise urllib.error.HTTPError(
+                url,
+                409,
+                "Conflict",
+                {},
+                io.BytesIO(b'{"error":"There is an existing readiness state definition with the same values"}'),
+            )
         if url.endswith("/policies/return") and method == "GET":
             return MockHttpResponse(200, {"results": [{"return_policy_id": 44401}]})
         if "/policies/return/44401" in url and method == "PUT":

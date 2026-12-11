@@ -1719,6 +1719,109 @@ document.getElementById('btn-auth-close').addEventListener('click', () => docume
 document.getElementById('btn-sku-del-cancel').addEventListener('click', () => document.getElementById('sku-delete-dialog').close());
 document.getElementById('btn-bulk-edit-cancel').addEventListener('click', () => document.getElementById('bulk-edit-dialog').close());
 document.getElementById('btn-intense-del-cancel').addEventListener('click', () => document.getElementById('intense-delete-dialog').close());
+document.getElementById('item-form')?.addEventListener('submit', (e) => e.preventDefault());
+
+// Guard Material Web <md-dialog> against closing when drag-selecting text across a field/dialog edge
+// or accidentally clicking the backdrop scrim on form/confirmation dialogs.
+(function hardenMaterialDialogs() {
+  let pointerDownInDialog = false;
+  let pointerDownX = 0;
+  let pointerDownY = 0;
+  let wasPointerDrag = false;
+  let recentEscapeAt = 0;
+  let inClickDispatch = false;
+
+  const isInsideDialogContainer = (dialog, clientX, clientY, eventPath) => {
+    const container = dialog?.shadowRoot?.querySelector('.container');
+    if (container) {
+      if (Array.isArray(eventPath) && eventPath.includes(container)) return true;
+      const r = container.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        return clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom;
+      }
+    }
+    return false;
+  };
+
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key === 'Escape') recentEscapeAt = Date.now();
+    },
+    true
+  );
+
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      pointerDownX = e.clientX;
+      pointerDownY = e.clientY;
+      wasPointerDrag = false;
+      const openDialog = document.querySelector('md-dialog[open]');
+      pointerDownInDialog = openDialog
+        ? isInsideDialogContainer(openDialog, e.clientX, e.clientY, e.composedPath?.() || [])
+        : false;
+    },
+    true
+  );
+
+  document.addEventListener(
+    'pointermove',
+    (e) => {
+      if (e.buttons > 0) {
+        if (Math.abs(e.clientX - pointerDownX) > 3 || Math.abs(e.clientY - pointerDownY) > 3) {
+          wasPointerDrag = true;
+        }
+      }
+    },
+    true
+  );
+
+  document.addEventListener(
+    'pointerup',
+    (e) => {
+      if (Math.abs(e.clientX - pointerDownX) > 3 || Math.abs(e.clientY - pointerDownY) > 3) {
+        wasPointerDrag = true;
+      }
+    },
+    true
+  );
+
+  document.addEventListener(
+    'click',
+    () => {
+      inClickDispatch = true;
+      queueMicrotask(() => {
+        inClickDispatch = false;
+      });
+    },
+    true
+  );
+
+  const FORM_DIALOG_IDS = new Set([
+    'item-dialog',
+    'pricing-dialog',
+    'ext-edit-dialog',
+    'checkout-dialog',
+    'auth-dialog',
+    'import-dialog',
+    'bulk-edit-dialog',
+    'engagement-dialog',
+    'fee-disclosure-dialog',
+    'sku-delete-dialog',
+    'intense-delete-dialog',
+  ]);
+
+  document.querySelectorAll('md-dialog').forEach((dlg) => {
+    dlg.addEventListener('cancel', (e) => {
+      const isEscape = Date.now() - recentEscapeAt < 150 && !inClickDispatch;
+      if (isEscape) return;
+      if (pointerDownInDialog || wasPointerDrag || FORM_DIALOG_IDS.has(dlg.id)) {
+        e.preventDefault();
+      }
+    });
+  });
+})();
 
 async function exportMarketplaceListings(mpId, fmt = 'csv') {
   try {

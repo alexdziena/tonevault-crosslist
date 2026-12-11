@@ -81,8 +81,31 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     expect(page.locator("#item-dialog")).not_to_be_visible()
     expect(page.locator("#panel-inventory .item-card")).to_have_count(5)
 
-    # Newly created local items have NOT been published remotely -> show Not Published (Local Draft) and 0 fake Live Listing links
+    # Regression: entering text in one field then drag-selecting text in another (even past dialog edges) must NOT close Edit Attributes
     first_card = page.locator("#panel-inventory .item-card").first
+    first_card.locator(".btn-edit-item").click()
+    expect(page.locator("#item-dialog")).to_be_visible()
+    _fill_md(page, "f-weight", "2.5")
+    len_box = page.locator("#f-length input").bounding_box()
+    wt_box = page.locator("#f-weight input").bounding_box()
+    assert len_box and wt_box
+    # Drag right in Item Length past the right edge of the dialog
+    page.mouse.move(len_box["x"] + 8, len_box["y"] + len_box["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(len_box["x"] + len_box["width"] + 90, len_box["y"] + len_box["height"] / 2, steps=8)
+    page.mouse.up()
+    expect(page.locator("#item-dialog")).to_be_visible()
+    # Drag left in Item Weight past the left edge of the dialog
+    page.mouse.move(wt_box["x"] + 40, wt_box["y"] + wt_box["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(wt_box["x"] - 90, wt_box["y"] + wt_box["height"] / 2, steps=8)
+    page.mouse.up()
+    expect(page.locator("#item-dialog")).to_be_visible()
+    assert page.locator("#f-weight input").input_value() == "2.5"
+    page.locator("#btn-item-cancel").click()
+    expect(page.locator("#item-dialog")).not_to_be_visible()
+
+    # Newly created local items have NOT been published remotely -> show Not Published (Local Draft) and 0 fake Live Listing links
     expect(first_card.locator("a.listing-link")).to_have_count(0)
     expect(first_card).to_contain_text("Not Published (Local Draft)")
     expect(page.locator("#btn-export-sweetwater-csv")).to_have_count(0)

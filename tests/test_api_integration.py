@@ -612,6 +612,98 @@ def test_etsy_draft_activation_single_and_bulk_api(api_client: requests.Session,
         assert ch2["listing_url"] == "https://www.etsy.com/listing/46370002"
 
 
+def test_ebay_marketplace_account_deletion_webhook_and_cf_bypass_api(
+    api_client: requests.Session,
+    live_server_url: str,
+    monkeypatch,
+) -> None:
+    """Verify eBay account deletion GET SHA-256 challenge, POST redaction, token rules, and CF Access bypass."""
+    import hashlib
+    import re
+
+    # 1. Settings auto-generates a compliant 32-80 char [A-Za-z0-9_-] token
+    s0 = api_client.get(f"{live_server_url}/api/settings").json()["settings"]
+    tok = s0["ebay_verification_token"]
+    assert re.fullmatch(r"[A-Za-z0-9_-]{32,80}", tok)
+
+    # Invalid tokens rejected with 400
+    bad_short = api_client.put(f"{live_server_url}/api/settings", json={"ebay_verification_token": "too_short"})
+    assert bad_short.status_code == 400
+    bad_chars = api_client.put(f"{live_server_url}/api/settings", json={"ebay_verification_token": "a" * 35 + "!@#"})
+    assert bad_chars.status_code == 400
+
+    # Save a known custom token
+    custom_tok = "ToneVault_eBay_Verify_Token_2026_Production_99"
+    upd = api_client.put(f"{live_server_url}/api/settings", json={"ebay_verification_token": custom_tok})
+    assert upd.status_code == 200
+    assert upd.json()["settings"]["ebay_verification_token"] == custom_tok
+
+    # Create an eBay order so we can verify POST deletion redacts buyer PII
+    _enable_channel(api_client, live_server_url, "ebay")
+    ord_resp = api_client.post(
+        f"{live_server_url}/api/orders",
+        json={
+            "item_id": "item-strymon-bigsky",
+            "marketplace_id": "ebay",
+            "buyer_name": "ebay_user_to_delete",
+            "buyer_email": "delete.me@example.com",
+            "ship_street": "123 Private Ln",
+            "ship_city": "Brooklyn",
+            "ship_state": "NY",
+            "ship_zip": "11218",
+        },
+    )
+    assert ord_resp.status_code == 201
+
+    # 2. Enforce REQUIRE_CF_ACCESS_EMAIL & PUBLIC_BASE_URL (production config)
+    monkeypatch.setenv("REQUIRE_CF_ACCESS_EMAIL", "owner@example.com")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://tonevault.alexdziena.com")
+
+    # Normal endpoints stay blocked (403)
+    assert api_client.get(f"{live_server_url}/api/state").status_code == 403
+
+    # Missing challenge_code -> 400
+    assert api_client.get(f"{live_server_url}/api/webhooks/ebay/account-deletion").status_code == 400
+
+    # Valid GET challenge -> exact SHA-256(challenge_code + verification_token + endpoint)
+    challenge = "eBay_Challenge_Code_ABC123"
+    endpoint = "https://tonevault.alexdziena.com/api/webhooks/ebay/account-deletion"
+    expected_hash = hashlib.sha256(f"{challenge}{custom_tok}{endpoint}".encode("utf-8")).hexdigest()
+
+    ch_resp = api_client.get(f"{live_server_url}/api/webhooks/ebay/account-deletion?challenge_code={challenge}")
+    assert ch_resp.status_code == 200
+    assert "application/json" in ch_resp.headers.get("Content-Type", "")
+    assert not ch_resp.content.startswith(b"\xef\xbb\xbf")  # Must not contain UTF-8 BOM
+    assert ch_resp.json() == {"challengeResponse": expected_hash}
+
+    # 3. POST account deletion notification succeeds without CF headers and redacts matching eBay buyer PII
+    post_resp = api_client.post(
+        f"{live_server_url}/api/webhooks/ebay/account-deletion",
+        json={
+            "metadata": {"topic": "MARKETPLACE_ACCOUNT_DELETION", "schemaVersion": "1.0"},
+            "notification": {
+                "notificationId": "notif-ebay-001",
+                "data": {"username": "ebay_user_to_delete", "userId": "u-999", "eiasToken": "eias-1"},
+            },
+        },
+    )
+    assert post_resp.status_code == 200
+    assert post_resp.json()["status"] == "acknowledged"
+    assert post_resp.json()["redacted_orders"] == 1
+
+    # Verify PII was scrubbed from orders and never written to sync_events
+    monkeypatch.delenv("REQUIRE_CF_ACCESS_EMAIL", raising=False)
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    st = api_client.get(f"{live_server_url}/api/state").json()
+    ebay_ord = next(o for o in st["orders"] if o["marketplace_id"] == "ebay")
+    assert ebay_ord["buyer_name"] == "[REDACTED]"
+    assert ebay_ord["buyer_email"] == "redacted@deleted.local"
+    assert ebay_ord["ship_street"] == "[REDACTED]"
+    assert all("ebay_user_to_delete" not in ev["summary"] for ev in st["sync_events"])
+    assert all(custom_tok not in ev["summary"] for ev in st["sync_events"])
+
+
+
 
 
 

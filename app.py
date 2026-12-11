@@ -517,7 +517,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
         return json.loads(raw.decode("utf-8"))
 
     def _enforce_access_gate(self, path: str) -> bool:
-        if path == "/healthz":
+        if path in ("/healthz", "/api/webhooks/ebay/account-deletion"):
             return True
         if not _check_cf_access_authorized(self.headers):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cloudflare Access authentication required."})
@@ -537,6 +537,28 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 conn = get_connection()
                 conn.execute("SELECT 1").fetchone()
                 return self._send_json(HTTPStatus.OK, {"status": "ok"})
+
+            if path == "/api/webhooks/ebay/account-deletion":
+                challenge_code = qs.get("challenge_code", [""])[0].strip()
+                if not challenge_code:
+                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing challenge_code parameter."})
+                verification_token = str(get_app_settings().get("ebay_verification_token") or "").strip()
+                if not verification_token:
+                    return self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "eBay verification token not configured."})
+                endpoint_url = (
+                    os.environ.get("EBAY_DELETION_ENDPOINT_URL", "").strip()
+                    or f"{_resolve_public_base_url(self.headers)}/api/webhooks/ebay/account-deletion"
+                )
+                digest = hashlib.sha256(
+                    f"{challenge_code}{verification_token}{endpoint_url}".encode("utf-8")
+                ).hexdigest()
+                log_sync_event(
+                    "ebay_deletion_challenge_verified",
+                    f"Answered eBay Marketplace Account Deletion challenge for {endpoint_url}",
+                    marketplace_id="ebay",
+                    details={"endpoint": endpoint_url},
+                )
+                return self._send_json(HTTPStatus.OK, {"challengeResponse": digest})
 
             if path == "/api/state":
                 return self._send_json(HTTPStatus.OK, build_dashboard_state())
@@ -720,6 +742,38 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
         try:
             body = self._read_json()
+
+            if path == "/api/webhooks/ebay/account-deletion":
+                meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+                notif = body.get("notification") if isinstance(body.get("notification"), dict) else {}
+                data = notif.get("data") if isinstance(notif.get("data"), dict) else {}
+                topic = str(meta.get("topic") or "MARKETPLACE_ACCOUNT_DELETION")
+                notif_id = str(notif.get("notificationId") or "")
+                username = str(data.get("username") or "").strip()
+                redacted = 0
+                if username and topic == "MARKETPLACE_ACCOUNT_DELETION":
+                    conn = get_connection()
+                    cur = conn.execute(
+                        """
+                        UPDATE orders
+                        SET buyer_name = '[REDACTED]',
+                            buyer_email = 'redacted@deleted.local',
+                            ship_street = '[REDACTED]'
+                        WHERE marketplace_id = 'ebay' AND LOWER(buyer_name) = LOWER(?)
+                        """,
+                        (username,),
+                    )
+                    redacted = cur.rowcount
+                log_sync_event(
+                    "ebay_account_deletion_received",
+                    f"Acknowledged eBay {topic} notification ({notif_id or 'test'}; redacted {redacted} order record(s)).",
+                    marketplace_id="ebay",
+                    details={"topic": topic, "notification_id": notif_id, "redacted_orders": redacted},
+                )
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {"status": "acknowledged", "topic": topic, "notification_id": notif_id, "redacted_orders": redacted},
+                )
 
             m = re.fullmatch(r"/api/marketplaces/([^/]+)/toggle", path)
             if m:

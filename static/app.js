@@ -2681,6 +2681,38 @@ function renderSettings() {
     </div>
 
     <div class="m3-card" style="margin-top:16px;">
+      <h3 style="margin:0;">eBay Marketplace Account Deletion Notification Webhook</h3>
+      <div class="section-sub">
+        Paste both values into <strong>eBay Developer Portal &rarr; Alerts &amp; Notifications &rarr; Marketplace Account Deletion</strong> to unlock Production API keys.
+      </div>
+      <div class="form-grid" style="margin-top:10px;">
+        <label class="native-select-wrap span-2">
+          <span>Marketplace Account Deletion Notification Endpoint URL</span>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input type="text" id="set-ebay-endpoint" class="inline-input mono" readonly value="${esc(`${window.location.origin}/api/webhooks/ebay/account-deletion`)}" />
+            <md-outlined-button id="btn-copy-ebay-endpoint" type="button" style="flex-shrink:0;">
+              <md-icon slot="icon">content_copy</md-icon>
+              Copy URL
+            </md-outlined-button>
+          </div>
+        </label>
+        <label class="native-select-wrap span-2">
+          <span>Verification Token (32–80 chars: letters, digits, <code>_</code>, <code>-</code>)</span>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input type="text" id="set-ebay-verify-token" class="inline-input mono" maxlength="80" value="${esc(s.ebay_verification_token || '')}" />
+            <md-outlined-button id="btn-copy-ebay-token" type="button" style="flex-shrink:0;">
+              <md-icon slot="icon">content_copy</md-icon>
+              Copy Token
+            </md-outlined-button>
+          </div>
+        </label>
+      </div>
+      <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-top:8px;">
+        <strong>Cloudflare Access note:</strong> Because your ToneVault URL is protected by Cloudflare Access, ensure a <strong>Bypass</strong> Access Application exists for the path <code>/api/webhooks/ebay/account-deletion</code> so eBay's verification challenge can reach this endpoint directly.
+      </div>
+    </div>
+
+    <div class="m3-card" style="margin-top:16px;">
       <h3 style="margin:0;">How Shipping Prices &amp; Terms Are Applied Per Channel</h3>
       <div class="channel-table-wrap" style="margin-top:10px;">
         <table class="m3-table">
@@ -2724,6 +2756,20 @@ function renderSettings() {
   if (refreshProfilesBtn) {
     refreshProfilesBtn.addEventListener('click', () => loadEtsyProfiles(true));
   }
+  const copyText = async (val, label) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      showSnackbar(`Copied ${label} to clipboard.`);
+    } catch (_) {
+      showSnackbar(`Select and copy the ${label} field manually.`);
+    }
+  };
+  document.getElementById('btn-copy-ebay-endpoint')?.addEventListener('click', () => {
+    copyText(document.getElementById('set-ebay-endpoint')?.value || '', 'eBay Endpoint URL');
+  });
+  document.getElementById('btn-copy-ebay-token')?.addEventListener('click', () => {
+    copyText(document.getElementById('set-ebay-verify-token')?.value || '', 'eBay Verification Token');
+  });
 
   const collectPayload = (syncEtsy) => ({
     origin_zip: document.getElementById('set-origin-zip').value.trim(),
@@ -2741,6 +2787,7 @@ function renderSettings() {
     accepts_exchanges: !!document.getElementById('set-accepts-exchanges').checked,
     return_deadline_days: Number(document.getElementById('set-return-deadline').value),
     etsy_shipping_profile_id: document.getElementById('set-etsy-profile-select')?.value ?? (s.etsy_shipping_profile_id || ''),
+    ebay_verification_token: document.getElementById('set-ebay-verify-token')?.value.trim() ?? (s.ebay_verification_token || ''),
     apply_to_existing_items: !!document.getElementById('set-apply-existing').checked,
     apply_to_etsy_listings: !!document.getElementById('set-apply-etsy-listings')?.checked,
     sync_etsy: syncEtsy,

@@ -11,7 +11,16 @@ import json
 import math
 import os
 import urllib.request
+from decimal import Decimal, ROUND_CEILING
 from typing import Any, Dict, List, Optional
+
+
+def _ceil_boxed_inch(value: float) -> int:
+    raw = float(value or 1.0)
+    if not math.isfinite(raw) or raw < 1.0:
+        raw = 1.0
+    scaled = Decimal(str(raw)) * Decimal("1.10")
+    return max(1, int(scaled.to_integral_value(rounding=ROUND_CEILING)))
 
 
 def compute_boxed_dimensions(
@@ -20,16 +29,13 @@ def compute_boxed_dimensions(
     width_in: float,
     height_in: float,
 ) -> Dict[str, Any]:
-    """Derive boxed shipping weight (+2 lbs) and dimensions (+10% each, rounded to nearest inch) from SKU specs."""
+    """Derive boxed shipping weight (+2 lbs) and dimensions (+10% each, always rounded up to the nearest inch) from SKU specs."""
     raw_w = max(0.0, float(weight_lbs or 0.0))
-    raw_l = max(1.0, float(length_in or 1.0))
-    raw_wi = max(1.0, float(width_in or 1.0))
-    raw_h = max(1.0, float(height_in or 1.0))
     return {
         "weight_lbs": round(raw_w + 2.0, 2),
-        "length_in": max(1, int(math.floor(raw_l * 1.10 + 0.5))),
-        "width_in": max(1, int(math.floor(raw_wi * 1.10 + 0.5))),
-        "height_in": max(1, int(math.floor(raw_h * 1.10 + 0.5))),
+        "length_in": _ceil_boxed_inch(length_in),
+        "width_in": _ceil_boxed_inch(width_in),
+        "height_in": _ceil_boxed_inch(height_in),
     }
 
 

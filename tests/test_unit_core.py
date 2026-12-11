@@ -1824,17 +1824,24 @@ def test_activate_etsy_draft_single_bulk_and_demo_gate(isolated_env) -> None:
 
 
 def test_compute_boxed_dimensions_and_dashboard_exposure(isolated_env) -> None:
-    """Verify boxed shipping formula (+10% each dimension rounded to nearest inch, +2 lbs weight) and state exposure."""
+    """Verify boxed shipping formula (+10% each dimension rounded up to nearest inch, +2 lbs weight) and state exposure."""
     from app import build_dashboard_state, create_item_record
     from shipping_optimizer import compute_boxed_dimensions
 
-    # Exact rounding checks: 5*1.1=5.5->6, 4*1.1=4.4->4, 2*1.1=2.2->2, weight 1.5+2=3.5
+    # Ceiling rounding checks: 5*1.1=5.5->6, 4*1.1=4.4->5, 2*1.1=2.2->3, weight 1.5+2=3.5
     pedal_box = compute_boxed_dimensions(1.5, 5.0, 4.0, 2.0)
-    assert pedal_box == {"weight_lbs": 3.5, "length_in": 6, "width_in": 4, "height_in": 2}
+    assert pedal_box == {"weight_lbs": 3.5, "length_in": 6, "width_in": 5, "height_in": 3}
 
-    # Larger item: 15*1.1=16.5->17, 10*1.1=11.0->11, 6*1.1=6.6->7, weight 8.25+2=10.25
+    # Exact-integer & larger item checks (including 290*1.1=319 exact with no float overshoot):
+    # 15*1.1=16.5->17, 10*1.1=11.0->11, 6*1.1=6.6->7, weight 8.25+2=10.25
     rack_box = compute_boxed_dimensions(8.25, 15.0, 10.0, 6.0)
     assert rack_box == {"weight_lbs": 10.25, "length_in": 17, "width_in": 11, "height_in": 7}
+    assert compute_boxed_dimensions(5.0, 290.0, 40.0, 1.0) == {
+        "weight_lbs": 7.0,
+        "length_in": 319,
+        "width_in": 44,
+        "height_in": 2,
+    }
 
     db_path, _ = isolated_env
     created = create_item_record(
@@ -1856,7 +1863,7 @@ def test_compute_boxed_dimensions_and_dashboard_exposure(isolated_env) -> None:
     )
     state = build_dashboard_state(db_path=db_path)
     it = next(i for i in state["items"] if i["id"] == created["id"])
-    assert it["boxed_dimensions"] == {"weight_lbs": 3.5, "length_in": 6, "width_in": 4, "height_in": 2}
+    assert it["boxed_dimensions"] == {"weight_lbs": 3.5, "length_in": 6, "width_in": 5, "height_in": 3}
 
 
 

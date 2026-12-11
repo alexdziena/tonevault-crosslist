@@ -595,7 +595,8 @@ function renderInventory() {
               </div>
               <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-top:8px;">
                 ${esc(item.brand)} ${esc(item.model)} (${esc(item.year || 'N/A')}) &bull; Finish: ${esc(item.finish_color || 'N/A')} &bull;
-                Origin: ${esc(item.origin_zip)} &bull; Pkg: ${item.weight_lbs} lbs, ${item.length_in}x${item.width_in}x${item.height_in}" &bull;
+                Origin: ${esc(item.origin_zip)} &bull; Item: ${item.weight_lbs} lbs, ${item.length_in}x${item.width_in}x${item.height_in}" &bull;
+                Boxed (+2lb/+10%): <strong>${item.boxed_dimensions?.weight_lbs ?? item.weight_lbs} lbs, ${item.boxed_dimensions?.length_in ?? item.length_in}x${item.boxed_dimensions?.width_in ?? item.width_in}x${item.boxed_dimensions?.height_in ?? item.height_in}"</strong> &bull;
                 Best Est. Ship: <strong>${money(item.shipping_preview.recommended.cost)}</strong> (${esc(item.shipping_preview.recommended.provider)})
               </div>
             </div>
@@ -1344,10 +1345,10 @@ function renderShipping() {
               .join('')}
           </select>
         </label>
-        <md-outlined-text-field label="Weight (lbs)" id="ship-w" type="number" step="0.1" value="${selected.weight_lbs}"></md-outlined-text-field>
-        <md-outlined-text-field label="Length (in)" id="ship-l" type="number" step="0.5" value="${selected.length_in}"></md-outlined-text-field>
-        <md-outlined-text-field label="Width (in)" id="ship-wi" type="number" step="0.5" value="${selected.width_in}"></md-outlined-text-field>
-        <md-outlined-text-field label="Height (in)" id="ship-h" type="number" step="0.5" value="${selected.height_in}"></md-outlined-text-field>
+        <md-outlined-text-field label="Boxed Weight (lbs)" id="ship-w" type="number" step="0.1" value="${selected.boxed_dimensions?.weight_lbs ?? selected.weight_lbs}"></md-outlined-text-field>
+        <md-outlined-text-field label="Boxed Length (in)" id="ship-l" type="number" step="1" value="${selected.boxed_dimensions?.length_in ?? selected.length_in}"></md-outlined-text-field>
+        <md-outlined-text-field label="Boxed Width (in)" id="ship-wi" type="number" step="1" value="${selected.boxed_dimensions?.width_in ?? selected.width_in}"></md-outlined-text-field>
+        <md-outlined-text-field label="Boxed Height (in)" id="ship-h" type="number" step="1" value="${selected.boxed_dimensions?.height_in ?? selected.height_in}"></md-outlined-text-field>
         <md-outlined-text-field label="Origin ZIP" id="ship-orig" value="${selected.origin_zip}"></md-outlined-text-field>
         <md-outlined-text-field label="Destination ZIP" id="ship-dest" value="${res.dest_zip || '90210'}"></md-outlined-text-field>
       </div>

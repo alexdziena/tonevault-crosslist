@@ -81,7 +81,7 @@ from paxos_consensus import (
     release_cart_reservation,
 )
 from pricing import CircularPricingError, resolve_all_marketplace_prices, update_marketplace_pricing_rule
-from shipping_optimizer import compare_shipping_options
+from shipping_optimizer import compare_shipping_options, compute_boxed_dimensions
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -196,11 +196,18 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
         item["is_demo"] = bool(item.get("is_demo"))
         item["image_urls"] = json.loads(item.get("image_urls_json") or "[]")
         item["channels"] = channels
+        boxed = compute_boxed_dimensions(
+            float(item["weight_lbs"]),
+            float(item["length_in"]),
+            float(item["width_in"]),
+            float(item["height_in"]),
+        )
+        item["boxed_dimensions"] = boxed
         item["shipping_preview"] = compare_shipping_options(
-            weight_lbs=float(item["weight_lbs"]),
-            length_in=float(item["length_in"]),
-            width_in=float(item["width_in"]),
-            height_in=float(item["height_in"]),
+            weight_lbs=boxed["weight_lbs"],
+            length_in=boxed["length_in"],
+            width_in=boxed["width_in"],
+            height_in=boxed["height_in"],
             origin_zip=item["origin_zip"],
             dest_zip="90210",
             marketplace_id="reverb",
@@ -349,11 +356,17 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
     sale_price = float(payload.get("sale_price") or prices.get(marketplace_id, item["base_price"]))
     ship_zip = str(payload.get("ship_zip") or "90210").strip()
 
+    boxed = compute_boxed_dimensions(
+        float(item["weight_lbs"]),
+        float(item["length_in"]),
+        float(item["width_in"]),
+        float(item["height_in"]),
+    )
     ship_opt = compare_shipping_options(
-        weight_lbs=float(item["weight_lbs"]),
-        length_in=float(item["length_in"]),
-        width_in=float(item["width_in"]),
-        height_in=float(item["height_in"]),
+        weight_lbs=boxed["weight_lbs"],
+        length_in=boxed["length_in"],
+        width_in=boxed["width_in"],
+        height_in=boxed["height_in"],
         origin_zip=item["origin_zip"],
         dest_zip=ship_zip,
         marketplace_id=marketplace_id,

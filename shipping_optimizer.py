@@ -14,6 +14,25 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 
+def compute_boxed_dimensions(
+    weight_lbs: float,
+    length_in: float,
+    width_in: float,
+    height_in: float,
+) -> Dict[str, Any]:
+    """Derive boxed shipping weight (+2 lbs) and dimensions (+10% each, rounded to nearest inch) from SKU specs."""
+    raw_w = max(0.0, float(weight_lbs or 0.0))
+    raw_l = max(1.0, float(length_in or 1.0))
+    raw_wi = max(1.0, float(width_in or 1.0))
+    raw_h = max(1.0, float(height_in or 1.0))
+    return {
+        "weight_lbs": round(raw_w + 2.0, 2),
+        "length_in": max(1, int(math.floor(raw_l * 1.10 + 0.5))),
+        "width_in": max(1, int(math.floor(raw_wi * 1.10 + 0.5))),
+        "height_in": max(1, int(math.floor(raw_h * 1.10 + 0.5))),
+    }
+
+
 def estimate_usps_zone(origin_zip: str, dest_zip: str) -> int:
     """Estimate domestic US shipping zone (1-8) from 3-digit ZIP prefixes."""
     try:

@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from category_matcher import match_channel_category
 from db import get_connection, log_sync_event, row_to_dict
 from marketplace_auth import MarketplaceAuthError, _get_ssl_context, _http_request, refresh_marketplace_token
+from shipping_optimizer import compute_boxed_dimensions
 
 
 _SYNTHETIC_LOCAL_PREFIXES = (
@@ -1562,13 +1563,19 @@ def sync_etsy_shipping_and_policies(
                 continue
             if r["is_demo"] or is_demo_item(item_id=r["item_id"], sku=r["sku"], db_path=db_path):
                 continue
+            boxed = compute_boxed_dimensions(
+                float(r["weight_lbs"] or 5.0),
+                float(r["length_in"] or 12.0),
+                float(r["width_in"] or 10.0),
+                float(r["height_in"] or 6.0),
+            )
             patch_payload: Dict[str, Any] = {
                 "shipping_profile_id": int(sp_id),
-                "item_weight": round(float(r["weight_lbs"] or 5.0), 2),
+                "item_weight": boxed["weight_lbs"],
                 "item_weight_unit": "lb",
-                "item_length": round(float(r["length_in"] or 12.0), 2),
-                "item_width": round(float(r["width_in"] or 10.0), 2),
-                "item_height": round(float(r["height_in"] or 6.0), 2),
+                "item_length": boxed["length_in"],
+                "item_width": boxed["width_in"],
+                "item_height": boxed["height_in"],
                 "item_dimensions_unit": "in",
             }
             if rs_id:
@@ -1717,6 +1724,12 @@ def publish_item_to_marketplace(
             db_path=db_path,
         )
 
+        boxed = compute_boxed_dimensions(
+            float(item.get("weight_lbs") or 5.0),
+            float(item.get("length_in") or 12.0),
+            float(item.get("width_in") or 10.0),
+            float(item.get("height_in") or 6.0),
+        )
         form_fields: Dict[str, Any] = {
             "quantity": str(avail_qty),
             "title": str(item["title"])[:140],
@@ -1727,11 +1740,11 @@ def publish_item_to_marketplace(
             "is_supply": "false",
             "taxonomy_id": str(taxonomy_id),
             "type": "physical",
-            "item_weight": f"{float(item.get('weight_lbs') or 5.0):.2f}",
+            "item_weight": f"{boxed['weight_lbs']:.2f}",
             "item_weight_unit": "lb",
-            "item_length": f"{float(item.get('length_in') or 12.0):.2f}",
-            "item_width": f"{float(item.get('width_in') or 10.0):.2f}",
-            "item_height": f"{float(item.get('height_in') or 6.0):.2f}",
+            "item_length": str(boxed["length_in"]),
+            "item_width": str(boxed["width_in"]),
+            "item_height": str(boxed["height_in"]),
             "item_dimensions_unit": "in",
         }
         if shipping_profile_id:
@@ -2132,15 +2145,21 @@ def push_live_attributes_to_marketplace(
             brand=item.get("brand", ""),
             model=item.get("model", ""),
         )
+        boxed = compute_boxed_dimensions(
+            float(item.get("weight_lbs") or 5.0),
+            float(item.get("length_in") or 12.0),
+            float(item.get("width_in") or 10.0),
+            float(item.get("height_in") or 6.0),
+        )
         patch_payload: Dict[str, Any] = {
             "title": str(item["title"])[:140],
             "description": str(item["description"] or item["title"]),
             "taxonomy_id": int(matched_cat["category_id"]),
-            "item_weight": round(float(item.get("weight_lbs") or 5.0), 2),
+            "item_weight": boxed["weight_lbs"],
             "item_weight_unit": "lb",
-            "item_length": round(float(item.get("length_in") or 12.0), 2),
-            "item_width": round(float(item.get("width_in") or 10.0), 2),
-            "item_height": round(float(item.get("height_in") or 6.0), 2),
+            "item_length": boxed["length_in"],
+            "item_width": boxed["width_in"],
+            "item_height": boxed["height_in"],
             "item_dimensions_unit": "in",
         }
         status_code, _ = _http_request(

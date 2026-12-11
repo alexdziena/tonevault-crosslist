@@ -24,7 +24,7 @@ from marketplace_auth import (
 )
 from marketplaces import build_marketplace_listing_url, sync_item_across_enabled_marketplaces, update_item_attributes
 from pricing import resolve_all_marketplace_prices
-from shipping_optimizer import compare_shipping_options
+from shipping_optimizer import compare_shipping_options, compute_boxed_dimensions
 
 
 def _normalize(text: str) -> str:
@@ -796,16 +796,22 @@ def export_marketplace_listings(
         resolved = resolve_all_marketplace_prices(item["id"], db_path=db_path)
         mp_price = resolved.get(mp_id)
         price_val = float(mp_price) if mp_price is not None else float(item["base_price"])
-        weight_lbs = max(0.5, float(item.get("weight_lbs") or 10.0))
+        boxed = compute_boxed_dimensions(
+            max(0.5, float(item.get("weight_lbs") or 10.0)),
+            max(1.0, float(item.get("length_in") or 20.0)),
+            max(1.0, float(item.get("width_in") or 12.0)),
+            max(1.0, float(item.get("height_in") or 6.0)),
+        )
+        weight_lbs = float(boxed["weight_lbs"])
         item_origin_zip = str(item.get("origin_zip") or default_origin_zip)
 
         shipping_price = 0.0
         if mp_id != "offerup":
             ship_cmp = compare_shipping_options(
-                weight_lbs=weight_lbs,
-                length_in=max(1.0, float(item.get("length_in") or 20.0)),
-                width_in=max(1.0, float(item.get("width_in") or 12.0)),
-                height_in=max(1.0, float(item.get("height_in") or 6.0)),
+                weight_lbs=boxed["weight_lbs"],
+                length_in=boxed["length_in"],
+                width_in=boxed["width_in"],
+                height_in=boxed["height_in"],
                 origin_zip=item_origin_zip,
                 dest_zip="46818",
                 marketplace_id=mp_id,

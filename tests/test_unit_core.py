@@ -1554,7 +1554,10 @@ def test_etsy_calculated_shipping_profile_selection_preservation_and_reassignmen
     assert "4637463749" in patched_listings
     assert "9999999999" not in patched_listings  # Demo item strictly excluded!
     assert patched_listings["4637463749"]["shipping_profile_id"] == 222002
-    assert patched_listings["4637463749"]["item_weight"] == 14.5
+    assert patched_listings["4637463749"]["item_weight"] == 16.5  # 14.5 + 2.0 lbs boxed
+    assert patched_listings["4637463749"]["item_length"] == 44  # round(40 * 1.10)
+    assert patched_listings["4637463749"]["item_width"] == 17  # round(15 * 1.10 = 16.5 -> 17)
+    assert patched_listings["4637463749"]["item_height"] == 7  # round(6 * 1.10 = 6.6 -> 7)
 
 
 def test_fuzzy_category_matcher_all_channels_and_etsy_live_tree() -> None:
@@ -1818,6 +1821,43 @@ def test_activate_etsy_draft_single_bulk_and_demo_gate(isolated_env) -> None:
     ).fetchone()
     assert lst2["status"] == "active"
     assert lst2["listing_url"] == "https://www.etsy.com/listing/4637462312/vintage-gear"
+
+
+def test_compute_boxed_dimensions_and_dashboard_exposure(isolated_env) -> None:
+    """Verify boxed shipping formula (+10% each dimension rounded to nearest inch, +2 lbs weight) and state exposure."""
+    from app import build_dashboard_state, create_item_record
+    from shipping_optimizer import compute_boxed_dimensions
+
+    # Exact rounding checks: 5*1.1=5.5->6, 4*1.1=4.4->4, 2*1.1=2.2->2, weight 1.5+2=3.5
+    pedal_box = compute_boxed_dimensions(1.5, 5.0, 4.0, 2.0)
+    assert pedal_box == {"weight_lbs": 3.5, "length_in": 6, "width_in": 4, "height_in": 2}
+
+    # Larger item: 15*1.1=16.5->17, 10*1.1=11.0->11, 6*1.1=6.6->7, weight 8.25+2=10.25
+    rack_box = compute_boxed_dimensions(8.25, 15.0, 10.0, 6.0)
+    assert rack_box == {"weight_lbs": 10.25, "length_in": 17, "width_in": 11, "height_in": 7}
+
+    db_path, _ = isolated_env
+    created = create_item_record(
+        {
+            "sku": "BOX-TEST-01",
+            "title": "Compact Overdrive Pedal",
+            "brand": "Joyo",
+            "model": "R-11",
+            "category": "Effects Pedals",
+            "condition": "Excellent",
+            "base_price": 49.0,
+            "total_quantity": 1,
+            "weight_lbs": 1.5,
+            "length_in": 5.0,
+            "width_in": 4.0,
+            "height_in": 2.0,
+        },
+        db_path=db_path,
+    )
+    state = build_dashboard_state(db_path=db_path)
+    it = next(i for i in state["items"] if i["id"] == created["id"])
+    assert it["boxed_dimensions"] == {"weight_lbs": 3.5, "length_in": 6, "width_in": 4, "height_in": 2}
+
 
 
 

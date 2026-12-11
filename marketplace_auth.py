@@ -141,7 +141,7 @@ AUTH_SPECS: Dict[str, Dict[str, Any]] = {
         "api_portal_url": "https://developers.facebook.com/apps/",
         "api_portal_label": "Meta Developer Apps",
         "title": "Meta Commerce Catalog Token",
-        "instructions": "Enter a Meta Graph API User/System Token (catalog_management) and Commerce Catalog ID.",
+        "instructions": "Enter a Meta System User Access Token with BOTH catalog_management + business_management permissions (assigned Full Control / Manage Catalog on the catalog) and your Commerce Catalog ID.",
         "fields": [
             {"key": "access_token", "label": "Meta Graph API Access Token", "secret": True, "required": True},
             {"key": "shop_or_user_id", "label": "Meta Commerce Catalog ID", "secret": False, "required": True},

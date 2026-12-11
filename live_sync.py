@@ -1374,12 +1374,22 @@ def publish_item_to_marketplace(
         if return_policy_id:
             form_fields["return_policy_id"] = return_policy_id
 
-        _, raw_created = _http_request(
-            f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings",
-            method="POST",
-            headers={**base_headers, "Content-Type": "application/x-www-form-urlencoded"},
-            body=urllib.parse.urlencode(form_fields).encode("utf-8"),
-        )
+        try:
+            _, raw_created = _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings",
+                method="POST",
+                headers={**base_headers, "Content-Type": "application/x-www-form-urlencoded"},
+                body=urllib.parse.urlencode(form_fields).encode("utf-8"),
+            )
+        except Exception as exc:
+            msg = str(exc)
+            if "invalid_marketplace" in msg or "cannot sell this item on Etsy" in msg:
+                raise ValueError(
+                    f"Etsy rejected '{item['title']}': Etsy's marketplace policy only allows handmade items, "
+                    "craft supplies, or vintage gear (20+ years old, year <= 2006). "
+                    f"Modern used gear (year: '{item.get('year') or 'unspecified'}') cannot be listed on Etsy."
+                ) from exc
+            raise
         created = json.loads(raw_created)
         ext_id = str(created["listing_id"])
 
@@ -1453,12 +1463,24 @@ def publish_item_to_marketplace(
         }
         if len(image_urls) > 1:
             fb_fields["additional_image_urls"] = json.dumps(image_urls[1:10])
-        _, raw_fb = _http_request(
-            f"https://graph.facebook.com/v20.0/{urllib.parse.quote(catalog_id)}/products",
-            method="POST",
-            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
-            body=urllib.parse.urlencode(fb_fields).encode("utf-8"),
-        )
+        try:
+            _, raw_fb = _http_request(
+                f"https://graph.facebook.com/v20.0/{urllib.parse.quote(catalog_id)}/products",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                body=urllib.parse.urlencode(fb_fields).encode("utf-8"),
+            )
+        except Exception as exc:
+            msg = str(exc)
+            if "Permissions error" in msg or '"code":200' in msg or '"code": 200' in msg:
+                raise MarketplaceAuthError(
+                    f"Meta Graph API returned Permissions error (code 200) writing to Catalog {catalog_id}. "
+                    "In Meta Business Settings -> Users -> System Users -> select your System User: "
+                    "(1) click Assign Assets -> Catalogs -> toggle ON 'Manage Catalog' (Full Control) for this catalog, "
+                    "(2) click Generate New Token with BOTH 'catalog_management' AND 'business_management' permissions checked, "
+                    "and (3) save the new token under Channels -> Facebook Marketplace."
+                ) from exc
+            raise
         fb_res = json.loads(raw_fb)
         ext_id = str(fb_res["id"])
         final_state = "active"

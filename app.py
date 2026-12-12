@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import html
+import io
+import ipaddress
 import json
 import mimetypes
 import os
 import re
+import socket
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
+import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from db import (
@@ -39,6 +45,7 @@ from live_sync import (
     bulk_activate_ebay_drafts,
     bulk_activate_etsy_drafts,
     bulk_publish_items_to_marketplace,
+    is_demo_item,
     list_etsy_shipping_profiles,
     poll_live_marketplace_orders,
     publish_item_to_marketplace,
@@ -47,6 +54,7 @@ from live_sync import (
 )
 from marketplace_auth import (
     MarketplaceAuthError,
+    _get_ssl_context,
     build_oauth_authorize_url,
     clear_marketplace_credentials,
     exchange_oauth_code,
@@ -87,6 +95,290 @@ from shipping_optimizer import compare_shipping_options, compute_boxed_dimension
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+FB_AUTOFILL_EXT_DIR = Path(__file__).resolve().parent / "chrome_extension" / "fb_marketplace_autofill"
+_MAX_PHOTO_BYTES = 15 * 1024 * 1024
+_ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+_ALLOWED_FB_PERSONAL_HOSTS = {
+    "facebook.com",
+    "www.facebook.com",
+    "m.facebook.com",
+    "fb.com",
+    "www.fb.com",
+}
+
+
+def _validate_safe_remote_image_url(url: str) -> str:
+    """Validate an outbound photo URL is HTTPS and resolves exclusively to public global IPs."""
+    raw = str(url or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(f"Unsupported or unsafe photo URL scheme/host: {raw[:80]}")
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "127.0.0.1", "::1", "metadata.google.internal") or host.endswith(".local"):
+        raise ValueError(f"Blocked non-public photo host: {host}")
+
+    port = parsed.port or 443
+    try:
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve photo host {host}: {exc}") from exc
+    if not addr_infos:
+        raise ValueError(f"No IP addresses resolved for photo host {host}")
+    for info in addr_infos:
+        ip_str = info[4][0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if not ip_obj.is_global or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved:
+            raise ValueError(f"Blocked non-global IP {ip_str} for photo host {host}")
+    return raw
+
+
+class _SafeImageRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Ensure every redirect hop when downloading item photos passes SSRF validation."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_safe_remote_image_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_safe_remote_image(url: str) -> Tuple[bytes, str]:
+    """Download a single HTTPS remote image with strict TLS and SSRF protection."""
+    safe_url = _validate_safe_remote_image_url(url)
+    opener = urllib.request.build_opener(
+        _SafeImageRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_get_ssl_context()),
+    )
+    req = urllib.request.Request(
+        safe_url,
+        headers={
+            "User-Agent": "ToneVault-Crosslist/1.0",
+            "Accept": "image/*,*/*;q=0.8",
+        },
+        method="GET",
+    )
+    with opener.open(req, timeout=10) as resp:
+        ctype = str(resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        data = resp.read(_MAX_PHOTO_BYTES + 1)
+    if not data:
+        raise ValueError("Empty image response.")
+    if len(data) > _MAX_PHOTO_BYTES:
+        raise ValueError("Photo exceeds 15 MB download limit.")
+    ext = ""
+    if ctype.startswith("image/"):
+        ext_map = {
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/png": ".png",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }
+        ext = ext_map.get(ctype, "")
+    if not ext:
+        url_ext = Path(urlparse(safe_url).path).suffix.lower()
+        if url_ext in _ALLOWED_IMAGE_EXTS:
+            ext = ".jpg" if url_ext == ".jpeg" else url_ext
+        elif ctype.startswith("image/"):
+            ext = ".jpg"
+        else:
+            raise ValueError(f"URL did not return an image (Content-Type: {ctype or 'unknown'}).")
+    return data, ext
+
+
+def build_item_photos_zip(
+    item_id: str,
+    db_path: Optional[Path] = None,
+    fetcher: Optional[Callable[[str], Tuple[bytes, str]]] = None,
+) -> Dict[str, Any]:
+    """Bundle up to 10 item photos into a ZIP archive ready to drag-and-drop into Facebook Marketplace."""
+    conn = get_connection(db_path)
+    row = conn.execute(
+        "SELECT id, sku, title, image_urls_json FROM items WHERE id = ?",
+        (item_id,),
+    ).fetchone()
+    if not row:
+        raise KeyError(f"Item {item_id} not found.")
+    item = row_to_dict(row)
+    raw_urls = json.loads(item.get("image_urls_json") or "[]")
+    urls = [str(u).strip() for u in raw_urls if str(u).strip()][:10]
+    if not urls:
+        raise ValueError("This SKU has no photo URLs saved yet.")
+
+    safe_sku = re.sub(r"[^A-Za-z0-9._-]+", "_", str(item["sku"] or item["id"])).strip("_") or "item"
+    fetch_fn = fetcher or _download_safe_remote_image
+    buf = io.BytesIO()
+    count = 0
+    failed = 0
+    errors = []
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        for idx, url in enumerate(urls, start=1):
+            try:
+                img_bytes, ext = fetch_fn(url)
+                if not img_bytes:
+                    raise ValueError("Empty image")
+                clean_ext = ext if ext in _ALLOWED_IMAGE_EXTS else ".jpg"
+                zf.writestr(f"{idx:02d}_{safe_sku}{clean_ext}", img_bytes)
+                count += 1
+            except Exception as exc:
+                failed += 1
+                errors.append(f"Photo #{idx}: {exc}")
+
+    if count == 0:
+        detail = "; ".join(errors[:3]) if errors else "No photos reachable"
+        raise RuntimeError(f"Could not download item photos for {item['sku']}: {detail}")
+
+    return {
+        "zip_bytes": buf.getvalue(),
+        "filename": f"{safe_sku}-fb-photos.zip",
+        "photo_count": count,
+        "failed_count": failed,
+    }
+
+
+def build_fb_autofill_extension_zip() -> bytes:
+    """Package the local unpacked Facebook Marketplace Auto-Fill Chrome extension as a ZIP."""
+    allowed_files = ["manifest.json", "content.js", "popup.html", "popup.css", "popup.js", "README.md"]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name in allowed_files:
+            fpath = FB_AUTOFILL_EXT_DIR / name
+            if not fpath.is_file():
+                raise FileNotFoundError(f"Missing Chrome extension asset: {name}")
+            zf.write(fpath, arcname=f"tonevault-fb-autofill/{name}")
+    return buf.getvalue()
+
+
+def mark_facebook_personal_listing(
+    item_id: str,
+    listing_url: str = "",
+    clear: bool = False,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Save or clear a user-pasted live Facebook Marketplace (Personal) listing URL for an item."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not row:
+        raise KeyError(f"Item {item_id} not found.")
+    item = row_to_dict(row)
+    now = time.time()
+
+    if clear:
+        placeholder_id = f"FAC-{uuid.uuid4().hex[:10].upper()}"
+        conn.execute(
+            """
+            UPDATE item_marketplace_listings
+            SET external_listing_id = ?, listing_url = '', status = 'local_draft', last_synced_at = ?
+            WHERE item_id = ? AND marketplace_id = 'facebook_personal'
+            """,
+            (placeholder_id, now, item_id),
+        )
+        conn.commit()
+        log_sync_event(
+            "facebook_personal_unlinked",
+            f"Cleared Facebook Marketplace (Personal) live URL for {item['sku']}",
+            item_id=item_id,
+            marketplace_id="facebook_personal",
+            db_path=db_path,
+        )
+        return {"ok": True, "cleared": True, "item_id": item_id, "sku": item["sku"]}
+
+    if is_demo_item(item_id, db_path=db_path):
+        raise ValueError("Demo items ([TEST/DEMO]) cannot be marked live on Facebook Marketplace (Personal).")
+
+    raw_url = str(listing_url or "").strip()
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in _ALLOWED_FB_PERSONAL_HOSTS:
+        raise ValueError(
+            "Please paste a valid https://www.facebook.com/marketplace/item/<id>/ URL."
+        )
+    m = re.search(r"/marketplace/item/([A-Za-z0-9_-]{4,64})", parsed.path or "")
+    if not m:
+        raise ValueError(
+            "URL must point to a Facebook Marketplace listing (e.g. https://www.facebook.com/marketplace/item/1234567890/)."
+        )
+    fb_item_id = m.group(1)
+    canonical_url = f"https://www.facebook.com/marketplace/item/{fb_item_id}/"
+
+    from category_matcher import match_channel_category
+
+    cat = match_channel_category(
+        "facebook_personal",
+        item.get("category", ""),
+        title=item.get("title", ""),
+        brand=item.get("brand", ""),
+        model=item.get("model", ""),
+    )
+    avail = max(0, int(item["total_quantity"]) - int(item["reserved_quantity"]) - int(item["sold_quantity"]))
+    resolved_prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
+    resolved_price = float(resolved_prices.get("facebook_personal", item["base_price"]))
+
+    existing = conn.execute(
+        "SELECT id FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
+        (item_id,),
+    ).fetchone()
+    if existing:
+        conn.execute(
+            """
+            UPDATE item_marketplace_listings
+            SET status = 'active',
+                external_listing_id = ?,
+                listing_url = ?,
+                resolved_price = ?,
+                synced_quantity = ?,
+                matched_category_id = ?,
+                matched_category_name = ?,
+                matched_category_confidence = ?,
+                last_synced_at = ?
+            WHERE item_id = ? AND marketplace_id = 'facebook_personal'
+            """,
+            (
+                fb_item_id,
+                canonical_url,
+                resolved_price,
+                avail,
+                cat["category_id"],
+                cat["category_name"],
+                cat["confidence"],
+                now,
+                item_id,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO item_marketplace_listings
+                (id, item_id, marketplace_id, status, pricing_mode, resolved_price, synced_quantity, external_listing_id,
+                 listing_url, matched_category_id, matched_category_name, matched_category_confidence, last_synced_at)
+            VALUES (?, ?, 'facebook_personal', 'active', 'match_base', ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                f"lst-{uuid.uuid4().hex[:12]}",
+                item_id,
+                resolved_price,
+                avail,
+                fb_item_id,
+                canonical_url,
+                cat["category_id"],
+                cat["category_name"],
+                cat["confidence"],
+                now,
+            ),
+        )
+    conn.commit()
+    log_sync_event(
+        "facebook_personal_marked_live",
+        f"Linked live Facebook Marketplace (Personal) listing {fb_item_id} for {item['sku']}",
+        item_id=item_id,
+        marketplace_id="facebook_personal",
+        details={"external_listing_id": fb_item_id, "listing_url": canonical_url},
+        db_path=db_path,
+    )
+    return {
+        "ok": True,
+        "item_id": item_id,
+        "sku": item["sku"],
+        "external_listing_id": fb_item_id,
+        "listing_url": canonical_url,
+    }
 
 
 def _resolve_public_base_url(headers: Any) -> str:
@@ -223,6 +515,8 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
         fbp_price = resolved.get("facebook_personal", float(item["base_price"]))
         fbp_cond = _map_channel_condition("facebook_personal", item.get("condition", ""))
         item["fb_personal_listing"] = {
+            "item_id": str(item["id"]),
+            "sku": str(item["sku"]),
             "title": str(item["title"])[:99],
             "price": round(float(fbp_price), 2),
             "category": fbp_cat["category_name"],
@@ -666,6 +960,38 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(raw)
                 return
 
+            if path == "/api/extensions/fb-marketplace-autofill.zip":
+                raw_zip = build_fb_autofill_extension_zip()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(raw_zip)))
+                self.send_header(
+                    "Content-Disposition",
+                    'attachment; filename="tonevault-fb-marketplace-autofill-extension.zip"',
+                )
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw_zip)
+                return
+
+            m = re.fullmatch(r"/api/items/([^/]+)/photos\.zip", path)
+            if m:
+                try:
+                    zres = build_item_photos_zip(item_id=m.group(1))
+                except RuntimeError as exc:
+                    return self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                raw_zip = zres["zip_bytes"]
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(raw_zip)))
+                self.send_header("Content-Disposition", f'attachment; filename="{zres["filename"]}"')
+                self.send_header("X-Photo-Count", str(zres["photo_count"]))
+                self.send_header("X-Photo-Failed", str(zres["failed_count"]))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw_zip)
+                return
+
             m = re.fullmatch(r"/api/oauth/([^/]+)/callback", path)
             if m:
                 code = qs.get("code", [""])[0]
@@ -937,6 +1263,15 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/items/([^/]+)/activate/ebay", path)
             if m:
                 res = activate_ebay_draft(item_id=m.group(1))
+                return self._send_json(HTTPStatus.OK, {"result": res, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/items/([^/]+)/facebook-personal/mark-live", path)
+            if m:
+                res = mark_facebook_personal_listing(
+                    item_id=m.group(1),
+                    listing_url=str(body.get("listing_url") or ""),
+                    clear=bool(body.get("clear", False)),
+                )
                 return self._send_json(HTTPStatus.OK, {"result": res, "state": build_dashboard_state()})
 
             m = re.fullmatch(r"/api/items/([^/]+)/sync-live(?:/([^/]+))?", path)

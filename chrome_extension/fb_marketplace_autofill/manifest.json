@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "ToneVault -> Facebook Marketplace Auto-Fill",
+  "version": "1.0.0",
+  "description": "Auto-fills Title, Price, Description, and best-effort Category/Condition on facebook.com/marketplace/create/item from a ToneVault Crosslist payload.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "clipboardRead"
+  ],
+  "host_permissions": [
+    "https://www.facebook.com/marketplace/create/*"
+  ],
+  "action": {
+    "default_title": "ToneVault FB Auto-Fill",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.facebook.com/marketplace/create/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

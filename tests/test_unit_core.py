@@ -2288,6 +2288,146 @@ def test_shipping_policy_compatibility_alerts_and_facebook_personal_export(isola
     assert st_it["fb_personal_listing"]["boxed_dimensions"] == '14 lbs, 21x10x2"'
 
 
+def test_facebook_personal_photo_zip_extension_bundle_and_mark_live(isolated_env) -> None:
+    """Verify SSRF-safe photo ZIP, Chrome extension MV3 bundle, and FB Personal live URL tracking."""
+    import io
+    import json
+    import zipfile
+    from unittest.mock import patch
+
+    from app import (
+        _validate_safe_remote_image_url,
+        build_dashboard_state,
+        build_fb_autofill_extension_zip,
+        build_item_photos_zip,
+        create_item_record,
+        mark_facebook_personal_listing,
+    )
+    from marketplaces import toggle_marketplace
+
+    db_path, _ = isolated_env
+    toggle_marketplace("facebook_personal", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    # 1. SSRF URL validator blocks non-HTTPS, localhost, metadata, and private IPs
+    for bad_url in (
+        "http://images.reverb.com/a.jpg",
+        "file:///etc/passwd",
+        "https://localhost/a.jpg",
+        "https://127.0.0.1/a.jpg",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+    ):
+        with pytest.raises(ValueError):
+            _validate_safe_remote_image_url(bad_url)
+
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.5", 443))]):
+        with pytest.raises(ValueError, match="non-global IP"):
+            _validate_safe_remote_image_url("https://internal.example.com/pic.jpg")
+
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+        assert _validate_safe_remote_image_url("https://images.reverb.com/pic.jpg") == "https://images.reverb.com/pic.jpg"
+
+    # 2. Item photos ZIP bundling
+    it = create_item_record(
+        {
+            "sku": "FB-HELPER-01",
+            "title": "Boss CE-2 Chorus",
+            "brand": "Boss",
+            "model": "CE-2",
+            "category": "Effects Pedals",
+            "condition": "Very Good",
+            "base_price": 225.0,
+            "total_quantity": 1,
+            "image_urls": [
+                "https://images.reverb.com/ce2-front.jpg",
+                "https://images.reverb.com/ce2-back.png",
+            ],
+        },
+        db_path=db_path,
+    )
+
+    def fake_fetch(url: str):
+        if url.endswith(".png"):
+            return b"\x89PNG\r\n\x1a\nFAKEPNG", ".png"
+        return b"\xff\xd8\xffFAKEJPG", ".jpg"
+
+    zres = build_item_photos_zip(it["id"], db_path=db_path, fetcher=fake_fetch)
+    assert zres["photo_count"] == 2
+    assert zres["failed_count"] == 0
+    assert zres["filename"] == "FB-HELPER-01-fb-photos.zip"
+    with zipfile.ZipFile(io.BytesIO(zres["zip_bytes"]), "r") as zf:
+        names = zf.namelist()
+        assert names == ["01_FB-HELPER-01.jpg", "02_FB-HELPER-01.png"]
+        assert zf.read("01_FB-HELPER-01.jpg").startswith(b"\xff\xd8\xff")
+
+    # 3. Chrome Extension ZIP bundle integrity & scoped permissions
+    ext_bytes = build_fb_autofill_extension_zip()
+    with zipfile.ZipFile(io.BytesIO(ext_bytes), "r") as zf:
+        ext_names = set(zf.namelist())
+        for expected in (
+            "tonevault-fb-autofill/manifest.json",
+            "tonevault-fb-autofill/content.js",
+            "tonevault-fb-autofill/popup.html",
+            "tonevault-fb-autofill/popup.css",
+            "tonevault-fb-autofill/popup.js",
+            "tonevault-fb-autofill/README.md",
+        ):
+            assert expected in ext_names
+        manifest = json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
+        assert manifest["manifest_version"] == 3
+        assert manifest["host_permissions"] == ["https://www.facebook.com/marketplace/create/*"]
+
+    # 4. Mark live & unlink Facebook Marketplace (Personal) listing URL
+    with pytest.raises(ValueError, match="Demo items"):
+        mark_facebook_personal_listing(
+            "item-fender-strat-62",
+            listing_url="https://www.facebook.com/marketplace/item/1234567890/",
+            db_path=db_path,
+        )
+
+    for invalid_fb_url in (
+        "http://www.facebook.com/marketplace/item/1234567890/",
+        "https://evil.example.com/marketplace/item/1234567890/",
+        "https://www.facebook.com/marketplace/you/selling",
+    ):
+        with pytest.raises(ValueError):
+            mark_facebook_personal_listing(it["id"], listing_url=invalid_fb_url, db_path=db_path)
+
+    linked = mark_facebook_personal_listing(
+        it["id"],
+        listing_url="https://m.facebook.com/marketplace/item/987654321098765/?ref=share&mibextid=abc",
+        db_path=db_path,
+    )
+    assert linked["external_listing_id"] == "987654321098765"
+    assert linked["listing_url"] == "https://www.facebook.com/marketplace/item/987654321098765/"
+
+    st_live = build_dashboard_state(db_path=db_path)
+    ch_live = next(
+        ch
+        for x in st_live["items"]
+        if x["id"] == it["id"]
+        for ch in x["channels"]
+        if ch["marketplace_id"] == "facebook_personal"
+    )
+    assert ch_live["is_live_remote"] is True
+    assert ch_live["status"] == "active"
+    assert ch_live["listing_url"] == "https://www.facebook.com/marketplace/item/987654321098765/"
+
+    cleared = mark_facebook_personal_listing(it["id"], clear=True, db_path=db_path)
+    assert cleared["cleared"] is True
+    st_after = build_dashboard_state(db_path=db_path)
+    ch_after = next(
+        ch
+        for x in st_after["items"]
+        if x["id"] == it["id"]
+        for ch in x["channels"]
+        if ch["marketplace_id"] == "facebook_personal"
+    )
+    assert ch_after["is_live_remote"] is False
+    assert ch_after["listing_url"] == ""
+
+
+
 
 
 

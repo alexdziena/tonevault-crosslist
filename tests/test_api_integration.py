@@ -801,6 +801,96 @@ def test_ebay_draft_activation_single_and_bulk_api(
         assert ch2["listing_url"] == "https://www.ebay.com/itm/3358000002"
 
 
+def test_facebook_personal_helper_endpoints(live_server_url: str, api_client: requests.Session) -> None:
+    """Verify Chrome extension ZIP download, item photos ZIP endpoint, and FB Personal live URL endpoints."""
+    import io
+    import zipfile
+    from unittest.mock import patch
+
+    # 1. Chrome Extension ZIP download
+    ext_resp = api_client.get(f"{live_server_url}/api/extensions/fb-marketplace-autofill.zip")
+    assert ext_resp.status_code == 200
+    assert ext_resp.headers["Content-Type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(ext_resp.content), "r") as zf:
+        assert "tonevault-fb-autofill/manifest.json" in zf.namelist()
+        assert "tonevault-fb-autofill/content.js" in zf.namelist()
+
+    # 2. Enable Facebook Marketplace (Personal) & create real SKU with photos
+    api_client.post(
+        f"{live_server_url}/api/marketplaces/facebook_personal/toggle",
+        json={"enabled": True, "accepted_fee_disclosure": True},
+    )
+    created = api_client.post(
+        f"{live_server_url}/api/items",
+        json={
+            "sku": "FB-API-01",
+            "title": "MXR Phase 90 Script",
+            "brand": "MXR",
+            "model": "Phase 90",
+            "category": "Effects Pedals",
+            "condition": "Excellent",
+            "base_price": 120.0,
+            "total_quantity": 1,
+            "image_urls": ["https://images.reverb.com/mxr-1.jpg"],
+        },
+    ).json()["item"]
+
+    # 3. Item photos ZIP endpoint (mocking safe remote image download)
+    with patch("app._download_safe_remote_image", return_value=(b"\xff\xd8\xffJPEGDATA", ".jpg")):
+        zresp = api_client.get(f"{live_server_url}/api/items/{created['id']}/photos.zip")
+        assert zresp.status_code == 200
+        assert zresp.headers["Content-Type"] == "application/zip"
+        assert zresp.headers["X-Photo-Count"] == "1"
+        with zipfile.ZipFile(io.BytesIO(zresp.content), "r") as zf:
+            assert zf.namelist() == ["01_FB-API-01.jpg"]
+
+    # 4. Demo item blocked from mark-live
+    demo_mark = api_client.post(
+        f"{live_server_url}/api/items/item-fender-strat-62/facebook-personal/mark-live",
+        json={"listing_url": "https://www.facebook.com/marketplace/item/1234567890/"},
+    )
+    assert demo_mark.status_code == 400
+
+    # 5. Invalid domain blocked
+    bad_mark = api_client.post(
+        f"{live_server_url}/api/items/{created['id']}/facebook-personal/mark-live",
+        json={"listing_url": "https://example.com/marketplace/item/1234567890/"},
+    )
+    assert bad_mark.status_code == 400
+
+    # 6. Valid FB Marketplace URL persists live state & unlink clears it
+    ok_mark = api_client.post(
+        f"{live_server_url}/api/items/{created['id']}/facebook-personal/mark-live",
+        json={"listing_url": "https://www.facebook.com/marketplace/item/112233445566/?ref=search"},
+    )
+    assert ok_mark.status_code == 200
+    assert ok_mark.json()["result"]["listing_url"] == "https://www.facebook.com/marketplace/item/112233445566/"
+    ch = next(
+        c
+        for it in ok_mark.json()["state"]["items"]
+        if it["id"] == created["id"]
+        for c in it["channels"]
+        if c["marketplace_id"] == "facebook_personal"
+    )
+    assert ch["is_live_remote"] is True
+    assert ch["status"] == "active"
+
+    cleared = api_client.post(
+        f"{live_server_url}/api/items/{created['id']}/facebook-personal/mark-live",
+        json={"clear": True},
+    )
+    assert cleared.status_code == 200
+    ch_cleared = next(
+        c
+        for it in cleared.json()["state"]["items"]
+        if it["id"] == created["id"]
+        for c in it["channels"]
+        if c["marketplace_id"] == "facebook_personal"
+    )
+    assert ch_cleared["is_live_remote"] is False
+
+
+
 
 
 

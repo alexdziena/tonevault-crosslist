@@ -529,3 +529,148 @@ def test_e2e_ebay_draft_publish_row_and_bulk_button(ui_page: Page, isolated_env)
         expect(bulk_btn).to_contain_text("Publish eBay Drafts (0)")
 
 
+def test_e2e_facebook_personal_post_helper_modal_and_extension_autofill(ui_page: Page, isolated_env) -> None:
+    """Verify Guided FB Post Helper modal field copy + live URL linking + Chrome extension content.js autofill."""
+    from pathlib import Path
+
+    from app import create_item_record
+    from marketplaces import toggle_marketplace
+
+    db_path, _ = isolated_env
+    toggle_marketplace("facebook_personal", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    it = create_item_record(
+        {
+            "sku": "FB-UI-PEDAL-1",
+            "title": "Ibanez TS9 Tube Screamer",
+            "brand": "Ibanez",
+            "model": "TS9",
+            "category": "Effects Pedals",
+            "condition": "Excellent",
+            "description": "<p>Classic green overdrive pedal in minty shape.</p>",
+            "base_price": 85.0,
+            "total_quantity": 1,
+            "origin_zip": "11218",
+        },
+        db_path=db_path,
+    )
+
+    page = ui_page
+    page.reload(wait_until="networkidle")
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#panel-inventory")).to_be_visible()
+
+    # Open Guided Post to FB modal
+    page.locator(f".btn-copy-fb-personal[data-item='{it['id']}']").click()
+    dlg = page.locator("#fb-personal-dialog")
+    expect(dlg).to_be_visible()
+    expect(dlg).to_contain_text("Post to Facebook Marketplace (Personal) — FB-UI-PEDAL-1")
+    expect(dlg).to_contain_text("Download Chrome Extension (.zip)")
+    expect(dlg).to_contain_text("Musical Instruments")
+    expect(dlg).to_contain_text("Used - Like New")
+    expect(dlg).to_contain_text("Classic green overdrive pedal in minty shape.")
+
+    # Copy Title and Price fields individually and verify checkmark copied state
+    page.locator(".btn-fb-copy-field[data-fb-field='title']").click()
+    expect(page.locator(".fb-helper-field-row[data-fb-row='title']")).to_have_class(re.compile(r"\bcopied\b"))
+    expect(page.locator(".btn-fb-copy-field[data-fb-field='title']")).to_contain_text("Copied")
+
+    page.locator(".btn-fb-copy-field[data-fb-field='price']").click()
+    expect(page.locator(".fb-helper-field-row[data-fb-row='price']")).to_have_class(re.compile(r"\bcopied\b"))
+
+    # Copy Chrome Extension JSON payload
+    page.locator("#btn-fb-copy-ext-payload").click()
+    expect(page.locator("#btn-fb-copy-ext-payload")).to_contain_text("Payload Copied")
+
+    # Save Live FB Listing URL and verify Unlink + Live Listing link appear
+    _fill_md(page, "fb-live-url-input", "https://www.facebook.com/marketplace/item/777888999000/?ref=share")
+    page.locator("#btn-fb-save-live-url").click()
+    expect(page.locator("#snackbar")).to_contain_text("Linked live Facebook Marketplace (Personal) listing")
+    expect(page.locator("#btn-fb-clear-live-url")).to_be_visible()
+
+    # Close modal and verify Live Listing link appears on the SKU row
+    page.locator("#btn-fb-personal-close").click()
+    expect(dlg).not_to_be_visible()
+    live_link = page.locator("a.listing-link[href='https://www.facebook.com/marketplace/item/777888999000/']")
+    expect(live_link).to_have_count(1)
+
+    # Verify Chrome Extension content.js fills a Facebook Marketplace Create Item DOM cleanly
+    ext_content_js = (
+        Path(__file__).resolve().parent.parent
+        / "chrome_extension"
+        / "fb_marketplace_autofill"
+        / "content.js"
+    ).read_text(encoding="utf-8")
+
+    fb_page = page.context.new_page()
+    try:
+        fb_page.set_content(
+            """
+            <!doctype html>
+            <html><body>
+              <form>
+                <label><span>Title</span><input id="fb-title" type="text" /></label>
+                <label><span>Price</span><input id="fb-price" type="text" /></label>
+                <label><span>Description</span><textarea id="fb-desc"></textarea></label>
+                <label><span>Brand</span><input id="fb-brand" type="text" /></label>
+                <div role="combobox" aria-label="Category" id="fb-cat-btn" onclick="document.getElementById('cat-menu').style.display='block'">Category</div>
+                <div id="cat-menu" role="listbox" style="display:none;">
+                  <div role="option" onclick="window.__pickedCat=this.textContent;document.getElementById('cat-menu').style.display='none'">Musical Instruments</div>
+                </div>
+                <div role="combobox" aria-label="Condition" id="fb-cond-btn" onclick="document.getElementById('cond-menu').style.display='block'">Condition</div>
+                <div id="cond-menu" role="listbox" style="display:none;">
+                  <div role="option" onclick="window.__pickedCond=this.textContent;document.getElementById('cond-menu').style.display='none'">Used - Like New</div>
+                </div>
+              </form>
+            </body></html>
+            """
+        )
+        fb_page.evaluate(
+            """(scriptSrc) => {
+                window.__tvListeners = [];
+                window.chrome = {
+                  runtime: {
+                    onMessage: { addListener: (fn) => window.__tvListeners.push(fn) }
+                  }
+                };
+                (0, eval)(scriptSrc);
+            }""",
+            ext_content_js,
+        )
+        result = fb_page.evaluate(
+            """() => new Promise((resolve) => {
+                window.__tvListeners[0](
+                  {
+                    type: 'TONEVAULT_FB_AUTOFILL',
+                    payload: {
+                      __tonevault_fb: 1,
+                      title: 'Ibanez TS9 Tube Screamer',
+                      price: 85.0,
+                      description: 'Classic green overdrive pedal in minty shape.',
+                      brand: 'Ibanez',
+                      category: 'Musical Instruments',
+                      condition: 'Used - Like New'
+                    }
+                  },
+                  {},
+                  resolve
+                );
+            })"""
+        )
+        assert result["ok"] is True
+        assert "Title" in result["filled"]
+        assert "Price ($85)" in result["filled"]
+        assert "Description" in result["filled"]
+        assert "Brand" in result["filled"]
+        assert "Category (Musical Instruments)" in result["filled"]
+        assert "Condition (Used - Like New)" in result["filled"]
+        assert fb_page.locator("#fb-title").input_value() == "Ibanez TS9 Tube Screamer"
+        assert fb_page.locator("#fb-price").input_value() == "85"
+        assert fb_page.locator("#fb-desc").input_value() == "Classic green overdrive pedal in minty shape."
+        assert fb_page.locator("#fb-brand").input_value() == "Ibanez"
+        assert fb_page.evaluate("() => window.__pickedCat") == "Musical Instruments"
+        assert fb_page.evaluate("() => window.__pickedCond") == "Used - Like New"
+    finally:
+        fb_page.close()
+
+
+

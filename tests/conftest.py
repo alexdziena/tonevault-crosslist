@@ -101,6 +101,10 @@ def ui_page(page, live_server_url: str, request: pytest.FixtureRequest):
     page.on("requestfailed", _on_requestfailed)
     page.set_viewport_size({"width": 1366, "height": 900})
     page.goto(live_server_url, wait_until="networkidle")
+    page.wait_for_function(
+        "() => Boolean(customElements.get('md-dialog') && customElements.get('md-outlined-text-field') && customElements.get('md-switch'))",
+        timeout=15000,
+    )
 
     yield page
 

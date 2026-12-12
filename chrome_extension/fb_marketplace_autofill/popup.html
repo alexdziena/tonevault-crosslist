@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ToneVault FB Auto-Fill</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand">ToneVault &rarr; FB Marketplace</div>
+    <div class="sub">Local auto-filler for facebook.com/marketplace/create/item</div>
+  </header>
+
+  <section class="card" id="preview-card">
+    <div class="row-between">
+      <strong>Loaded Listing</strong>
+      <button type="button" id="btn-read-clip" class="btn-secondary">Read Clipboard</button>
+    </div>
+    <div id="preview-body" class="muted">
+      Click <strong>Copy for Extension</strong> in ToneVault's FB Post Helper modal, then click <strong>Read Clipboard</strong> (or paste JSON below).
+    </div>
+  </section>
+
+  <details class="paste-wrap" id="paste-details">
+    <summary>Or paste ToneVault JSON payload manually</summary>
+    <textarea id="payload-textarea" rows="4" placeholder='{"__tonevault_fb":1,"title":"...","price":199}'></textarea>
+    <button type="button" id="btn-parse-text" class="btn-secondary" style="margin-top:6px;width:100%;">Load Pasted Payload</button>
+  </details>
+
+  <div class="actions">
+    <button type="button" id="btn-autofill" class="btn-primary" disabled>Auto-Fill Facebook Form</button>
+    <button type="button" id="btn-open-fb" class="btn-link">Open FB Create Item Page &nearr;</button>
+  </div>
+
+  <div id="status-box" class="status" hidden></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

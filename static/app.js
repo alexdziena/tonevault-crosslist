@@ -557,13 +557,24 @@ function renderInventory() {
           const fbPersonalControls =
             ch.marketplace_id === 'facebook_personal' && ch.enabled
               ? `<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
-                   <md-filled-tonal-button class="btn-copy-fb-personal" data-item="${esc(item.id)}" title="Copy formatted listing text ready to paste into Facebook Marketplace (Personal)" style="--md-filled-tonal-button-container-height:28px;">
-                     <md-icon slot="icon">content_copy</md-icon>
-                     Copy Listing
+                   ${
+                     ch.is_live_remote && ch.listing_url
+                       ? `<a href="${esc(ch.listing_url)}" target="_blank" rel="noopener" class="listing-link">
+                            Live Listing <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
+                          </a>`
+                       : ''
+                   }
+                   <md-filled-tonal-button class="btn-copy-fb-personal" data-item="${esc(item.id)}" title="Open guided Facebook Marketplace (Personal) post helper with field-by-field copy, photo ZIP download, and Chrome extension auto-fill" style="--md-filled-tonal-button-container-height:28px;">
+                     <md-icon slot="icon">storefront</md-icon>
+                     Post to FB
                    </md-filled-tonal-button>
-                   <a href="https://www.facebook.com/marketplace/create/item" target="_blank" rel="noopener" class="fb-create-link" style="display:inline-flex;align-items:center;gap:3px;font-size:12px;font-weight:600;color:var(--md-sys-color-primary);text-decoration:none;">
-                     Create on FB <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
-                   </a>
+                   ${
+                     !(ch.is_live_remote && ch.listing_url)
+                       ? `<a href="https://www.facebook.com/marketplace/create/item" target="_blank" rel="noopener" class="fb-create-link" style="display:inline-flex;align-items:center;gap:3px;font-size:12px;font-weight:600;color:var(--md-sys-color-primary);text-decoration:none;">
+                            Create on FB <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
+                          </a>`
+                       : ''
+                   }
                  </div>`
               : '';
           const linkCell =
@@ -976,43 +987,8 @@ function renderInventory() {
     })
   );
   document.querySelectorAll('.btn-copy-fb-personal').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const item = (state.data?.items || []).find((i) => i.id === btn.dataset.item);
-      if (!item) return;
-      const fb = item.fb_personal_listing || {};
-      const lines = [
-        `Title: ${fb.title || item.title}`,
-        `Price: $${Number(fb.price ?? item.base_price).toFixed(2)}`,
-        `Category: ${fb.category || 'Musical Instruments'}`,
-        `Condition: ${fb.condition || item.condition}`,
-        fb.brand ? `Brand: ${fb.brand}` : '',
-        fb.model ? `Model: ${fb.model}` : '',
-        fb.location_zip ? `Location ZIP: ${fb.location_zip}` : '',
-        fb.boxed_dimensions ? `Boxed Shipping Size: ${fb.boxed_dimensions}` : '',
-        '',
-        'Description:',
-        fb.description || item.title,
-        '',
-        (fb.photo_urls || []).length ? `Photo URLs:\n${fb.photo_urls.join('\n')}` : '',
-      ].filter((l, idx, arr) => l !== '' || (idx > 0 && arr[idx - 1] !== ''));
-      const text = lines.join('\n').trim();
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(text);
-        } else {
-          const ta = document.createElement('textarea');
-          ta.value = text;
-          ta.style.position = 'fixed';
-          ta.style.opacity = '0';
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          ta.remove();
-        }
-        showSnackbar(`Copied Facebook Marketplace (Personal) listing for ${item.sku} — paste into facebook.com/marketplace/create/item!`);
-      } catch (_) {
-        showSnackbar(`Copy blocked by browser clipboard permissions. Export CSV/JSON for ${item.sku} instead.`, true);
-      }
+    btn.addEventListener('click', () => {
+      openFacebookPersonalModal(btn.dataset.item);
     })
   );
   document.querySelectorAll('.btn-publish-channel').forEach((btn) =>
@@ -1977,6 +1953,7 @@ document.getElementById('item-form')?.addEventListener('submit', (e) => e.preven
     'fee-disclosure-dialog',
     'sku-delete-dialog',
     'intense-delete-dialog',
+    'fb-personal-dialog',
   ]);
 
   document.querySelectorAll('md-dialog').forEach((dlg) => {
@@ -1993,6 +1970,332 @@ document.getElementById('item-form')?.addEventListener('submit', (e) => e.preven
     });
   });
 })();
+
+async function copyTextToClipboard(text) {
+  const val = String(text ?? '');
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(val);
+      return true;
+    } catch (_) {
+      // Fallback below
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = val;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  if (!ok) {
+    throw new Error('Clipboard write blocked by browser permissions.');
+  }
+  return true;
+}
+
+function formatFbPriceInput(priceVal) {
+  const num = Number(priceVal);
+  if (!Number.isFinite(num)) return '';
+  return Number.isInteger(num) ? String(num) : num.toFixed(2).replace(/\.00$/, '');
+}
+
+function openFacebookPersonalModal(itemId) {
+  const item = (state.data?.items || []).find((i) => i.id === itemId);
+  if (!item) return;
+  const fb = item.fb_personal_listing || {};
+  const fbpChannel = (item.channels || []).find((c) => c.marketplace_id === 'facebook_personal');
+  const existingLiveUrl = fbpChannel?.is_live_remote ? fbpChannel.listing_url || '' : '';
+
+  const titleVal = fb.title || item.title || '';
+  const priceNum = Number(fb.price ?? item.base_price);
+  const pricePlain = formatFbPriceInput(priceNum);
+  const priceDisplay = Number.isFinite(priceNum) ? `$${priceNum.toFixed(2)} (copies "${pricePlain}")` : '';
+  const descVal = fb.description || item.title || '';
+  const brandVal = fb.brand || item.brand || '';
+  const zipVal = fb.location_zip || item.origin_zip || '';
+  const categoryVal = fb.category || 'Musical Instruments';
+  const conditionVal = fb.condition || item.condition || '';
+  const boxedVal = fb.boxed_dimensions || '';
+  const photoUrls = (fb.photo_urls || item.image_urls || []).filter((u) => /^https:\/\//i.test(String(u || '')));
+
+  const extPayload = {
+    __tonevault_fb: 1,
+    item_id: item.id,
+    sku: item.sku,
+    title: titleVal,
+    price: Number.isFinite(priceNum) ? Number(priceNum.toFixed(2)) : 0,
+    category: categoryVal,
+    condition: conditionVal,
+    brand: brandVal,
+    model: fb.model || item.model || '',
+    description: descVal,
+    location_zip: zipVal,
+    boxed_dimensions: boxedVal,
+    photo_urls: photoUrls,
+  };
+
+  const fields = [
+    { key: 'title', label: 'Title', display: titleVal, copyVal: titleVal },
+    { key: 'price', label: 'Price', display: priceDisplay, copyVal: pricePlain },
+    { key: 'description', label: 'Description', display: descVal, copyVal: descVal },
+    ...(brandVal ? [{ key: 'brand', label: 'Brand', display: brandVal, copyVal: brandVal }] : []),
+    ...(zipVal ? [{ key: 'location_zip', label: 'Location ZIP', display: zipVal, copyVal: zipVal }] : []),
+  ];
+
+  const fieldRowsHtml = fields
+    .map(
+      (f) => `
+      <div class="fb-helper-field-row" data-fb-row="${esc(f.key)}">
+        <div>
+          <div class="fb-helper-field-label">${esc(f.label)}</div>
+          <div class="fb-helper-field-val">${esc(f.display)}</div>
+        </div>
+        <md-filled-tonal-button class="btn-fb-copy-field" data-fb-field="${esc(f.key)}" style="--md-filled-tonal-button-container-height:30px;">
+          <md-icon slot="icon">content_copy</md-icon>
+          Copy
+        </md-filled-tonal-button>
+      </div>`
+    )
+    .join('');
+
+  const thumbsHtml = photoUrls.length
+    ? `<div class="fb-helper-thumbs">${photoUrls
+        .map(
+          (u, idx) =>
+            `<a href="${esc(u)}" target="_blank" rel="noopener" title="Open Photo #${idx + 1}">
+               <img class="fb-helper-thumb" src="${esc(u)}" alt="Photo ${idx + 1}" loading="lazy" />
+             </a>`
+        )
+        .join('')}</div>`
+    : `<div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">No photo URLs saved on this SKU yet.</div>`;
+
+  const dlg = document.getElementById('fb-personal-dialog');
+  document.getElementById('fb-personal-dialog-title').textContent = `Post to Facebook Marketplace (Personal) — ${item.sku}`;
+  const bodyEl = document.getElementById('fb-personal-dialog-body');
+
+  bodyEl.innerHTML = `
+    <div class="fb-helper-section fb-helper-ext-banner">
+      <div class="fb-helper-section-title">
+        <span>Fast Path: Chrome Extension Auto-Fill</span>
+        <a href="/api/extensions/fb-marketplace-autofill.zip" download="tonevault-fb-marketplace-autofill-extension.zip" style="font-size:12px;font-weight:600;color:var(--md-sys-color-primary);text-decoration:none;">
+          Download Chrome Extension (.zip)
+        </a>
+      </div>
+      <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-bottom:8px;">
+        Copies structured JSON for the local ToneVault Chrome extension, which auto-fills Facebook's Title, Price, Description, and attempts Category/Condition in one click.
+      </div>
+      <div class="btn-row">
+        <md-filled-button id="btn-fb-copy-ext-payload">
+          <md-icon slot="icon">bolt</md-icon>
+          1. Copy for Extension
+        </md-filled-button>
+        <a href="https://www.facebook.com/marketplace/create/item" target="_blank" rel="noopener" style="text-decoration:none;">
+          <md-outlined-button type="button">
+            <md-icon slot="icon">open_in_new</md-icon>
+            2. Open FB Create Page
+          </md-outlined-button>
+        </a>
+      </div>
+      <details style="margin-top:8px;font-size:12px;color:var(--md-sys-color-on-surface-variant);">
+        <summary style="cursor:pointer;font-weight:600;color:var(--md-sys-color-primary);">One-time 30-second Chrome setup</summary>
+        <ol style="margin:6px 0 0 18px;padding:0;line-height:1.5;">
+          <li>Click <strong>Download Chrome Extension (.zip)</strong> above and unzip it.</li>
+          <li>Open <code>chrome://extensions</code> and enable <strong>Developer mode</strong> (top right).</li>
+          <li>Click <strong>Load unpacked</strong> and select the unzipped <code>tonevault-fb-autofill</code> folder.</li>
+          <li>On <code>facebook.com/marketplace/create/item</code>, click the <strong>ToneVault FB Auto-Fill</strong> extension icon and hit <strong>Auto-Fill Facebook Form</strong>.</li>
+        </ol>
+      </details>
+    </div>
+
+    <div class="fb-helper-section">
+      <div class="fb-helper-section-title">
+        <span>Step 1 — Photos (${photoUrls.length})</span>
+        <md-filled-tonal-button id="btn-fb-download-photos" ${photoUrls.length ? '' : 'disabled'} style="--md-filled-tonal-button-container-height:30px;">
+          <md-icon slot="icon">folder_zip</md-icon>
+          Download Photos (.zip)
+        </md-filled-tonal-button>
+      </div>
+      <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">
+        Download the ZIP, double-click to unzip, then drag all photos at once into Facebook Marketplace's photo uploader.
+      </div>
+      ${thumbsHtml}
+    </div>
+
+    <div class="fb-helper-section">
+      <div class="fb-helper-section-title">
+        <span>Step 2 — Field-by-Field Copy (Works in Any Browser)</span>
+        <span style="font-size:11px;font-weight:500;color:var(--md-sys-color-on-surface-variant);">Click Copy on each field &rarr; paste into Facebook</span>
+      </div>
+      ${fieldRowsHtml}
+      <div class="fb-helper-chips">
+        <span class="fb-helper-chip"><strong>Category dropdown:</strong> ${esc(categoryVal)}</span>
+        <span class="fb-helper-chip"><strong>Condition dropdown:</strong> ${esc(conditionVal)}</span>
+        ${boxedVal ? `<span class="fb-helper-chip"><strong>Boxed shipping size:</strong> ${esc(boxedVal)}</span>` : ''}
+      </div>
+    </div>
+
+    <div class="fb-helper-section" style="margin-bottom:0;">
+      <div class="fb-helper-section-title">
+        <span>Step 3 — Track Your Live FB Marketplace Link</span>
+        ${
+          existingLiveUrl
+            ? `<a href="${esc(existingLiveUrl)}" target="_blank" rel="noopener" style="font-size:12px;font-weight:600;color:var(--md-sys-color-primary);text-decoration:none;">Open Live Listing &nearr;</a>`
+            : ''
+        }
+      </div>
+      ${
+        item.is_demo
+          ? `<div style="font-size:12px;color:var(--md-sys-color-error);">Demo items (<code>[TEST/DEMO]</code>) cannot be marked live on Facebook Marketplace.</div>`
+          : `<div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-bottom:8px;">
+               After publishing on Facebook, paste your listing URL below so ToneVault marks this SKU live with a direct link.
+             </div>
+             <div class="fb-helper-live-row">
+               <md-outlined-text-field
+                 id="fb-live-url-input"
+                 label="Facebook Marketplace Listing URL"
+                 placeholder="https://www.facebook.com/marketplace/item/1234567890/"
+                 value="${esc(existingLiveUrl)}"
+                 style="flex:1;min-width:260px;"
+               ></md-outlined-text-field>
+               <md-filled-button id="btn-fb-save-live-url">
+                 <md-icon slot="icon">check_circle</md-icon>
+                 Save Live URL
+               </md-filled-button>
+               ${
+                 existingLiveUrl
+                   ? `<md-outlined-button id="btn-fb-clear-live-url">Unlink</md-outlined-button>`
+                   : ''
+               }
+             </div>`
+      }
+    </div>
+  `;
+
+  // Wire field-by-field copy buttons
+  const fieldLookup = Object.fromEntries(fields.map((f) => [f.key, f]));
+  bodyEl.querySelectorAll('.btn-fb-copy-field').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const f = fieldLookup[btn.dataset.fbField];
+      if (!f) return;
+      try {
+        await copyTextToClipboard(f.copyVal);
+        const row = bodyEl.querySelector(`.fb-helper-field-row[data-fb-row="${CSS.escape(f.key)}"]`);
+        if (row) row.classList.add('copied');
+        btn.innerHTML = '<md-icon slot="icon">check</md-icon>Copied';
+        showSnackbar(`Copied ${f.label} for ${item.sku}`);
+      } catch (err) {
+        showSnackbar(err.message, true);
+      }
+    });
+  });
+
+  // Wire Chrome Extension JSON payload copy
+  bodyEl.querySelector('#btn-fb-copy-ext-payload')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    try {
+      await copyTextToClipboard(JSON.stringify(extPayload));
+      btn.innerHTML = '<md-icon slot="icon">check</md-icon>Payload Copied! Open FB & Click Extension';
+      showSnackbar(`Copied ToneVault extension payload for ${item.sku}. Now open facebook.com/marketplace/create/item and click the ToneVault Chrome extension.`);
+    } catch (err) {
+      showSnackbar(err.message, true);
+    }
+  });
+
+  // Wire Download Photos (.zip)
+  bodyEl.querySelector('#btn-fb-download-photos')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    showSnackbar(`Downloading & zipping ${photoUrls.length} photo(s) for ${item.sku}...`);
+    try {
+      const resp = await fetch(`/api/items/${encodeURIComponent(item.id)}/photos.zip`);
+      if (!resp.ok) {
+        let msg = `Photo ZIP download failed (HTTP ${resp.status})`;
+        try {
+          const data = await resp.json();
+          if (data?.error) msg = data.error;
+        } catch (_) {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const disp = resp.headers.get('Content-Disposition') || '';
+      const match = disp.match(/filename="([^"]+)"/);
+      const filename = match ? match[1] : `${item.sku}-fb-photos.zip`;
+      const count = resp.headers.get('X-Photo-Count') || photoUrls.length;
+      const failed = Number(resp.headers.get('X-Photo-Failed') || 0);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      showSnackbar(
+        `Downloaded ${count} photo(s) in ${filename}${failed ? ` (${failed} failed to fetch)` : ''}. Unzip and drag-and-drop into Facebook!`
+      );
+    } catch (err) {
+      showSnackbar(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Wire Save Live FB Listing URL
+  bodyEl.querySelector('#btn-fb-save-live-url')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    const urlInput = bodyEl.querySelector('#fb-live-url-input');
+    const urlVal = (urlInput?.value || '').trim();
+    if (!urlVal) {
+      showSnackbar('Paste your live https://www.facebook.com/marketplace/item/... URL first.', true);
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/items/${encodeURIComponent(item.id)}/facebook-personal/mark-live`, {
+        method: 'POST',
+        body: JSON.stringify({ listing_url: urlVal }),
+      });
+      state.data = res.state;
+      renderAll();
+      openFacebookPersonalModal(item.id);
+      showSnackbar(`Linked live Facebook Marketplace (Personal) listing for ${item.sku}!`);
+    } catch (err) {
+      showSnackbar(err.message, true);
+      btn.disabled = false;
+    }
+  });
+
+  // Wire Unlink Live FB Listing URL
+  bodyEl.querySelector('#btn-fb-clear-live-url')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/items/${encodeURIComponent(item.id)}/facebook-personal/mark-live`, {
+        method: 'POST',
+        body: JSON.stringify({ clear: true }),
+      });
+      state.data = res.state;
+      renderAll();
+      openFacebookPersonalModal(item.id);
+      showSnackbar(`Unlinked Facebook Marketplace (Personal) listing for ${item.sku}.`);
+    } catch (err) {
+      showSnackbar(err.message, true);
+      btn.disabled = false;
+    }
+  });
+
+  if (!dlg.open) {
+    dlg.show();
+  }
+}
+
+document.getElementById('btn-fb-personal-close')?.addEventListener('click', () => {
+  document.getElementById('fb-personal-dialog')?.close();
+});
 
 async function exportMarketplaceListings(mpId, fmt = 'csv') {
   try {

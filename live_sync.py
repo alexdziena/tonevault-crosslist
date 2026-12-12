@@ -78,17 +78,29 @@ def _build_ebay_inventory_item_body(
     matched_cat: Dict[str, Any],
     image_urls: List[str],
 ) -> Dict[str, Any]:
-    """Build an eBay Sell Inventory Item payload including boxed package weight and dimensions."""
+    """Build an eBay Sell Inventory Item payload including boxed package dimensions, packageType, and Brand/Model/Type aspects."""
     boxed = compute_boxed_dimensions(
         float(item.get("weight_lbs") or 10.0),
         float(item.get("length_in") or 12.0),
         float(item.get("width_in") or 12.0),
         float(item.get("height_in") or 6.0),
     )
+    brand_val = str(item.get("brand") or "Unbranded").strip()[:65] or "Unbranded"
+    model_val = str(item.get("model") or item["title"]).strip()[:65]
+    type_val = matched_cat["category_name"].split(">")[-1].strip()[:65] or "Musical Equipment"
+    cond_low = str(item.get("condition") or "").lower()
+    ebay_cond = "FOR_PARTS_OR_NOT_WORKING" if ("poor" in cond_low or "parts" in cond_low) else "USED_EXCELLENT"
+    aspects: Dict[str, List[str]] = {
+        "Brand": [brand_val],
+        "Type": [type_val],
+    }
+    if model_val:
+        aspects["Model"] = [model_val]
     return {
         "availability": {"shipToLocationAvailability": {"quantity": avail_qty}},
-        "condition": "USED_EXCELLENT",
+        "condition": ebay_cond,
         "packageWeightAndSize": {
+            "packageType": "PACKAGE_THICK_ENVELOPE",
             "dimensions": {
                 "length": boxed["length_in"],
                 "width": boxed["width_in"],
@@ -103,8 +115,8 @@ def _build_ebay_inventory_item_body(
         "product": {
             "title": str(item["title"])[:80],
             "description": str(item.get("description") or item["title"]),
-            "brand": str(item.get("brand") or "Unbranded"),
-            "aspects": {"Type": [matched_cat["category_name"].split(">")[-1].strip()]},
+            "brand": brand_val,
+            "aspects": aspects,
             "imageUrls": image_urls[:12],
         },
     }
@@ -2025,7 +2037,7 @@ def publish_item_to_marketplace(
         ext_id = item["sku"]
         final_state = "draft"
         uploaded_photos = len(image_urls[:12])
-        listing_url = "https://www.ebay.com/sh/lst/active"
+        listing_url = ""
 
     else:
         raise ValueError(f"Unsupported publish channel: {marketplace_id}")
@@ -2685,12 +2697,23 @@ def _publish_ebay_via_sell_inventory_offer(
         if not offer_id:
             raise MarketplaceAuthError("eBay did not return an offerId when creating the Offer.")
 
-    _, pub_raw = _http_request(
-        f"{base}/sell/inventory/v1/offer/{urllib.parse.quote(offer_id)}/publish",
-        method="POST",
-        headers=headers,
-        body=b"",
-    )
+    try:
+        _, pub_raw = _http_request(
+            f"{base}/sell/inventory/v1/offer/{urllib.parse.quote(offer_id)}/publish",
+            method="POST",
+            headers=headers,
+            body=b"",
+        )
+    except Exception as exc:
+        msg = str(exc)
+        low = msg.lower()
+        if "media" in low or "shipping service" in low or "shippingservice" in low:
+            raise MarketplaceAuthError(
+                "eBay rejected publishing due to a shipping service in your Business Policy (for example, USPS Media Mail "
+                "is not allowed for Musical Instruments & Gear). Edit your Shipping Policy at https://www.ebay.com/bp/manage "
+                f"to use USPS Ground Advantage / Priority Mail or UPS Ground, then retry Publish Draft. (eBay detail: {msg})"
+            ) from exc
+        raise
     pub_obj = json.loads(pub_raw) if pub_raw.strip() else {}
     listing_id = str(pub_obj.get("listingId") or "").strip()
     if not listing_id:

@@ -1937,16 +1937,21 @@ def test_ebay_publish_retries_transient_500_25001_and_recognizes_reverb_sku_as_l
     assert pub["external_listing_id"] == "REV-105274144"
     assert len(attempts) == 3  # 2 transient 500/25001 failures + 1 successful retry
     sent_pkg = attempts[-1][2]["packageWeightAndSize"]
+    assert sent_pkg["packageType"] == "PACKAGE_THICK_ENVELOPE"
     assert sent_pkg["weight"] == {"value": 3.25, "unit": "POUND"}
     assert sent_pkg["dimensions"] == {"length": 6, "width": 4, "height": 3, "unit": "INCH"}
+    sent_aspects = attempts[-1][2]["product"]["aspects"]
+    assert sent_aspects["Brand"] == ["Joyo"]
+    assert sent_aspects["Model"] == ["R-11 Baatsin"]
 
-    # Dashboard state must truthfully recognize REV-105274144 on eBay as live remote (not synthetic local draft)
+    # Dashboard state must truthfully recognize REV-105274144 on eBay as an API draft (no misleading Seller Hub active link)
     state = build_dashboard_state(db_path=db_path)
     it = next(i for i in state["items"] if i["id"] == real["id"])
     eb_ch = next(c for c in it["channels"] if c["marketplace_id"] == "ebay")
     assert eb_ch["is_live_remote"] is True
     assert eb_ch["status"] == "draft"
     assert eb_ch["external_listing_id"] == "REV-105274144"
+    assert eb_ch["listing_url"] == ""
 
     # Re-publishing must skip cleanly as already_live without extra HTTP calls
     with patch("urllib.request.urlopen", side_effect=AssertionError("Should skip already_live")):

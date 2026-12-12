@@ -523,9 +523,9 @@ function renderInventory() {
           const statusBadge = !ch.enabled
             ? '<span class="badge badge-secondary">Disabled</span>'
             : ch.is_live_remote && ch.status === 'draft'
-            ? '<span class="badge badge-primary">Draft on Channel</span>'
+            ? `<span class="badge badge-primary">${ch.marketplace_id === 'ebay' ? 'API Draft (Not Live Yet)' : 'Draft on Channel'}</span>`
             : ch.is_live_remote
-            ? '<span class="badge badge-success">Live on Channel</span>'
+            ? `<span class="badge badge-success">${ch.marketplace_id === 'facebook' ? 'In Business Catalog' : 'Live on Channel'}</span>`
             : '<span class="badge badge-warning">Not Published (Local Draft)</span>';
           const matchedCatLine = ch.matched_category_name
             ? `<div style="font-size:11px;color:var(--md-sys-color-on-surface-variant);margin-top:3px;">Category: <strong>${esc(ch.matched_category_name)}</strong>${ch.matched_category_confidence ? ` (${ch.matched_category_confidence}%)` : ''}</div>`
@@ -548,12 +548,22 @@ function renderInventory() {
                  Sync
                </md-outlined-button>`
             : '';
+          const linkLabel =
+            ch.status === 'draft'
+              ? 'View Draft'
+              : ch.marketplace_id === 'facebook'
+              ? 'Business Catalog'
+              : 'Live Listing';
           const linkCell =
-            ch.enabled && ch.is_live_remote && ch.listing_url
+            ch.enabled && ch.is_live_remote
               ? `<div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;">
-                   <a href="${esc(ch.listing_url)}" target="_blank" rel="noopener" class="listing-link">
-                     ${ch.status === 'draft' ? 'View Draft' : 'Live Listing'} <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
-                   </a>
+                   ${
+                     ch.listing_url
+                       ? `<a href="${esc(ch.listing_url)}" target="_blank" rel="noopener" class="listing-link">
+                            ${linkLabel} <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
+                          </a>`
+                       : `<span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);" title="eBay API Inventory Items do not appear in Seller Hub until published live">API Draft (not in Seller Hub until published)</span>`
+                   }
                    ${activateEtsyBtn}
                    ${activateEbayBtn}
                    ${syncLiveBtn}

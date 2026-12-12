@@ -172,16 +172,20 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
                     "synced_attribute_revision": lst["synced_attribute_revision"] if lst else 0,
                     "last_fencing_token": lst["last_fencing_token"] if lst else 0,
                     "listing_url": (
-                        f"https://business.facebook.com/commerce/catalogs/{mp['auth']['shop_or_user_id']}/products/"
-                        if (
-                            mp_id == "facebook"
-                            and mp.get("auth", {}).get("shop_or_user_id")
-                            and (
-                                not lst.get("listing_url")
-                                or "facebook.com/commerce/products/" in str(lst.get("listing_url") or "")
+                        ""
+                        if (mp_id == "ebay" and str(lst.get("status") or "").lower() == "draft")
+                        else (
+                            f"https://business.facebook.com/commerce/catalogs/{mp['auth']['shop_or_user_id']}/products/"
+                            if (
+                                mp_id == "facebook"
+                                and mp.get("auth", {}).get("shop_or_user_id")
+                                and (
+                                    not lst.get("listing_url")
+                                    or "facebook.com/commerce/products/" in str(lst.get("listing_url") or "")
+                                )
                             )
+                            else (lst.get("listing_url") or build_marketplace_listing_url(mp_id, ext_id or ""))
                         )
-                        else (lst.get("listing_url") or build_marketplace_listing_url(mp_id, ext_id or ""))
                     )
                     if (lst and is_live_remote and mp["enabled"])
                     else "",

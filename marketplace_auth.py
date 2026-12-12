@@ -142,11 +142,16 @@ AUTH_SPECS: Dict[str, Dict[str, Any]] = {
         "supports_oauth": False,
         "supports_sandbox": False,
         "auth_type": "graph_token",
-        "default_store_url": "https://www.facebook.com/marketplace/you/selling",
+        "default_store_url": "https://business.facebook.com/commerce/",
         "api_portal_url": "https://developers.facebook.com/apps/",
         "api_portal_label": "Meta Developer Apps",
-        "title": "Meta Commerce Catalog Token",
-        "instructions": "Enter a Meta System User Access Token with BOTH catalog_management + business_management permissions (assigned Full Control / Manage Catalog on the catalog) and your Commerce Catalog ID.",
+        "title": "Meta Commerce Catalog Token (Business Manager — not personal Marketplace)",
+        "instructions": (
+            "Enter a Meta System User Access Token with BOTH catalog_management + business_management permissions "
+            "(assigned Full Control / Manage Catalog on the catalog) and your Commerce Catalog ID. "
+            "Note: Meta provides no public API for personal facebook.com/marketplace/you/selling listings — "
+            "this API publishes to your Facebook Business Commerce Catalog / Facebook Shop."
+        ),
         "fields": [
             {"key": "access_token", "label": "Meta Graph API Access Token", "secret": True, "required": True},
             {"key": "shop_or_user_id", "label": "Meta Commerce Catalog ID", "secret": False, "required": True},

@@ -83,7 +83,7 @@ from paxos_consensus import (
     release_cart_reservation,
 )
 from pricing import CircularPricingError, resolve_all_marketplace_prices, update_marketplace_pricing_rule
-from shipping_optimizer import compare_shipping_options, compute_boxed_dimensions
+from shipping_optimizer import compare_shipping_options, compute_boxed_dimensions, get_item_shipping_policy_warnings
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -209,6 +209,31 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
             float(item["height_in"]),
         )
         item["boxed_dimensions"] = boxed
+        item["shipping_warnings"] = get_item_shipping_policy_warnings(boxed)
+        from category_matcher import match_channel_category
+        from inventory_ops import _map_channel_condition, _strip_html_plain
+
+        fbp_cat = match_channel_category(
+            "facebook_personal",
+            item.get("category", ""),
+            title=item.get("title", ""),
+            brand=item.get("brand", ""),
+            model=item.get("model", ""),
+        )
+        fbp_price = resolved.get("facebook_personal", float(item["base_price"]))
+        fbp_cond = _map_channel_condition("facebook_personal", item.get("condition", ""))
+        item["fb_personal_listing"] = {
+            "title": str(item["title"])[:99],
+            "price": round(float(fbp_price), 2),
+            "category": fbp_cat["category_name"],
+            "condition": fbp_cond,
+            "brand": str(item.get("brand") or ""),
+            "model": str(item.get("model") or ""),
+            "description": _strip_html_plain(item.get("description") or item["title"]),
+            "location_zip": str(item.get("origin_zip") or ""),
+            "boxed_dimensions": f"{boxed['weight_lbs']:g} lbs, {boxed['length_in']}x{boxed['width_in']}x{boxed['height_in']}\"",
+            "photo_urls": item["image_urls"][:10],
+        }
         item["shipping_preview"] = compare_shipping_options(
             weight_lbs=boxed["weight_lbs"],
             length_in=boxed["length_in"],

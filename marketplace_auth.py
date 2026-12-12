@@ -157,6 +157,21 @@ AUTH_SPECS: Dict[str, Dict[str, Any]] = {
             {"key": "shop_or_user_id", "label": "Meta Commerce Catalog ID", "secret": False, "required": True},
         ],
     },
+    "facebook_personal": {
+        "supports_live_api": False,
+        "supports_oauth": False,
+        "supports_sandbox": False,
+        "auth_type": "csv_only",
+        "default_store_url": "https://www.facebook.com/marketplace/you/selling",
+        "api_portal_url": "https://www.facebook.com/marketplace/create/item",
+        "api_portal_label": "Create Personal FB Listing",
+        "title": "Facebook Marketplace (Personal — Copy Listing & CSV/JSON Export)",
+        "instructions": (
+            "Meta does not expose a public API for personal facebook.com/marketplace/you/selling listings. "
+            "Use the 1-click Copy Listing buttons on Inventory rows or Export Channel CSV/JSON to post quickly."
+        ),
+        "fields": [],
+    },
     "sweetwater": {
         "supports_live_api": False,
         "supports_oauth": False,

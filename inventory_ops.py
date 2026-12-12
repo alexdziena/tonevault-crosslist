@@ -690,13 +690,64 @@ EXPORT_CHANNEL_SPECS: Dict[str, Dict[str, Any]] = {
             "quantity",
         ],
     },
+    "facebook_personal": {
+        "label": "Facebook Marketplace (Personal)",
+        "filename_prefix": "facebook-marketplace-personal",
+        "max_rows": 500,
+        "columns": [
+            "title",
+            "price",
+            "category",
+            "condition",
+            "brand",
+            "model",
+            "year",
+            "finish",
+            "description",
+            "location_zip",
+            "delivery_method",
+            "shipping_price",
+            "weight_lbs",
+            "boxed_dimensions",
+            "photo_urls",
+            "sku",
+            "quantity",
+        ],
+    },
 }
+
+
+def _strip_html_plain(text: str) -> str:
+    """Convert HTML descriptions to clean plain text suitable for personal Facebook Marketplace copy/paste."""
+    s = str(text or "")
+    s = re.sub(r"</(?:p|div|li|h[1-6]|tr)>", "\n", s, flags=re.IGNORECASE)
+    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.IGNORECASE)
+    s = re.sub(r"<li[^>]*>", "• ", s, flags=re.IGNORECASE)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = (
+        s.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", '"')
+        .replace("&#39;", "'")
+    )
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in s.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(ln for ln in lines if ln)).strip()
 
 
 def _map_channel_condition(marketplace_id: str, condition: str) -> str:
     low = (condition or "").strip().lower()
     if marketplace_id == "sweetwater":
         return _map_gx_condition(condition)
+    if marketplace_id == "facebook_personal":
+        if "brand new" in low or low == "new":
+            return "New"
+        if "mint" in low or "excellent" in low or "like new" in low:
+            return "Used - Like New"
+        if "very good" in low or "good" in low:
+            return "Used - Good"
+        return "Used - Fair"
     if marketplace_id == "mercari":
         if "mint" in low or "new" in low or "excellent" in low:
             return "Like new"
@@ -907,6 +958,32 @@ def export_marketplace_listings(
                 "model": item.get("model") or "",
                 "year": item.get("year") or "",
                 "finish": item.get("finish_color") or "",
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
+        elif mp_id == "facebook_personal":
+            try:
+                imgs = json.loads(item.get("image_urls_json") or "[]")
+                if not isinstance(imgs, list):
+                    imgs = []
+            except Exception:
+                imgs = []
+            rec = {
+                "title": str(item["title"])[:99],
+                "price": f"{price_val:.2f}",
+                "category": matched_cat_name,
+                "condition": mapped_cond,
+                "brand": item.get("brand") or "",
+                "model": item.get("model") or "",
+                "year": item.get("year") or "",
+                "finish": item.get("finish_color") or "",
+                "description": _strip_html_plain(desc),
+                "location_zip": item_origin_zip,
+                "delivery_method": "Local pickup & shipping",
+                "shipping_price": f"{shipping_price:.2f}",
+                "weight_lbs": f"{weight_lbs:.1f}",
+                "boxed_dimensions": f"{boxed['length_in']}x{boxed['width_in']}x{boxed['height_in']} in",
+                "photo_urls": " | ".join(str(u) for u in imgs[:10] if u),
                 "sku": item.get("sku") or "",
                 "quantity": str(qty_int),
             }

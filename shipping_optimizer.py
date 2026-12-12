@@ -29,13 +29,143 @@ def compute_boxed_dimensions(
     width_in: float,
     height_in: float,
 ) -> Dict[str, Any]:
-    """Derive boxed shipping weight (+2 lbs) and dimensions (+10% each, always rounded up to the nearest inch) from SKU specs."""
+    """Derive boxed shipping weight (+2 lbs) and sorted dimensions (L >= W >= H, +10% each rounded up to nearest inch)."""
     raw_w = max(0.0, float(weight_lbs or 0.0))
+    dims = sorted(
+        [_ceil_boxed_inch(length_in), _ceil_boxed_inch(width_in), _ceil_boxed_inch(height_in)],
+        reverse=True,
+    )
     return {
         "weight_lbs": round(raw_w + 2.0, 2),
-        "length_in": _ceil_boxed_inch(length_in),
-        "width_in": _ceil_boxed_inch(width_in),
-        "height_in": _ceil_boxed_inch(height_in),
+        "length_in": dims[0],
+        "width_in": dims[1],
+        "height_in": dims[2],
+    }
+
+
+# Carrier domestic service limits used for proactive shipping policy compatibility checks
+_EBAY_SERVICE_LIMITS: List[tuple[str, Dict[str, Any]]] = [
+    ("USPSFirstClass", {"label": "USPS First Class", "max_weight_lbs": 1.0, "max_length_in": 22, "max_lpg_in": 84}),
+    ("USPSPriority", {"label": "USPS Priority Mail", "max_weight_lbs": 70.0, "max_length_in": 70, "max_lpg_in": 108}),
+    ("USPSGroundAdvantage", {"label": "USPS Ground Advantage", "max_weight_lbs": 70.0, "max_length_in": 70, "max_lpg_in": 130}),
+    ("USPSParcel", {"label": "USPS Parcel Select", "max_weight_lbs": 70.0, "max_length_in": 70, "max_lpg_in": 130}),
+    ("USPSRetailGround", {"label": "USPS Retail Ground", "max_weight_lbs": 70.0, "max_length_in": 70, "max_lpg_in": 130}),
+    ("US_UPSSurePost", {"label": "UPS SurePost", "max_weight_lbs": 70.0, "max_length_in": 60, "max_lpg_in": 130}),
+    ("FedExSmartPost", {"label": "FedEx Ground Economy", "max_weight_lbs": 70.0, "max_length_in": 60, "max_lpg_in": 130}),
+    ("UPS", {"label": "UPS", "max_weight_lbs": 150.0, "max_length_in": 108, "max_lpg_in": 165}),
+    ("FedEx", {"label": "FedEx", "max_weight_lbs": 150.0, "max_length_in": 108, "max_lpg_in": 165}),
+    ("USPS", {"label": "USPS", "max_weight_lbs": 70.0, "max_length_in": 70, "max_lpg_in": 108}),
+]
+
+
+def get_item_shipping_policy_warnings(boxed: Dict[str, Any]) -> List[str]:
+    """Return proactive domestic carrier/policy compatibility warnings for a boxed item."""
+    w = float(boxed.get("weight_lbs") or 0.0)
+    dims = sorted(
+        [int(boxed.get("length_in") or 1), int(boxed.get("width_in") or 1), int(boxed.get("height_in") or 1)],
+        reverse=True,
+    )
+    longest, second, third = dims[0], dims[1], dims[2]
+    lpg = longest + 2 * (second + third)
+    warnings: List[str] = []
+    if w > 150.0 or lpg > 165:
+        warnings.append(
+            f"Boxed size ({w:g} lbs, {longest}x{second}x{third}\", L+G={lpg}\") exceeds standard UPS/FedEx parcel limits (150 lbs / 165\" L+G) — freight or local pickup required."
+        )
+    elif w > 70.0 or lpg > 130:
+        warnings.append(
+            f"Boxed size ({w:g} lbs, {longest}x{second}x{third}\", L+G={lpg}\") exceeds USPS domestic limits (70 lbs / 130\" L+G) — use a UPS/FedEx shipping policy (not USPS-only)."
+        )
+    elif lpg > 108:
+        warnings.append(
+            f"Boxed L+G is {lpg}\" (>108\" USPS Priority Mail limit) — ensure USPS Ground Advantage or UPS/FedEx is enabled in your Etsy/eBay shipping policy."
+        )
+    if longest > 48:
+        warnings.append(
+            f"Boxed length ({longest}\") exceeds 48\" — expect carrier oversized-length surcharges on USPS/UPS/FedEx."
+        )
+    return warnings
+
+
+def validate_ebay_fulfillment_policy_for_item(
+    policy: Optional[Dict[str, Any]],
+    boxed: Dict[str, Any],
+    item_category: str = "",
+) -> Dict[str, Any]:
+    """Check whether an eBay Fulfillment Business Policy can legally and physically ship a boxed musical gear item."""
+    if not policy:
+        return {"compatible": True, "policy_name": "", "blocking_errors": [], "warnings": []}
+
+    policy_name = str(policy.get("name") or policy.get("fulfillmentPolicyId") or "eBay Shipping Policy")
+    w = float(boxed.get("weight_lbs") or 0.0)
+    dims = sorted(
+        [int(boxed.get("length_in") or 1), int(boxed.get("width_in") or 1), int(boxed.get("height_in") or 1)],
+        reverse=True,
+    )
+    longest, second, third = dims[0], dims[1], dims[2]
+    lpg = longest + 2 * (second + third)
+
+    domestic_services: List[str] = []
+    for opt in policy.get("shippingOptions") or []:
+        if str(opt.get("optionType") or "DOMESTIC").upper() != "DOMESTIC":
+            continue
+        for svc in opt.get("shippingServices") or []:
+            code = str(svc.get("shippingServiceCode") or "").strip()
+            if code:
+                domestic_services.append(code)
+
+    blocking: List[str] = []
+    warnings: List[str] = []
+    compatible_services: List[str] = []
+    incompatible_reasons: List[str] = []
+
+    for code in domestic_services:
+        low = code.lower()
+        if "media" in low:
+            blocking.append(
+                f"Shipping policy '{policy_name}' includes '{code}' (USPS Media Mail), which eBay prohibits for "
+                f"Musical Instruments & Gear ('{item_category or 'Musical Instruments'}'). Remove Media Mail at https://www.ebay.com/bp/manage."
+            )
+            continue
+
+        matched_limit: Optional[Dict[str, Any]] = None
+        for prefix, lim in _EBAY_SERVICE_LIMITS:
+            if code.lower().startswith(prefix.lower()):
+                matched_limit = lim
+                break
+        if not matched_limit:
+            compatible_services.append(code)
+            continue
+
+        reasons: List[str] = []
+        if w > matched_limit["max_weight_lbs"]:
+            reasons.append(f"weight {w:g} lbs > {matched_limit['max_weight_lbs']:g} lb max")
+        if longest > matched_limit["max_length_in"]:
+            reasons.append(f"length {longest}\" > {matched_limit['max_length_in']}\" max")
+        if lpg > matched_limit["max_lpg_in"]:
+            reasons.append(f"L+G {lpg}\" > {matched_limit['max_lpg_in']}\" max")
+        if reasons:
+            incompatible_reasons.append(f"{code} ({', '.join(reasons)})")
+        else:
+            compatible_services.append(code)
+
+    if domestic_services and not compatible_services and not blocking:
+        blocking.append(
+            f"None of the services in eBay shipping policy '{policy_name}' can ship this boxed item "
+            f"({w:g} lbs, {longest}x{second}x{third}\", L+G={lpg}\"): {'; '.join(incompatible_reasons)}. "
+            "Update your shipping policy at https://www.ebay.com/bp/manage."
+        )
+    elif incompatible_reasons:
+        warnings.append(
+            f"Some services in eBay policy '{policy_name}' cannot carry {w:g} lbs / {longest}x{second}x{third}\": "
+            + "; ".join(incompatible_reasons)
+        )
+
+    return {
+        "compatible": len(blocking) == 0,
+        "policy_name": policy_name,
+        "blocking_errors": blocking,
+        "warnings": warnings,
     }
 
 

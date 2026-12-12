@@ -18,7 +18,7 @@ from xml.sax.saxutils import escape as xml_escape
 from category_matcher import match_channel_category
 from db import get_app_settings, get_connection, log_sync_event, row_to_dict
 from marketplace_auth import MarketplaceAuthError, _get_ssl_context, _http_request, refresh_marketplace_token
-from shipping_optimizer import compute_boxed_dimensions
+from shipping_optimizer import compute_boxed_dimensions, validate_ebay_fulfillment_policy_for_item
 
 
 _SYNTHETIC_LOCAL_RE = re.compile(
@@ -100,7 +100,7 @@ def _build_ebay_inventory_item_body(
         "availability": {"shipToLocationAvailability": {"quantity": avail_qty}},
         "condition": ebay_cond,
         "packageWeightAndSize": {
-            "packageType": "PACKAGE_THICK_ENVELOPE",
+            "packageType": "MAILING_BOX",
             "dimensions": {
                 "length": boxed["length_in"],
                 "width": boxed["width_in"],
@@ -2236,12 +2236,25 @@ def push_live_attributes_to_marketplace(
             "item_height": boxed["height_in"],
             "item_dimensions_unit": "in",
         }
-        status_code, _ = _http_request(
-            f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings/{urllib.parse.quote(ext_id)}",
-            method="PATCH",
-            headers={**base_headers, "Content-Type": "application/json"},
-            body=json.dumps(patch_payload).encode("utf-8"),
-        )
+        try:
+            status_code, _ = _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings/{urllib.parse.quote(ext_id)}",
+                method="PATCH",
+                headers={**base_headers, "Content-Type": "application/json"},
+                body=json.dumps(patch_payload).encode("utf-8"),
+            )
+        except Exception as exc:
+            msg = str(exc)
+            if "unable to ship domestically" in msg.lower():
+                lpg = boxed["length_in"] + 2 * (boxed["width_in"] + boxed["height_in"])
+                raise MarketplaceAuthError(
+                    f"Etsy shipping profile rejected boxed dimensions ({boxed['weight_lbs']:g} lbs, "
+                    f"{boxed['length_in']}x{boxed['width_in']}x{boxed['height_in']}\", L+G={lpg}\"). "
+                    "Check that your Etsy Calculated Shipping profile & Shop Manager -> Settings -> Shipping settings -> "
+                    "Package preferences support this box size/carrier (USPS Priority max 108\" L+G / Ground Advantage max 130\" L+G / 70 lbs). "
+                    f"(Etsy detail: {msg})"
+                ) from exc
+            raise
 
     elif marketplace_id == "reverb":
         base = "https://sandbox.reverb.com/api" if use_sandbox else "https://api.reverb.com/api"
@@ -2552,14 +2565,14 @@ def bulk_activate_etsy_drafts(
     }
 
 
-def _get_ebay_business_policies(base: str, headers: Dict[str, str]) -> Optional[Dict[str, str]]:
+def _get_ebay_business_policies(base: str, headers: Dict[str, str]) -> Optional[Dict[str, Any]]:
     """Fetch default US eBay Business Policies, returning None if account is not opted in (errorId 20403)."""
     policy_specs = [
         ("fulfillment", f"{base}/sell/account/v1/fulfillment_policy?marketplace_id=EBAY_US", "fulfillmentPolicies", "fulfillmentPolicyId"),
         ("payment", f"{base}/sell/account/v1/payment_policy?marketplace_id=EBAY_US", "paymentPolicies", "paymentPolicyId"),
         ("return", f"{base}/sell/account/v1/return_policy?marketplace_id=EBAY_US", "returnPolicies", "returnPolicyId"),
     ]
-    resolved: Dict[str, str] = {}
+    resolved: Dict[str, Any] = {}
     for key, url, list_key, id_key in policy_specs:
         try:
             _, raw = _http_request(url, headers=headers)
@@ -2577,6 +2590,8 @@ def _get_ebay_business_policies(base: str, headers: Dict[str, str]) -> Optional[
         if not pid:
             return None
         resolved[id_key] = pid
+        if key == "fulfillment":
+            resolved["fulfillment_policy"] = chosen
     return resolved
 
 
@@ -2624,10 +2639,24 @@ def _publish_ebay_via_sell_inventory_offer(
     price: float,
     matched_cat: Dict[str, Any],
     image_urls: List[str],
-    policies: Dict[str, str],
+    policies: Dict[str, Any],
     settings: Dict[str, Any],
-) -> str:
-    """Create (or reuse) an eBay Sell Inventory Offer and publish it, returning the live eBay listingId."""
+) -> Tuple[str, List[str]]:
+    """Create (or reuse) an eBay Sell Inventory Offer and publish it, returning (live listingId, policy_warnings)."""
+    boxed = compute_boxed_dimensions(
+        float(item.get("weight_lbs") or 10.0),
+        float(item.get("length_in") or 12.0),
+        float(item.get("width_in") or 12.0),
+        float(item.get("height_in") or 6.0),
+    )
+    policy_check = validate_ebay_fulfillment_policy_for_item(
+        policies.get("fulfillment_policy"),
+        boxed,
+        item_category=str(item.get("category") or ""),
+    )
+    if not policy_check["compatible"]:
+        raise MarketplaceAuthError("Shipping policy incompatible: " + " ".join(policy_check["blocking_errors"]))
+
     headers = {
         "Authorization": f"Bearer {cred['access_token']}",
         "Content-Type": "application/json",
@@ -2637,7 +2666,7 @@ def _publish_ebay_via_sell_inventory_offer(
     sku = str(item["sku"])
     sku_q = urllib.parse.quote(sku)
 
-    # Ensure Inventory Item is current (including boxed packageWeightAndSize)
+    # Ensure Inventory Item is current (including boxed MAILING_BOX packageWeightAndSize)
     inv_body = _build_ebay_inventory_item_body(item, avail_qty, matched_cat, image_urls)
     _ebay_inventory_put(
         f"{base}/sell/inventory/v1/inventory_item/{sku_q}",
@@ -2672,7 +2701,7 @@ def _publish_ebay_via_sell_inventory_offer(
             if str(off.get("status") or "").upper() == "PUBLISHED":
                 existing_lid = str((off.get("listing") or {}).get("listingId") or "").strip()
                 if existing_lid:
-                    return existing_lid
+                    return existing_lid, policy_check["warnings"]
         if existing_offers:
             offer_id = str(existing_offers[0].get("offerId") or "").strip()
     except Exception as exc:
@@ -2718,7 +2747,7 @@ def _publish_ebay_via_sell_inventory_offer(
     listing_id = str(pub_obj.get("listingId") or "").strip()
     if not listing_id:
         raise MarketplaceAuthError(f"eBay published Offer {offer_id} without returning a listingId.")
-    return listing_id
+    return listing_id, policy_check["warnings"]
 
 
 def _publish_ebay_via_trading_api(
@@ -2819,6 +2848,7 @@ def _publish_ebay_via_trading_api(
         f"{specifics_xml}"
         "<ShippingPackageDetails>"
         "<MeasurementUnit>English</MeasurementUnit>"
+        "<ShippingPackage>MailingBoxes</ShippingPackage>"
         f'<PackageDepth unit="inches">{boxed["height_in"]}</PackageDepth>'
         f'<PackageLength unit="inches">{boxed["length_in"]}</PackageLength>'
         f'<PackageWidth unit="inches">{boxed["width_in"]}</PackageWidth>'
@@ -2966,9 +2996,10 @@ def activate_ebay_draft(
         "Accept": "application/json",
     }
     policies = _get_ebay_business_policies(base, api_headers)
+    policy_warnings: List[str] = []
     if policies:
         publish_method = "sell_inventory_offer"
-        listing_id = _publish_ebay_via_sell_inventory_offer(
+        listing_id, policy_warnings = _publish_ebay_via_sell_inventory_offer(
             base=base,
             cred=cred,
             item=item,
@@ -3026,6 +3057,7 @@ def activate_ebay_draft(
             "status": "active",
             "publish_method": publish_method,
             "matched_category": matched_cat,
+            "policy_warnings": policy_warnings,
         },
         db_path=db_path,
     )
@@ -3040,6 +3072,7 @@ def activate_ebay_draft(
         "status": "active",
         "publish_method": publish_method,
         "matched_category": matched_cat,
+        "policy_warnings": policy_warnings,
     }
 
 

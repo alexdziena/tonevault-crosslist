@@ -554,8 +554,22 @@ function renderInventory() {
               : ch.marketplace_id === 'facebook'
               ? 'Business Catalog'
               : 'Live Listing';
+          const fbPersonalControls =
+            ch.marketplace_id === 'facebook_personal' && ch.enabled
+              ? `<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
+                   <md-filled-tonal-button class="btn-copy-fb-personal" data-item="${esc(item.id)}" title="Copy formatted listing text ready to paste into Facebook Marketplace (Personal)" style="--md-filled-tonal-button-container-height:28px;">
+                     <md-icon slot="icon">content_copy</md-icon>
+                     Copy Listing
+                   </md-filled-tonal-button>
+                   <a href="https://www.facebook.com/marketplace/create/item" target="_blank" rel="noopener" class="fb-create-link" style="display:inline-flex;align-items:center;gap:3px;font-size:12px;font-weight:600;color:var(--md-sys-color-primary);text-decoration:none;">
+                     Create on FB <span class="material-symbols-rounded" style="font-size:15px;">open_in_new</span>
+                   </a>
+                 </div>`
+              : '';
           const linkCell =
-            ch.enabled && ch.is_live_remote
+            fbPersonalControls
+              ? fbPersonalControls
+              : ch.enabled && ch.is_live_remote
               ? `<div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;">
                    ${
                      ch.listing_url
@@ -598,6 +612,13 @@ function renderInventory() {
         })
         .join('');
 
+      const shipWarnHtml = (item.shipping_warnings || []).length
+        ? `<div style="margin-top:8px;padding:8px 10px;border-radius:10px;background:var(--md-sys-color-warning-container);color:var(--md-sys-color-on-warning-container);font-size:12px;display:flex;align-items:flex-start;gap:6px;">
+             <span class="material-symbols-rounded" style="font-size:16px;margin-top:1px;">warning</span>
+             <div><strong>Shipping Policy Alert:</strong> ${item.shipping_warnings.map((w) => esc(w)).join(' ')}</div>
+           </div>`
+        : '';
+
       return `
         <div class="item-card ${isSelected ? 'selected-item-card' : ''}">
           <div class="item-header">
@@ -623,6 +644,7 @@ function renderInventory() {
                 Boxed (+2lb/+10%): <strong>${item.boxed_dimensions?.weight_lbs ?? item.weight_lbs} lbs, ${item.boxed_dimensions?.length_in ?? item.length_in}x${item.boxed_dimensions?.width_in ?? item.width_in}x${item.boxed_dimensions?.height_in ?? item.height_in}"</strong> &bull;
                 Best Est. Ship: <strong>${money(item.shipping_preview.recommended.cost)}</strong> (${esc(item.shipping_preview.recommended.provider)})
               </div>
+              ${shipWarnHtml}
             </div>
             <div class="btn-row">
               <md-filled-tonal-button class="btn-edit-item" data-item="${esc(item.id)}">
@@ -763,7 +785,8 @@ function renderInventory() {
       <div class="btn-row">
         <span class="material-symbols-rounded" style="color:var(--md-sys-color-primary);">ios_share</span>
         <strong>Export Channel CSV/JSON:</strong>
-        <select id="export-channel-select" class="inline-input" style="width:auto;min-width:190px;" ${items.length ? '' : 'disabled'}>
+        <select id="export-channel-select" class="inline-input" style="width:auto;min-width:210px;" ${items.length ? '' : 'disabled'}>
+          <option value="facebook_personal">Facebook Marketplace (Personal)</option>
           <option value="mercari">Mercari</option>
           <option value="offerup">OfferUp (Local Pickup)</option>
           <option value="poshmark">Poshmark</option>
@@ -939,11 +962,56 @@ function renderInventory() {
         } else {
           const catText = formatCategoryBadgeText(r.matched_category);
           const catPart = catText ? ` • Category: ${catText}` : '';
-          showSnackbar(`Published eBay draft live (Item ID: ${r.external_listing_id})${catPart}!`, false, 8000);
+          const warnPart = (r.policy_warnings || []).length ? ` • Shipping alert: ${r.policy_warnings.join(' ')}` : '';
+          showSnackbar(
+            `Published eBay draft live (Item ID: ${r.external_listing_id})${catPart}${warnPart}!`,
+            (r.policy_warnings || []).length > 0,
+            8000
+          );
         }
       } catch (err) {
         btn.disabled = false;
         showSnackbar(err.message, true);
+      }
+    })
+  );
+  document.querySelectorAll('.btn-copy-fb-personal').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const item = (state.data?.items || []).find((i) => i.id === btn.dataset.item);
+      if (!item) return;
+      const fb = item.fb_personal_listing || {};
+      const lines = [
+        `Title: ${fb.title || item.title}`,
+        `Price: $${Number(fb.price ?? item.base_price).toFixed(2)}`,
+        `Category: ${fb.category || 'Musical Instruments'}`,
+        `Condition: ${fb.condition || item.condition}`,
+        fb.brand ? `Brand: ${fb.brand}` : '',
+        fb.model ? `Model: ${fb.model}` : '',
+        fb.location_zip ? `Location ZIP: ${fb.location_zip}` : '',
+        fb.boxed_dimensions ? `Boxed Shipping Size: ${fb.boxed_dimensions}` : '',
+        '',
+        'Description:',
+        fb.description || item.title,
+        '',
+        (fb.photo_urls || []).length ? `Photo URLs:\n${fb.photo_urls.join('\n')}` : '',
+      ].filter((l, idx, arr) => l !== '' || (idx > 0 && arr[idx - 1] !== ''));
+      const text = lines.join('\n').trim();
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        showSnackbar(`Copied Facebook Marketplace (Personal) listing for ${item.sku} — paste into facebook.com/marketplace/create/item!`);
+      } catch (_) {
+        showSnackbar(`Copy blocked by browser clipboard permissions. Export CSV/JSON for ${item.sku} instead.`, true);
       }
     })
   );

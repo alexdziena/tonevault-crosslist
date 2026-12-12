@@ -26,8 +26,12 @@ def test_state_and_fee_disclosure_gate(api_client: requests.Session, live_server
     state_resp = api_client.get(f"{live_server_url}/api/state")
     assert state_resp.status_code == 200
     data = state_resp.json()
-    assert len(data["marketplaces"]) == 10
+    assert len(data["marketplaces"]) == 11
     assert any(m["id"] == "depop" for m in data["marketplaces"])
+    assert any(m["id"] == "facebook_personal" for m in data["marketplaces"])
+    fbp_csv = api_client.get(f"{live_server_url}/api/export/facebook_personal.csv")
+    assert fbp_csv.status_code == 200
+    assert "boxed_dimensions" in fbp_csv.text
     assert len(data["items"]) == 4
     assert all(it["is_demo"] is True and "[TEST/DEMO]" in it["title"] for it in data["items"])
 

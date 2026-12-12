@@ -30,9 +30,10 @@ def test_e2e_channels_store_api_links_fee_disclosure_and_theme(ui_page: Page) ->
     page = ui_page
     expect(page.locator("#page-title")).to_contain_text("Marketplaces")
 
-    # All 10 marketplaces appear with Store Homepage & API portal links (including Depop)
-    expect(page.locator("#panel-marketplaces .m3-card")).to_have_count(10)
+    # All 11 marketplaces appear with Store Homepage & API portal links (including Depop & Facebook Marketplace Personal)
+    expect(page.locator("#panel-marketplaces .m3-card")).to_have_count(11)
     expect(page.locator("#panel-marketplaces")).to_contain_text("Depop")
+    expect(page.locator("#panel-marketplaces")).to_contain_text("Facebook Marketplace (Personal)")
     reverb_store = page.locator("#panel-marketplaces a[href*='reverb.com/my/selling']")
     reverb_api = page.locator("#panel-marketplaces a[href*='reverb.com/my/api_settings']")
     expect(reverb_store).to_be_visible()
@@ -50,7 +51,7 @@ def test_e2e_channels_store_api_links_fee_disclosure_and_theme(ui_page: Page) ->
     # Enable Reverb & eBay via switch -> Fee Disclosure acceptance
     _enable_channel_via_ui(page, "reverb")
     _enable_channel_via_ui(page, "ebay")
-    expect(page.locator("#kpi-strip")).to_contain_text("2 / 10")
+    expect(page.locator("#kpi-strip")).to_contain_text("2 / 11")
 
     # Toggle Material 3 Light/Dark theme
     page.locator("#btn-theme-toggle").click()
@@ -63,9 +64,12 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     page = ui_page
     _enable_channel_via_ui(page, "reverb")
     _enable_channel_via_ui(page, "ebay")
+    _enable_channel_via_ui(page, "facebook_personal")
 
     page.locator("button.rail-item[data-tab='inventory']").click()
     expect(page.locator("#panel-inventory .item-card")).to_have_count(4)
+    expect(page.locator(".btn-copy-fb-personal")).to_have_count(4)
+    expect(page.locator("#export-channel-select option[value='facebook_personal']")).to_have_count(1)
 
     # Create new gear item via Add Gear modal
     page.locator("#btn-open-new-item").click()

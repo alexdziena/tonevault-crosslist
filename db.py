@@ -440,6 +440,11 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 "UPDATE marketplaces SET cart_feasibility_note = ? WHERE id = 'depop' AND cart_feasibility_note LIKE '%does not provide a public personal seller API%'",
                 (mp["cart_feasibility_note"],),
             )
+        if mp["id"] == "facebook":
+            conn.execute(
+                "UPDATE marketplaces SET name = ?, domain = ?, cart_feasibility_note = ? WHERE id = 'facebook' AND name = 'Facebook Marketplace'",
+                (mp["name"], mp["domain"], mp["cart_feasibility_note"]),
+            )
 
     # Seed sample musical gear if items table is empty
     count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]

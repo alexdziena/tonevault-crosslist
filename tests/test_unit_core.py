@@ -55,7 +55,8 @@ def test_fee_disclosure_required_before_enable_and_hidden_fees_accurate(isolated
 
 
 @pytest.mark.parametrize(
-    "mp_id", ["reverb", "sweetwater", "ebay", "etsy", "mercari", "facebook", "bonanza", "poshmark", "offerup", "depop"]
+    "mp_id",
+    ["reverb", "sweetwater", "ebay", "etsy", "mercari", "facebook", "facebook_personal", "bonanza", "poshmark", "offerup", "depop"],
 )
 def test_all_marketplaces_expose_disclosure_and_urls(isolated_env, mp_id: str) -> None:
     db_path, _ = isolated_env
@@ -1937,7 +1938,7 @@ def test_ebay_publish_retries_transient_500_25001_and_recognizes_reverb_sku_as_l
     assert pub["external_listing_id"] == "REV-105274144"
     assert len(attempts) == 3  # 2 transient 500/25001 failures + 1 successful retry
     sent_pkg = attempts[-1][2]["packageWeightAndSize"]
-    assert sent_pkg["packageType"] == "PACKAGE_THICK_ENVELOPE"
+    assert sent_pkg["packageType"] == "MAILING_BOX"
     assert sent_pkg["weight"] == {"value": 3.25, "unit": "POUND"}
     assert sent_pkg["dimensions"] == {"length": 6, "width": 4, "height": 3, "unit": "INCH"}
     sent_aspects = attempts[-1][2]["product"]["aspects"]
@@ -2142,6 +2143,7 @@ def test_activate_ebay_draft_business_policies_and_trading_fallback_and_demo_gat
     assert len(trading_xmls) == 1
     assert "<CategoryID>38071</CategoryID>" in trading_xmls[0]
     assert "<PostalCode>11218</PostalCode>" in trading_xmls[0]
+    assert "<ShippingPackage>MailingBoxes</ShippingPackage>" in trading_xmls[0]
     assert "<PackageLength unit=\"inches\">44</PackageLength>" in trading_xmls[0]
     assert "<WeightMajor unit=\"lbs\">16</WeightMajor>" in trading_xmls[0]
     assert "<WeightMinor unit=\"oz\">8</WeightMinor>" in trading_xmls[0]
@@ -2171,6 +2173,120 @@ def test_activate_ebay_draft_business_policies_and_trading_fallback_and_demo_gat
         refreshed = refresh_marketplace_token("ebay", db_path=db_path)
     assert refreshed is not None and refreshed["access_token"] == "refreshed-legacy-tok"
     assert len(ref_bodies) == 2
+
+
+def test_shipping_policy_compatibility_alerts_and_facebook_personal_export(isolated_env) -> None:
+    """Verify sorted boxed dims (L>=W>=H for Etsy), proactive eBay shipping policy alerts, and Facebook Marketplace (Personal) export."""
+    import csv
+    import io
+
+    from app import build_dashboard_state, create_item_record
+    from inventory_ops import export_marketplace_listings
+    from live_sync import activate_ebay_draft
+    from marketplaces import toggle_marketplace
+    from shipping_optimizer import (
+        compute_boxed_dimensions,
+        get_item_shipping_policy_warnings,
+        validate_ebay_fulfillment_policy_for_item,
+    )
+
+    # 1. Boxed dimensions are always sorted L >= W >= H so Etsy never rejects width > length
+    digitech_box = compute_boxed_dimensions(12.0, 9.0, 19.0, 1.75)
+    assert digitech_box == {"weight_lbs": 14.0, "length_in": 21, "width_in": 10, "height_in": 2}
+    gemini_box = compute_boxed_dimensions(10.2, 9.0, 19.0, 4.0)
+    assert gemini_box == {"weight_lbs": 12.2, "length_in": 21, "width_in": 10, "height_in": 5}
+
+    # 2. Proactive carrier/policy compatibility warnings
+    heavy_warns = get_item_shipping_policy_warnings({"weight_lbs": 75.0, "length_in": 50, "width_in": 22, "height_in": 14})
+    assert any("USPS domestic limits" in w for w in heavy_warns)
+    assert any("exceeds 48" in w for w in heavy_warns)
+
+    media_policy = {
+        "name": "Bad Media Policy",
+        "shippingOptions": [
+            {"optionType": "DOMESTIC", "shippingServices": [{"shippingServiceCode": "USPSMedia"}, {"shippingServiceCode": "UPSGround"}]}
+        ],
+    }
+    media_check = validate_ebay_fulfillment_policy_for_item(media_policy, digitech_box, "Effects Pedals")
+    assert media_check["compatible"] is False
+    assert any("USPSMedia" in e for e in media_check["blocking_errors"])
+
+    first_class_only = {
+        "name": "First Class Only",
+        "shippingOptions": [{"optionType": "DOMESTIC", "shippingServices": [{"shippingServiceCode": "USPSFirstClass"}]}],
+    }
+    fc_check = validate_ebay_fulfillment_policy_for_item(first_class_only, digitech_box, "Effects Pedals")
+    assert fc_check["compatible"] is False
+    assert any("First Class Only" in e and "1 lb max" in e for e in fc_check["blocking_errors"])
+
+    # 3. eBay draft activation blocks BEFORE publishOffer when policy contains USPSMedia
+    db_path, _ = isolated_env
+    toggle_marketplace("ebay", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    toggle_marketplace("facebook_personal", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, account_label, verified_at
+        ) VALUES ('ebay', 'oauth', 'eb-tok', 'eBaySeller', ?)
+        """,
+        (time.time(),),
+    )
+    it = create_item_record(
+        {
+            "sku": "REV-POL-TEST",
+            "title": "DigiTech RP-20 Valve",
+            "brand": "DigiTech",
+            "model": "RP-20",
+            "category": "Effects Pedals",
+            "condition": "Good",
+            "description": "<p>Great <b>tube</b> multi-effects pedal!</p>",
+            "base_price": 100.0,
+            "total_quantity": 1,
+            "weight_lbs": 12.0,
+            "length_in": 9.0,
+            "width_in": 19.0,
+            "height_in": 1.75,
+            "origin_zip": "11218",
+            "image_urls": ["https://images.reverb.com/rp20.jpg"],
+        },
+        db_path=db_path,
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-POL-TEST', status = 'draft' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it["id"],),
+    )
+    conn.commit()
+
+    def fake_media_policy(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        if "fulfillment_policy" in url:
+            return MockHttpResponse(200, {"fulfillmentPolicies": [{"fulfillmentPolicyId": "FP-BAD", **media_policy}]})
+        if "payment_policy" in url:
+            return MockHttpResponse(200, {"paymentPolicies": [{"paymentPolicyId": "PP-1"}]})
+        if "return_policy" in url:
+            return MockHttpResponse(200, {"returnPolicies": [{"returnPolicyId": "RP-1"}]})
+        raise AssertionError(f"Should have blocked before calling {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_media_policy):
+        with pytest.raises(MarketplaceAuthError, match="Shipping policy incompatible.*USPSMedia"):
+            activate_ebay_draft(it["id"], db_path=db_path)
+
+    # 4. Facebook Marketplace (Personal) CSV/JSON export & dashboard copy payload
+    csv_res = export_marketplace_listings("facebook_personal", fmt="csv", item_ids=[it["id"]], db_path=db_path)
+    assert csv_res["exported_count"] == 1
+    rows = list(csv.DictReader(io.StringIO(csv_res["content_text"])))
+    assert rows[0]["condition"] == "Used - Good"
+    assert rows[0]["description"] == "Great tube multi-effects pedal!"  # HTML stripped cleanly
+    assert rows[0]["boxed_dimensions"] == "21x10x2 in"
+    assert "rp20.jpg" in rows[0]["photo_urls"]
+
+    state = build_dashboard_state(db_path=db_path)
+    st_it = next(x for x in state["items"] if x["id"] == it["id"])
+    assert st_it["fb_personal_listing"]["condition"] == "Used - Good"
+    assert st_it["fb_personal_listing"]["description"] == "Great tube multi-effects pedal!"
+    assert st_it["fb_personal_listing"]["boxed_dimensions"] == '14 lbs, 21x10x2"'
+
 
 
 

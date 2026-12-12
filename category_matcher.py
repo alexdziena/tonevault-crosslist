@@ -471,6 +471,15 @@ CHANNEL_TAXONOMIES: Dict[str, List[Dict[str, Any]]] = {
         {"id": "bon-drums", "name": "Musical Instruments & Gear > Percussion & Drums", "keywords": ("drums", "percussion", "snare", "cymbal")},
         {"id": "bon-audio", "name": "Musical Instruments & Gear > Pro Audio Equipment", "keywords": ("pro audio", "studio", "mixer", "dj", "microphone", "rack", "reverb unit")},
     ],
+    "facebook_personal": [
+        {"id": "fbp-guitars", "name": "Musical Instruments > Guitars & Basses", "keywords": ("electric guitar", "acoustic guitar", "guitar", "bass", "basses")},
+        {"id": "fbp-amps", "name": "Musical Instruments > Amplifiers", "keywords": ("amplifier", "amplifiers", "amp", "combo", "cabinet")},
+        {"id": "fbp-pedals", "name": "Musical Instruments > Pro Audio & Effects", "keywords": ("effects", "pedals", "stompbox", "overdrive", "distortion", "delay", "reverb", "multi-effects")},
+        {"id": "fbp-synths", "name": "Musical Instruments > Pianos & Keyboards", "keywords": ("synth", "synthesizer", "keyboard", "keyboards", "piano", "midi")},
+        {"id": "fbp-drums", "name": "Musical Instruments > Drums & Percussion", "keywords": ("drums", "percussion", "snare", "cymbal", "drum kit")},
+        {"id": "fbp-proaudio", "name": "Electronics > Pro Audio Equipment", "keywords": ("pro audio", "studio", "mixer", "dj", "bpm", "microphone", "rack", "reverb unit", "interface")},
+        {"id": "fbp-music", "name": "Musical Instruments", "keywords": ("musical instruments", "gear", "instrument")},
+    ],
 }
 
 _STOP_WORDS = {"and", "or", "the", "of", "for", "with", "in", "on", "a", "an", "to", "by", "other"}

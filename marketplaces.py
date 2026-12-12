@@ -158,8 +158,8 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "facebook",
-        "name": "Facebook Marketplace",
-        "domain": "facebook.com/marketplace",
+        "name": "Facebook Business Catalog",
+        "domain": "business.facebook.com/commerce",
         "is_primary": False,
         "supports_shipping": True,
         "supports_local_pickup": True,
@@ -174,12 +174,39 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
         "default_payout_mode": "cash",
         "cart_feasibility": "unsupported_by_public_api",
         "cart_feasibility_note": (
-            "Meta Commerce webhooks report order creation/cancellation only; buyer cart adds are not exposed."
+            "Meta Commerce Catalog API publishes to Facebook Business Manager / Shops only (not personal facebook.com/marketplace/you/selling)."
         ),
         "hidden_fees": [
+            "Publishes to your Meta Business / Commerce Manager Catalog (Meta provides no public API for personal Facebook Marketplace listings).",
             "Shipped orders via Meta Checkout charge 10% (minimum $0.80) on item + shipping + buyer sales tax.",
-            "Local pickup cash/Venmo/Zelle sales have 0% commission.",
             "Shipped payouts are held up to 5 days after delivery confirmation.",
+        ],
+        "extra_config": {"min_shipped_fee": 0.80, "local_fee_pct": 0.0},
+    },
+    {
+        "id": "facebook_personal",
+        "name": "Facebook Marketplace (Personal)",
+        "domain": "facebook.com/marketplace/you/selling",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": True,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 0.0,  # 0% local pickup cash/Venmo/Zelle; 10% if shipped via FB Checkout
+        "payment_processing_pct": 0.0,
+        "payment_processing_flat": 0.0,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": False,
+        "fee_on_tax": False,
+        "default_payout_mode": "local_cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Meta offers no public API for personal facebook.com/marketplace/you/selling listings — use ToneVault's 1-click Copy Listing button or CSV/JSON export."
+        ),
+        "hidden_fees": [
+            "0% fee for local pickup sales (cash/Venmo/Zelle).",
+            "If you enable shipping on a personal Marketplace listing, Facebook charges 10% (min $0.80) selling fee.",
+            "No public Meta API exists for personal Marketplace; use ToneVault's Copy Listing button or CSV/JSON export to post quickly.",
         ],
         "extra_config": {"min_shipped_fee": 0.80, "local_fee_pct": 0.0},
     },
@@ -582,6 +609,7 @@ def build_marketplace_listing_url(
         "sweetwater": f"https://www.sweetwater.com/used/listings/{ext}",
         "mercari": f"https://www.mercari.com/us/item/{ext}/",
         "facebook": f"https://www.facebook.com/marketplace/item/{ext}/",
+        "facebook_personal": "https://www.facebook.com/marketplace/you/selling",
         "bonanza": f"https://www.bonanza.com/listings/{ext}",
         "poshmark": f"https://poshmark.com/listing/{ext}",
         "offerup": f"https://offerup.com/item/detail/{ext}",

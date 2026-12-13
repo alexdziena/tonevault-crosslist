@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -598,9 +599,14 @@ def build_marketplace_listing_url(
 ) -> str:
     """Return the live listing URL on a given marketplace."""
     if explicit_url and explicit_url.strip():
-        return explicit_url.strip()
+        clean_explicit = explicit_url.strip()
+        if marketplace_id == "ebay" and "/sh/lst/" in clean_explicit.lower():
+            return ""
+        return clean_explicit
     ext = (external_listing_id or "").strip()
     if not ext or ext.endswith("-PENDING"):
+        return ""
+    if marketplace_id == "ebay" and not re.fullmatch(r"\d{8,20}", ext):
         return ""
     templates = {
         "reverb": f"https://reverb.com/item/{ext}",

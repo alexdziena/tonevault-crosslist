@@ -2427,6 +2427,118 @@ def test_facebook_personal_photo_zip_extension_bundle_and_mark_live(isolated_env
     assert ch_after["listing_url"] == ""
 
 
+def test_legacy_active_ebay_sku_rows_migrate_to_draft_and_suppress_broken_links(isolated_env) -> None:
+    """Verify legacy eBay rows saved as active with SKU IDs / sh/lst URLs downgrade to draft and publish cleanly."""
+    import time as _time
+    from unittest.mock import patch
+
+    from app import build_dashboard_state, create_item_record
+    from db import get_connection, init_db
+    from live_sync import activate_ebay_draft, bulk_activate_ebay_drafts
+    from marketplaces import build_marketplace_listing_url, toggle_marketplace
+    from tests.conftest import MockHttpResponse
+
+    db_path, _ = isolated_env
+    toggle_marketplace("ebay", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    # 1. URL builder never emits broken /sh/lst/ or /itm/<SKU> URLs
+    assert build_marketplace_listing_url("ebay", "REV-103989055") == ""
+    assert build_marketplace_listing_url("ebay", "REV-103989055", explicit_url="https://www.ebay.com/sh/lst/active") == ""
+    assert build_marketplace_listing_url("ebay", "335900112233") == "https://www.ebay.com/itm/335900112233"
+
+    it_legacy = create_item_record(
+        {"sku": "REV-103989055", "title": "Alesis Midiverb II", "brand": "Alesis", "model": "Midiverb II", "category": "Pro Audio / Studio", "base_price": 165.0, "total_quantity": 1},
+        db_path=db_path,
+    )
+    it_real_live = create_item_record(
+        {"sku": "REV-LIVE-OK", "title": "Boss DD-3 Delay", "brand": "Boss", "model": "DD-3", "category": "Effects Pedals", "base_price": 95.0, "total_quantity": 1},
+        db_path=db_path,
+    )
+
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, shop_or_user_id, account_label, verified_at
+        ) VALUES ('ebay', 'oauth', 'ebay-tok', 'seller1', 'eBay Live', ?)
+        """,
+        (_time.time(),),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-103989055', status = 'active', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it_legacy["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '335900112233', status = 'active', listing_url = 'https://www.ebay.com/itm/335900112233' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it_real_live["id"],),
+    )
+    conn.commit()
+
+    # 2. Even BEFORE init_db migration, build_dashboard_state suppresses broken link & reports draft
+    st_pre = build_dashboard_state(db_path=db_path)
+    ch_leg_pre = next(
+        ch for it in st_pre["items"] if it["id"] == it_legacy["id"] for ch in it["channels"] if ch["marketplace_id"] == "ebay"
+    )
+    ch_live_pre = next(
+        ch for it in st_pre["items"] if it["id"] == it_real_live["id"] for ch in it["channels"] if ch["marketplace_id"] == "ebay"
+    )
+    assert ch_leg_pre["status"] == "draft"
+    assert ch_leg_pre["listing_url"] == ""
+    assert ch_live_pre["status"] == "active"
+    assert ch_live_pre["listing_url"] == "https://www.ebay.com/itm/335900112233"
+
+    # 3. init_db migrates legacy row to draft in DB while keeping truly live numeric row active
+    init_db(db_path=db_path)
+    r_leg = conn.execute(
+        "SELECT status, external_listing_id, listing_url FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it_legacy["id"],),
+    ).fetchone()
+    r_live = conn.execute(
+        "SELECT status, external_listing_id, listing_url FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it_real_live["id"],),
+    ).fetchone()
+    assert r_leg["status"] == "draft"
+    assert r_leg["listing_url"] == ""
+    assert r_leg["external_listing_id"] == "REV-103989055"
+    assert r_live["status"] == "active"
+    assert r_live["listing_url"] == "https://www.ebay.com/itm/335900112233"
+
+    # 4. Even if legacy row still had status='active' with SKU ID, activate/bulk_activate publishes it to real ItemID
+    conn.execute(
+        "UPDATE item_marketplace_listings SET status = 'active', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (it_legacy["id"],),
+    )
+    conn.commit()
+
+    def fake_ebay_publish(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        if "fulfillment_policy" in url:
+            return MockHttpResponse(200, {"fulfillmentPolicies": [{"fulfillmentPolicyId": "FP-1", "name": "Std", "shippingOptions": []}]})
+        if "payment_policy" in url:
+            return MockHttpResponse(200, {"paymentPolicies": [{"paymentPolicyId": "PP-1"}]})
+        if "return_policy" in url:
+            return MockHttpResponse(200, {"returnPolicies": [{"returnPolicyId": "RP-1"}]})
+        if "/sell/inventory/v1/inventory_item/" in url:
+            return MockHttpResponse(204, "")
+        if "/sell/inventory/v1/location" in url:
+            return MockHttpResponse(200, {"locations": [{"merchantLocationKey": "loc-1"}]})
+        if "/sell/inventory/v1/offer?" in url:
+            return MockHttpResponse(200, {"offers": []})
+        if url.endswith("/sell/inventory/v1/offer"):
+            return MockHttpResponse(201, {"offerId": "OFF-999"})
+        if url.endswith("/publish"):
+            return MockHttpResponse(200, {"listingId": "335987654321"})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_ebay_publish):
+        bulk = bulk_activate_ebay_drafts([it_legacy["id"], it_real_live["id"]], db_path=db_path)
+    assert bulk["activated_count"] == 1
+    assert bulk["skipped_count"] == 1
+    assert bulk["results"][0]["external_listing_id"] == "335987654321"
+    assert bulk["results"][0]["listing_url"] == "https://www.ebay.com/itm/335987654321"
+
+
+
 
 
 

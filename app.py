@@ -427,7 +427,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
             (item["id"],),
         ).fetchall()
         listings_map = {r["marketplace_id"]: row_to_dict(r) for r in listings_rows}
-        from live_sync import _is_synthetic_local_id
+        from live_sync import _is_ebay_listing_truly_live, _is_synthetic_local_id
 
         channels = []
         for mp in mps:
@@ -435,6 +435,25 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
             lst = listings_map.get(mp_id)
             ext_id = lst["external_listing_id"] if lst else None
             is_live_remote = bool(lst and ext_id and not _is_synthetic_local_id(ext_id, marketplace_id=mp_id))
+            is_unpublished_ebay = bool(
+                mp_id == "ebay"
+                and lst
+                and is_live_remote
+                and not _is_ebay_listing_truly_live(
+                    ext_id or "",
+                    str(lst.get("status") or ""),
+                    str(lst.get("listing_url") or ""),
+                )
+            )
+            effective_status = (
+                "channel_disabled"
+                if not mp["enabled"]
+                else (
+                    "draft"
+                    if is_unpublished_ebay
+                    else (lst["status"] if (lst and is_live_remote) else "local_draft")
+                )
+            )
             price = resolved.get(mp_id, float(item["base_price"]))
             fee_calc = calculate_marketplace_fees(
                 mp,
@@ -449,11 +468,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
                     "domain": mp["domain"],
                     "enabled": bool(mp["enabled"]),
                     "is_live_remote": is_live_remote,
-                    "status": (
-                        "channel_disabled"
-                        if not mp["enabled"]
-                        else (lst["status"] if (lst and is_live_remote) else "local_draft")
-                    ),
+                    "status": effective_status,
                     "external_listing_id": ext_id if is_live_remote else None,
                     "pricing_mode": lst["pricing_mode"] if lst else "match_base",
                     "custom_price": lst["custom_price"] if lst else None,
@@ -465,7 +480,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
                     "last_fencing_token": lst["last_fencing_token"] if lst else 0,
                     "listing_url": (
                         ""
-                        if (mp_id == "ebay" and str(lst.get("status") or "").lower() == "draft")
+                        if is_unpublished_ebay
                         else (
                             f"https://business.facebook.com/commerce/catalogs/{mp['auth']['shop_or_user_id']}/products/"
                             if (

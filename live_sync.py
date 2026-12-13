@@ -41,6 +41,22 @@ def _is_synthetic_local_id(ext_id: str, marketplace_id: Optional[str] = None) ->
     return bool(_SYNTHETIC_LOCAL_RE.match(up))
 
 
+def _is_published_ebay_item_id(ext_id: str) -> bool:
+    """Return True only when ext_id is a real numeric eBay listing/Item ID (8-20 digits), not an inventory SKU."""
+    return bool(re.fullmatch(r"\d{8,20}", str(ext_id or "").strip()))
+
+
+def _is_ebay_listing_truly_live(ext_id: str, status: str, listing_url: str = "") -> bool:
+    """Return True only when an eBay row is published live with a real numeric Item ID (not a SKU draft or /sh/lst/ link)."""
+    if str(status or "").strip().lower() != "active":
+        return False
+    if not _is_published_ebay_item_id(ext_id):
+        return False
+    if "/sh/lst/" in str(listing_url or "").lower():
+        return False
+    return True
+
+
 def _is_transient_ebay_error(exc: Exception) -> bool:
     """Return True for transient eBay Sell Inventory 5xx/429/errorId 25001 failures safe to retry on idempotent PUTs."""
     msg = str(exc or "")
@@ -2959,7 +2975,9 @@ def activate_ebay_draft(
         raise ValueError(f"Item {item['sku']} does not have a remote eBay draft to publish.")
 
     ext_id = str(lst["external_listing_id"])
-    if str(lst["status"] or "").lower() == "active":
+    lst_status = str(lst["status"] or "").lower()
+    lst_url = str(lst["listing_url"] or "")
+    if _is_ebay_listing_truly_live(ext_id, lst_status, lst_url):
         return {
             "activated": False,
             "already_active": True,
@@ -2967,10 +2985,10 @@ def activate_ebay_draft(
             "item_id": item_id,
             "sku": item["sku"],
             "external_listing_id": ext_id,
-            "listing_url": lst["listing_url"] or f"https://www.ebay.com/itm/{ext_id}",
+            "listing_url": lst_url or f"https://www.ebay.com/itm/{ext_id}",
             "status": "active",
         }
-    if str(lst["status"] or "").lower() != "draft":
+    if lst_status not in ("draft", "active"):
         raise ValueError(f"eBay listing {ext_id} for {item['sku']} is in status '{lst['status']}', not 'draft'.")
 
     cred = _get_live_cred("ebay", db_path=db_path)
@@ -3096,13 +3114,14 @@ def bulk_activate_ebay_drafts(
             continue
 
         lst = conn.execute(
-            "SELECT external_listing_id, status FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'ebay'",
+            "SELECT external_listing_id, status, listing_url FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'ebay'",
             (iid,),
         ).fetchone()
         if (
             not lst
             or _is_synthetic_local_id(lst["external_listing_id"], marketplace_id="ebay")
-            or str(lst["status"] or "").lower() != "draft"
+            or _is_ebay_listing_truly_live(lst["external_listing_id"], lst["status"], lst["listing_url"])
+            or str(lst["status"] or "").lower() not in ("draft", "active")
         ):
             skipped_count += 1
             continue

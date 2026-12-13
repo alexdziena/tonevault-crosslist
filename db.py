@@ -328,6 +328,26 @@ def init_db(db_path: Optional[Path] = None) -> None:
         if col_name not in lst_cols:
             conn.execute(f"ALTER TABLE item_marketplace_listings ADD COLUMN {col_name} {col_def};")
 
+    # Migrate legacy eBay rows saved as 'active' with unpublished SKU IDs or /sh/lst/ Seller Hub URLs to 'draft'
+    ebay_legacy_rows = conn.execute(
+        """
+        SELECT id, external_listing_id, listing_url
+        FROM item_marketplace_listings
+        WHERE marketplace_id = 'ebay' AND status = 'active'
+        """
+    ).fetchall()
+    for erow in ebay_legacy_rows:
+        e_ext = str(erow["external_listing_id"] or "").strip()
+        e_url = str(erow["listing_url"] or "").strip()
+        # Skip synthetic local placeholders (EBA-/EBY-<10-hex> or *-PENDING)
+        if not e_ext or e_ext.upper().endswith("-PENDING") or re.fullmatch(r"(?:EBA|EBY)-[0-9A-F]{10}", e_ext.upper()):
+            continue
+        if not re.fullmatch(r"\d{8,20}", e_ext) or "/sh/lst/" in e_url.lower():
+            conn.execute(
+                "UPDATE item_marketplace_listings SET status = 'draft', listing_url = '' WHERE id = ?",
+                (erow["id"],),
+            )
+
     # Migrate legacy orders table (where item_id was NOT NULL without ON DELETE SET NULL)
     ord_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
     if "item_title_snapshot" not in ord_cols:

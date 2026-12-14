@@ -882,10 +882,24 @@ function renderInventory() {
     });
   }
   const bulkActivateEtsyBtn = document.getElementById('btn-bulk-activate-etsy-drafts');
+  const setBtnBusy = (btn, busy, busyText) => {
+    if (!btn) return;
+    if (busy) {
+      if (btn.dataset.origHtml === undefined) btn.dataset.origHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = `<span class="btn-inline-content"><span class="btn-spinner" aria-hidden="true"></span><span>${esc(busyText)}</span></span>`;
+    } else {
+      btn.disabled = false;
+      if (btn.dataset.origHtml !== undefined) {
+        btn.innerHTML = btn.dataset.origHtml;
+        delete btn.dataset.origHtml;
+      }
+    }
+  };
   if (bulkActivateEtsyBtn) {
     bulkActivateEtsyBtn.addEventListener('click', async () => {
       if (!selectedEtsyDraftIds.length) return;
-      bulkActivateEtsyBtn.disabled = true;
+      setBtnBusy(bulkActivateEtsyBtn, true, `Publishing ${selectedEtsyDraftIds.length} Etsy Draft(s)...`);
       showSnackbar(`Publishing ${selectedEtsyDraftIds.length} Etsy draft(s) live...`);
       try {
         const res = await api('/api/inventory/activate-etsy-drafts', {
@@ -901,7 +915,7 @@ function renderInventory() {
           8000
         );
       } catch (err) {
-        bulkActivateEtsyBtn.disabled = false;
+        setBtnBusy(bulkActivateEtsyBtn, false);
         showSnackbar(err.message, true);
       }
     });
@@ -909,7 +923,7 @@ function renderInventory() {
   document.querySelectorAll('.btn-activate-etsy-draft').forEach((btn) =>
     btn.addEventListener('click', async () => {
       const itemId = btn.dataset.item;
-      btn.disabled = true;
+      setBtnBusy(btn, true, 'Publishing...');
       showSnackbar('Publishing Etsy draft live...');
       try {
         const res = await api(`/api/items/${encodeURIComponent(itemId)}/activate/etsy`, {
@@ -925,7 +939,7 @@ function renderInventory() {
           showSnackbar(`Published Etsy draft live (ID: ${r.external_listing_id})!`, false, 8000);
         }
       } catch (err) {
-        btn.disabled = false;
+        setBtnBusy(btn, false);
         showSnackbar(err.message, true);
       }
     })
@@ -934,7 +948,7 @@ function renderInventory() {
   if (bulkActivateEbayBtn) {
     bulkActivateEbayBtn.addEventListener('click', async () => {
       if (!selectedEbayDraftIds.length) return;
-      bulkActivateEbayBtn.disabled = true;
+      setBtnBusy(bulkActivateEbayBtn, true, `Publishing ${selectedEbayDraftIds.length} eBay Draft(s)...`);
       showSnackbar(`Publishing ${selectedEbayDraftIds.length} eBay draft(s) live...`);
       try {
         const res = await api('/api/inventory/activate-ebay-drafts', {
@@ -950,7 +964,7 @@ function renderInventory() {
           8000
         );
       } catch (err) {
-        bulkActivateEbayBtn.disabled = false;
+        setBtnBusy(bulkActivateEbayBtn, false);
         showSnackbar(err.message, true);
       }
     });
@@ -958,7 +972,7 @@ function renderInventory() {
   document.querySelectorAll('.btn-activate-ebay-draft').forEach((btn) =>
     btn.addEventListener('click', async () => {
       const itemId = btn.dataset.item;
-      btn.disabled = true;
+      setBtnBusy(btn, true, 'Publishing...');
       showSnackbar('Publishing eBay draft live...');
       try {
         const res = await api(`/api/items/${encodeURIComponent(itemId)}/activate/ebay`, {
@@ -981,7 +995,7 @@ function renderInventory() {
           );
         }
       } catch (err) {
-        btn.disabled = false;
+        setBtnBusy(btn, false);
         showSnackbar(err.message, true);
       }
     })

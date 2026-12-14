@@ -1608,8 +1608,12 @@ def test_fuzzy_category_matcher_all_channels_and_etsy_live_tree() -> None:
     et_synth = match_channel_category("etsy", "Synths & Keyboards", title="Yamaha CS2X", live_nodes=live_etsy_nodes)
     assert et_synth["category_id"] == "1165"
 
-    # eBay & CSV export channels
-    assert match_channel_category("ebay", "Effects Pedals")["category_id"] == "41412"
+    # eBay & CSV export channels (all verified EBAY_US leaf categories)
+    assert match_channel_category("ebay", "Effects Pedals")["category_id"] == "22669"
+    assert match_channel_category("ebay", "Effects Pedals", title="Joyo R-11 Baatsin Overdrive")["category_id"] == "41416"
+    assert match_channel_category("ebay", "Effects Pedals", title="DigiTech RP-20 Valve")["category_id"] == "41419"
+    assert match_channel_category("ebay", "Pro Audio / Studio", title="Alesis Midiverb")["category_id"] == "23791"
+    assert match_channel_category("ebay", "DJ Equipment", title="Gemini BPM 500")["category_id"] == "19699"
     assert match_channel_category("sweetwater", "Effects Pedals")["category_name"] == "Effects & Pedals"
     assert "effects pedals" in match_channel_category("mercari", "Effects Pedals")["category_name"].lower()
     assert match_channel_category("offerup", "Electric Guitars")["category_name"] == "Musical instruments"
@@ -1938,11 +1942,15 @@ def test_ebay_publish_retries_transient_500_25001_and_recognizes_reverb_sku_as_l
     assert pub["external_listing_id"] == "REV-105274144"
     assert len(attempts) == 3  # 2 transient 500/25001 failures + 1 successful retry
     sent_pkg = attempts[-1][2]["packageWeightAndSize"]
-    assert sent_pkg["packageType"] == "MAILING_BOX"
+    assert sent_pkg["packageType"] == "PACKAGE_THICK_ENVELOPE"
     assert sent_pkg["weight"] == {"value": 3.25, "unit": "POUND"}
     assert sent_pkg["dimensions"] == {"length": 6, "width": 4, "height": 3, "unit": "INCH"}
-    sent_aspects = attempts[-1][2]["product"]["aspects"]
+    sent_prod = attempts[-1][2]["product"]
+    assert sent_prod["brand"] == "Joyo"
+    assert sent_prod["mpn"] == "R-11 Baatsin"
+    sent_aspects = sent_prod["aspects"]
     assert sent_aspects["Brand"] == ["Joyo"]
+    assert sent_aspects["MPN"] == ["R-11 Baatsin"]
     assert sent_aspects["Model"] == ["R-11 Baatsin"]
 
     # Dashboard state must truthfully recognize REV-105274144 on eBay as an API draft (no misleading Seller Hub active link)
@@ -2101,7 +2109,7 @@ def test_activate_ebay_draft_business_policies_and_trading_fallback_and_demo_gat
     assert r1["listing_url"] == "https://www.ebay.com/itm/335900112233"
     assert any("/location/tonevault-us-11218" in u for _, u, _ in inv_calls)
     offer_post = next(b for m, u, b in inv_calls if m == "POST" and u.endswith("/sell/inventory/v1/offer"))
-    assert '"categoryId": "41412"' in offer_post and '"fulfillmentPolicyId": "FP-1"' in offer_post
+    assert '"categoryId": "41416"' in offer_post and '"fulfillmentPolicyId": "FP-1"' in offer_post
 
     # Already-active no-op
     with patch("urllib.request.urlopen", side_effect=AssertionError("Should not call HTTP when already active")):
@@ -2143,7 +2151,7 @@ def test_activate_ebay_draft_business_policies_and_trading_fallback_and_demo_gat
     assert len(trading_xmls) == 1
     assert "<CategoryID>38071</CategoryID>" in trading_xmls[0]
     assert "<PostalCode>11218</PostalCode>" in trading_xmls[0]
-    assert "<ShippingPackage>MailingBoxes</ShippingPackage>" in trading_xmls[0]
+    assert "<ShippingPackage>PackageThickEnvelope</ShippingPackage>" in trading_xmls[0]
     assert "<PackageLength unit=\"inches\">44</PackageLength>" in trading_xmls[0]
     assert "<WeightMajor unit=\"lbs\">16</WeightMajor>" in trading_xmls[0]
     assert "<WeightMinor unit=\"oz\">8</WeightMinor>" in trading_xmls[0]

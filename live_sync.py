@@ -103,11 +103,13 @@ def _build_ebay_inventory_item_body(
     )
     brand_val = str(item.get("brand") or "Unbranded").strip()[:65] or "Unbranded"
     model_val = str(item.get("model") or item["title"]).strip()[:65]
+    mpn_val = (model_val or "Does Not Apply")[:65]
     type_val = matched_cat["category_name"].split(">")[-1].strip()[:65] or "Musical Equipment"
     cond_low = str(item.get("condition") or "").lower()
     ebay_cond = "FOR_PARTS_OR_NOT_WORKING" if ("poor" in cond_low or "parts" in cond_low) else "USED_EXCELLENT"
     aspects: Dict[str, List[str]] = {
         "Brand": [brand_val],
+        "MPN": [mpn_val],
         "Type": [type_val],
     }
     if model_val:
@@ -116,7 +118,9 @@ def _build_ebay_inventory_item_body(
         "availability": {"shipToLocationAvailability": {"quantity": avail_qty}},
         "condition": ebay_cond,
         "packageWeightAndSize": {
-            "packageType": "MAILING_BOX",
+            # eBay's PACKAGE_THICK_ENVELOPE is the required enum for standard rectangular cardboard boxes
+            # across USPS/UPS/FedEx calculated shipping (MAILING_BOX triggers eBay err:216305|MailingBoxes).
+            "packageType": "PACKAGE_THICK_ENVELOPE",
             "dimensions": {
                 "length": boxed["length_in"],
                 "width": boxed["width_in"],
@@ -132,6 +136,7 @@ def _build_ebay_inventory_item_body(
             "title": str(item["title"])[:80],
             "description": str(item.get("description") or item["title"]),
             "brand": brand_val,
+            "mpn": mpn_val,
             "aspects": aspects,
             "imageUrls": image_urls[:12],
         },
@@ -2864,7 +2869,7 @@ def _publish_ebay_via_trading_api(
         f"{specifics_xml}"
         "<ShippingPackageDetails>"
         "<MeasurementUnit>English</MeasurementUnit>"
-        "<ShippingPackage>MailingBoxes</ShippingPackage>"
+        "<ShippingPackage>PackageThickEnvelope</ShippingPackage>"
         f'<PackageDepth unit="inches">{boxed["height_in"]}</PackageDepth>'
         f'<PackageLength unit="inches">{boxed["length_in"]}</PackageLength>'
         f'<PackageWidth unit="inches">{boxed["width_in"]}</PackageWidth>'

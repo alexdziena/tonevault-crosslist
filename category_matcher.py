@@ -415,15 +415,18 @@ CHANNEL_TAXONOMIES: Dict[str, List[Dict[str, Any]]] = {
         {"id": "33021", "name": "Musical Instruments & Gear > Guitars & Basses > Acoustic Guitars", "keywords": ("acoustic guitar", "acoustic guitars", "classical guitar")},
         {"id": "4713", "name": "Musical Instruments & Gear > Guitars & Basses > Bass Guitars", "keywords": ("bass", "basses", "bass guitar")},
         {"id": "38072", "name": "Musical Instruments & Gear > Guitars & Basses > Guitar Amplifiers", "keywords": ("amplifier", "amplifiers", "amp", "combo", "tube amp", "cabinet")},
-        {"id": "41412", "name": "Musical Instruments & Gear > Guitars & Basses > Parts & Accessories > Effects Pedals", "keywords": ("effects", "pedal", "pedals", "effects pedals", "stompbox", "overdrive", "distortion", "fuzz", "delay", "reverb", "multi-effects")},
-        {"id": "38071", "name": "Musical Instruments & Gear > Pianos, Keyboards & Organs > Electronic Keyboards > Synthesizers", "keywords": ("synth", "synths", "synthesizer", "synthesizers", "eurorack", "modular", "control synthesizer")},
-        {"id": "180010", "name": "Musical Instruments & Gear > Pianos, Keyboards & Organs > Electronic Keyboards", "keywords": ("keyboard", "keyboards", "synths & keyboards", "digital piano", "midi")},
-        {"id": "38069", "name": "Musical Instruments & Gear > Percussion > Drums", "keywords": ("drums", "percussion", "drums & percussion", "snare", "cymbal", "drum kit")},
-        {"id": "41473", "name": "Musical Instruments & Gear > Pro Audio Equipment > Signal Processors/Rack Effects", "keywords": ("pro audio", "studio", "reverb unit", "rack", "signal processor", "midiverb", "compressor", "eq", "preamp")},
-        {"id": "15198", "name": "Musical Instruments & Gear > Pro Audio Equipment > Live & Studio Mixers", "keywords": ("mixer", "mixing console", "studio mixer", "live mixer")},
-        {"id": "41476", "name": "Musical Instruments & Gear > DJ Equipment", "keywords": ("dj", "dj mixer", "bpm", "turntable", "dj controller")},
+        {"id": "41419", "name": "Musical Instruments & Gear > Guitars & Basses > Parts & Accessories > Effects Pedals > Multi-Effects", "keywords": ("multi-effects", "multi effects", "rp-20", "9002pro", "guitar processor", "pedalboard processor")},
+        {"id": "41416", "name": "Musical Instruments & Gear > Guitars & Basses > Parts & Accessories > Effects Pedals > Distortion & Overdrive", "keywords": ("overdrive", "distortion", "fuzz", "baatsin", "tube screamer", "ts9", "boost pedal")},
+        {"id": "41415", "name": "Musical Instruments & Gear > Guitars & Basses > Parts & Accessories > Effects Pedals > Delay, Echo & Reverb", "keywords": ("delay pedal", "reverb pedal", "echo pedal", "bigsky", "strymon", "dd-3")},
+        {"id": "22669", "name": "Musical Instruments & Gear > Guitars & Basses > Parts & Accessories > Effects Pedals > Other Guitar Effects Pedals", "keywords": ("effects", "pedal", "pedals", "effects pedals", "stompbox", "chorus", "phaser", "flanger", "tuner")},
+        {"id": "38071", "name": "Musical Instruments & Gear > Pro Audio Equipment > Synthesizers", "keywords": ("synth", "synths", "synthesizer", "synthesizers", "eurorack", "modular", "control synthesizer", "cs2x", "prophet")},
+        {"id": "38088", "name": "Musical Instruments & Gear > Pianos, Keyboards & Organs > Electronic Keyboards", "keywords": ("keyboard", "keyboards", "synths & keyboards", "digital piano", "midi keyboard")},
+        {"id": "38097", "name": "Musical Instruments & Gear > Percussion > Drums > Sets & Kits", "keywords": ("drums", "percussion", "drums & percussion", "snare", "cymbal", "drum kit")},
+        {"id": "23791", "name": "Musical Instruments & Gear > Pro Audio Equipment > Signal Processors/Rack Effects", "keywords": ("pro audio", "studio", "reverb unit", "rack", "signal processor", "midiverb", "compressor", "eq", "preamp")},
+        {"id": "19699", "name": "Musical Instruments & Gear > DJ Equipment > DJ Mixers", "keywords": ("dj", "dj mixer", "bpm", "bpm 500", "gemini", "turntable", "dj controller")},
+        {"id": "4785", "name": "Musical Instruments & Gear > Pro Audio Equipment > Live & Studio Mixers", "keywords": ("mixer", "mixing console", "studio mixer", "live mixer")},
+        {"id": "123445", "name": "Musical Instruments & Gear > Pro Audio Equipment > Audio/MIDI Interfaces", "keywords": ("audio interface", "midi interface", "usb interface", "portman")},
         {"id": "29946", "name": "Musical Instruments & Gear > Pro Audio Equipment > Microphones & Wireless Systems", "keywords": ("microphone", "mic", "condenser", "dynamic mic", "wireless")},
-        {"id": "619", "name": "Musical Instruments & Gear", "keywords": ("musical instruments", "gear", "accessories")},
     ],
     "depop": [
         {"id": "music-audio-equipment", "name": "Other > Music & Audio Equipment", "keywords": ("pro audio", "studio", "effects", "pedals", "amplifier", "amp", "dj", "mixer", "microphone", "reverb unit", "synth", "synthesizer")},
@@ -622,7 +625,7 @@ def _score_candidate(
 
     # Exact category/leaf match shortcut
     if cat_norm and (cat_norm == leaf_norm or cat_norm == cand_norm):
-        return 0.99
+        return 1.25
 
     # 1. String similarity against leaf name, full path, and curated keywords
     sim_leaf = difflib.SequenceMatcher(None, cat_norm, leaf_norm).ratio() if (cat_norm and leaf_norm) else 0.0
@@ -691,7 +694,7 @@ def _score_candidate(
     if leaf_direct_overlap >= 0.5:
         bonus += 0.08 * leaf_direct_overlap
     if hint_kw_hit:
-        bonus += 0.07
+        bonus += 0.14 if direct_cat_overlap >= 0.5 else 0.08
     bonus += min(0.08, hint_overlap * 0.08)
 
     # Slight preference for deeper (more specific) categories over root catch-all
@@ -700,7 +703,7 @@ def _score_candidate(
     if leaf_norm in ("musical instruments", "musical instruments gear", "electronics", "other"):
         specificity -= 0.06
 
-    return max(0.0, min(0.99, base_score + bonus + specificity))
+    return max(0.0, base_score + bonus + specificity)
 
 
 def _filter_etsy_live_nodes(live_nodes: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:

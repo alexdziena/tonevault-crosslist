@@ -1090,6 +1090,95 @@ def test_inventory_folders_api_crud_and_bulk_move(live_server_url: str, api_clie
     assert any(i["id"] == item_id and i["folder_id"] is None for i in r_del.json()["state"]["items"])
 
 
+def test_fb_pending_actions_api_and_extension_v12_zip(
+    live_server_url: str, api_client: requests.Session, isolated_env
+) -> None:
+    """Verify GET/POST pending FB actions endpoints and v1.2 Chrome extension ZIP packaging."""
+    import io
+    import json as _json
+    import zipfile
+
+    from db import get_connection
+
+    db_path, _ = isolated_env
+
+    # 1. Extension ZIP includes background.js and manifest version 1.2.0
+    zresp = api_client.get(f"{live_server_url}/api/extensions/fb-marketplace-autofill.zip")
+    assert zresp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(zresp.content), "r") as zf:
+        names = set(zf.namelist())
+        assert "tonevault-fb-autofill/background.js" in names
+        manifest = _json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
+        assert manifest["version"] == "1.2.0"
+        assert manifest["background"]["service_worker"] == "background.js"
+
+    # 2. Enable reverb & facebook_personal, create 2 SKUs with live FB links
+    for mp in ("reverb", "facebook_personal"):
+        api_client.post(
+            f"{live_server_url}/api/marketplaces/{mp}/toggle",
+            json={"enabled": True, "accepted_fee_disclosure": True},
+        )
+
+    i_sold = api_client.post(
+        f"{live_server_url}/api/items",
+        json={"sku": "API-FB-SOLD", "title": "DigiTech RP-20", "brand": "DigiTech", "model": "RP-20", "category": "Effects Pedals", "base_price": 175.0, "total_quantity": 1},
+    ).json()["item"]
+    i_del = api_client.post(
+        f"{live_server_url}/api/items",
+        json={"sku": "API-FB-DEL", "title": "Zoom 9002Pro", "brand": "Zoom", "model": "9002Pro", "category": "Effects Pedals", "base_price": 150.0, "total_quantity": 1},
+    ).json()["item"]
+
+    conn = get_connection(db_path)
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '5111222333444', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/5111222333444/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
+        (i_sold["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '6111222333444', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/6111222333444/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
+        (i_del["id"],),
+    )
+    conn.commit()
+
+    # 3. Sell out i_sold on Reverb -> queues 'mark_sold'; delete i_del -> queues 'delete'
+    r_ord = api_client.post(
+        f"{live_server_url}/api/orders",
+        json={"item_id": i_sold["id"], "marketplace_id": "reverb", "buyer_name": "Sam", "buyer_email": "sam@example.com"},
+    )
+    assert r_ord.status_code == 201
+
+    r_del_sku = api_client.post(
+        f"{live_server_url}/api/inventory/delete",
+        json={"scope": "sku", "sku": "API-FB-DEL", "delist_remote": True},
+    )
+    assert r_del_sku.status_code == 200
+    assert r_del_sku.json()["remote_delist"]["queued_fb_action_count"] == 1
+
+    # 4. GET /api/facebook-personal/pending-actions returns both with exact actions
+    r_pend = api_client.get(f"{live_server_url}/api/facebook-personal/pending-actions")
+    assert r_pend.status_code == 200
+    actions = r_pend.json()["actions"]
+    assert len(actions) == 2
+    by_fb = {a["fb_item_id"]: a for a in actions}
+    assert by_fb["5111222333444"]["action"] == "mark_sold"
+    assert by_fb["6111222333444"]["action"] == "delete"
+
+    # 5. Resolve via single resolve + batch resolve clears the queue
+    r_res1 = api_client.post(
+        f"{live_server_url}/api/facebook-personal/pending-actions/{by_fb['5111222333444']['id']}/resolve",
+        json={"status": "completed"},
+    )
+    assert r_res1.status_code == 200
+    assert r_res1.json()["action"]["status"] == "completed"
+
+    r_res2 = api_client.post(
+        f"{live_server_url}/api/facebook-personal/pending-actions/resolve-batch",
+        json={"ids": [by_fb["6111222333444"]["id"]], "status": "completed"},
+    )
+    assert r_res2.status_code == 200
+    assert r_res2.json()["resolved_count"] == 1
+    assert api_client.get(f"{live_server_url}/api/facebook-personal/pending-actions").json()["count"] == 0
+
+
 
 
 

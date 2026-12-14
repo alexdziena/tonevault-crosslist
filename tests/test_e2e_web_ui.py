@@ -1117,4 +1117,187 @@ def test_e2e_inventory_folders_create_filter_move_and_safe_delete(ui_page: Page)
     expect(page.locator("#inv-items-container")).to_contain_text("Chrono Trigger SNES")
 
 
+def test_e2e_chrome_extension_v12_option1_pending_delete_and_mark_sold(ui_page: Page) -> None:
+    """Verify Chrome extension v1.2 content.js Option-1 banner: never auto-runs on page load, deletes deleted SKUs, marks sold-out SKUs as Sold without deleting, and leaves unrelated FB listings untouched."""
+    from pathlib import Path
+
+    ext_content_js = (
+        Path(__file__).resolve().parent.parent
+        / "chrome_extension"
+        / "fb_marketplace_autofill"
+        / "content.js"
+    ).read_text(encoding="utf-8")
+
+    fb_page = ui_page.context.new_page()
+    try:
+        fb_page.set_content(
+            """
+            <!doctype html>
+            <html><body>
+              <div role="main">
+                <div role="listitem" id="card-del">
+                  <a href="/marketplace/item/1914991896341895/">
+                    <span>Gemini BPM 500 DJ Mixer</span>
+                    <span>$75</span>
+                  </a>
+                  <span class="st">Active</span>
+                  <button type="button" class="btn-mark-sold">Mark as sold</button>
+                  <button type="button" aria-label="More options" class="btn-more">...</button>
+                </div>
+
+                <div role="listitem" id="card-sold">
+                  <a href="/marketplace/item/2925002907452906/">
+                    <span>Alesis Midiverb II Digital Reverb</span>
+                    <span>$185</span>
+                  </a>
+                  <span class="st">Active</span>
+                  <button type="button" class="btn-mark-sold">Mark as sold</button>
+                  <button type="button" aria-label="More options" class="btn-more">...</button>
+                </div>
+
+                <div role="listitem" id="card-other">
+                  <a href="/marketplace/item/9999998888887777/">
+                    <span>Leather Sectional Sofa</span>
+                    <span>$300</span>
+                  </a>
+                  <span class="st">Active</span>
+                  <button type="button" class="btn-mark-sold">Mark as sold</button>
+                  <button type="button" aria-label="More options" class="btn-more">...</button>
+                </div>
+              </div>
+              <div id="portal-root"></div>
+              <script>
+                window.__events = [];
+                window.__resolved = [];
+                const portal = document.getElementById('portal-root');
+
+                function wireCard(cardId) {
+                  const card = document.getElementById(cardId);
+                  card.querySelector('.btn-mark-sold').addEventListener('click', () => {
+                    window.__events.push(cardId + ':mark_sold_clicked');
+                    portal.innerHTML = `
+                      <div role="dialog" id="dlg-sold">
+                        <p>Did you sell this item on Facebook?</p>
+                        <button type="button" id="btn-sold-elsewhere">No, sold elsewhere</button>
+                      </div>
+                    `;
+                    document.getElementById('btn-sold-elsewhere').addEventListener('click', () => {
+                      window.__events.push(cardId + ':sold_elsewhere_confirmed');
+                      card.querySelector('.st').textContent = 'Sold';
+                      card.querySelector('.btn-mark-sold').textContent = 'Mark as available';
+                      portal.innerHTML = '';
+                    });
+                  });
+
+                  card.querySelector('.btn-more').addEventListener('click', () => {
+                    window.__events.push(cardId + ':more_clicked');
+                    portal.innerHTML = `
+                      <div role="menu">
+                        <div role="menuitem" id="mi-del">Delete listing</div>
+                      </div>
+                    `;
+                    document.getElementById('mi-del').addEventListener('click', () => {
+                      window.__events.push(cardId + ':delete_menu_clicked');
+                      portal.innerHTML = `
+                        <div role="dialog" id="dlg-del">
+                          <p>Delete listing?</p>
+                          <button type="button" id="btn-confirm-del">Delete</button>
+                        </div>
+                      `;
+                      document.getElementById('btn-confirm-del').addEventListener('click', () => {
+                        window.__events.push(cardId + ':delete_confirmed');
+                        card.remove();
+                        portal.innerHTML = '';
+                      });
+                    });
+                  });
+                }
+                wireCard('card-del');
+                wireCard('card-sold');
+                wireCard('card-other');
+
+                window.__fbListener = null;
+                window.chrome = {
+                  runtime: {
+                    lastError: null,
+                    onMessage: { addListener: (fn) => { window.__fbListener = fn; } },
+                    sendMessage: (msg, cb) => {
+                      if (msg && msg.type === 'TONEVAULT_RESOLVE_PENDING_ACTION') {
+                        window.__resolved.push({ id: msg.action_id, status: msg.status });
+                        if (cb) cb({ ok: true, actions: [] });
+                      } else if (cb) {
+                        cb({ ok: true, actions: [] });
+                      }
+                    }
+                  }
+                };
+              </script>
+            </body></html>
+            """
+        )
+        fb_page.add_script_tag(content=ext_content_js)
+
+        # 1. Trigger Option-1 floating banner with 1 DELETE + 1 MARK_SOLD pending action
+        fb_page.evaluate(
+            """() => new Promise((resolve) => {
+              window.__fbListener({
+                type: 'TONEVAULT_FB_INIT_PENDING_BANNER',
+                actions: [
+                  {
+                    id: 'fbact-del-1',
+                    sku: 'REV-76075167',
+                    item_title: 'Gemini BPM 500 DJ Mixer',
+                    fb_item_id: '1914991896341895',
+                    listing_url: 'https://www.facebook.com/marketplace/item/1914991896341895/',
+                    action: 'delete'
+                  },
+                  {
+                    id: 'fbact-sold-1',
+                    sku: 'REV-103989055',
+                    item_title: 'Alesis Midiverb II Digital Reverb',
+                    fb_item_id: '2925002907452906',
+                    listing_url: 'https://www.facebook.com/marketplace/item/2925002907452906/',
+                    action: 'mark_sold'
+                  }
+                ]
+              }, {}, resolve);
+            })"""
+        )
+
+        # Option 1 invariant: Banner is visible with DELETE & MARK AS SOLD pills, and ZERO actions ran automatically!
+        banner = fb_page.locator("#tonevault-pending-banner")
+        expect(banner).to_be_visible()
+        expect(banner).to_contain_text("DELETE")
+        expect(banner).to_contain_text("MARK AS SOLD")
+        expect(banner.locator("#tv-pa-run-all")).to_contain_text("Run 2 Actions on Page")
+        assert fb_page.evaluate("() => window.__events") == []
+        expect(fb_page.locator("#card-del")).to_have_count(1)
+        expect(fb_page.locator("#card-sold")).to_have_count(1)
+
+        # 2. Click 1-click "Run 2 Actions on Page" button
+        banner.locator("#tv-pa-run-all").click()
+
+        # Card 1 (deleted SKU) is deleted from DOM; Card 2 (sold-out SKU) is marked Sold and NOT deleted; Card 3 untouched!
+        expect(fb_page.locator("#card-del")).to_have_count(0)
+        expect(fb_page.locator("#card-sold")).to_have_count(1)
+        expect(fb_page.locator("#card-sold .st")).to_have_text("Sold")
+        expect(fb_page.locator("#card-other")).to_have_count(1)
+        expect(fb_page.locator("#card-other .st")).to_have_text("Active")
+
+        expect(banner.locator("#tv-pa-status")).to_contain_text("Done! Completed 2 action(s)")
+
+        events = fb_page.evaluate("() => window.__events")
+        assert "card-del:delete_confirmed" in events
+        assert "card-sold:mark_sold_clicked" in events
+        assert "card-sold:sold_elsewhere_confirmed" in events
+        assert all("card-sold:delete" not in e for e in events)
+        assert all("card-other:" not in e for e in events)
+
+        resolved = fb_page.evaluate("() => window.__resolved")
+        assert {"id": "fbact-del-1", "status": "completed"} in resolved
+        assert {"id": "fbact-sold-1", "status": "completed"} in resolved
+    finally:
+        fb_page.close()
+
+
 

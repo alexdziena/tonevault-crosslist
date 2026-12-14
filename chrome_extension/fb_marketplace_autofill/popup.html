@@ -9,14 +9,15 @@
   <header class="hdr">
     <div class="row-between" style="margin-bottom:0;">
       <div class="brand">ToneVault &rarr; FB Marketplace</div>
-      <span class="ver-pill">v1.1</span>
+      <span class="ver-pill">v1.2</span>
     </div>
-    <div class="sub">Auto-fill new posts &amp; 1-click sync live FB listing URLs</div>
+    <div class="sub">Auto-fill posts, sync live URLs &amp; 1-click Delete / Mark Sold</div>
   </header>
 
   <nav class="mode-tabs" role="tablist" aria-label="Extension modes">
-    <button type="button" class="mode-tab active" data-mode="autofill" role="tab" aria-selected="true">Auto-Fill Create</button>
-    <button type="button" class="mode-tab" data-mode="sync" role="tab" aria-selected="false">Sync Live Links</button>
+    <button type="button" class="mode-tab active" data-mode="autofill" role="tab" aria-selected="true">Auto-Fill</button>
+    <button type="button" class="mode-tab" data-mode="sync" role="tab" aria-selected="false">Sync Links</button>
+    <button type="button" class="mode-tab" data-mode="pending" role="tab" aria-selected="false" id="tab-pending">Pending (<span id="pending-tab-count">0</span>)</button>
   </nav>
 
   <!-- Mode 1: Auto-Fill Create Item Form -->
@@ -75,6 +76,24 @@
         <button type="button" id="btn-copy-sync-json" class="btn-secondary" style="flex:1;" disabled>Copy Sync JSON</button>
         <button type="button" id="btn-open-fb-selling" class="btn-link" style="flex:1;">Your FB Listings &nearr;</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Mode 3: Pending Delete (Deleted SKUs) & Mark as Sold (Sold-Out SKUs) Queue -->
+  <div id="pane-pending" hidden>
+    <section class="card">
+      <div class="row-between">
+        <strong>Pending FB Actions</strong>
+        <button type="button" id="btn-refresh-pending" class="btn-secondary">Refresh Queue</button>
+      </div>
+      <div id="pending-list-body" class="muted">
+        Click <strong>Refresh Queue</strong> to fetch deleted SKUs (Delete) and sold-out SKUs (Mark as Sold) from ToneVault.
+      </div>
+    </section>
+
+    <div class="actions">
+      <button type="button" id="btn-run-pending" class="btn-primary" disabled>Run 0 Pending Actions on Page</button>
+      <button type="button" id="btn-pending-open-selling" class="btn-link">Open Your FB Listings &nearr;</button>
     </div>
   </div>
 

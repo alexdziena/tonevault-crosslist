@@ -438,6 +438,393 @@ if (!window.__tonevaultFbAutofillLoaded) {
     };
   }
 
+  function findListingContainerByFbId(fbItemId) {
+    const cleanId = String(fbItemId || '').trim();
+    if (!cleanId) return null;
+
+    // 1. Check card anchor on /marketplace/you/selling (or any list page)
+    const anchors = Array.from(document.querySelectorAll('a[href*="/marketplace/item/"]'));
+    for (const a of anchors) {
+      const m = String(a.getAttribute('href') || '').match(/\/marketplace\/item\/(\d{6,25})/);
+      if (m && m[1] === cleanId) {
+        return {
+          mode: 'card',
+          node: findCompactListingCard(a, cleanId),
+          anchor: a,
+        };
+      }
+    }
+
+    // 2. Check if currently viewing the listing detail page (/marketplace/item/<id>/)
+    const pageMatch = String(window.location.pathname || '').match(/\/marketplace\/item\/(\d{6,25})/);
+    if (pageMatch && pageMatch[1] === cleanId) {
+      return {
+        mode: 'detail',
+        node: document.querySelector('[role="main"]') || document.body,
+        anchor: null,
+      };
+    }
+
+    return null;
+  }
+
+  function findVisibleClickable(root, textOrAriaRegex) {
+    const scope = root || document;
+    const els = Array.from(
+      scope.querySelectorAll('button, [role="button"], [role="menuitem"], a[role="button"], a[role="menuitem"]')
+    ).filter((el) => isVisible(el) && !el.closest('#tonevault-pending-banner'));
+    for (const el of els) {
+      const txt = normalizeText(el.textContent);
+      const aria = normalizeText(el.getAttribute('aria-label'));
+      if (textOrAriaRegex.test(txt) || textOrAriaRegex.test(aria)) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function findMoreMenuButton(containerNode) {
+    if (!containerNode) return null;
+    const btns = Array.from(containerNode.querySelectorAll('button, [role="button"]')).filter(
+      (el) => isVisible(el) && !el.closest('#tonevault-pending-banner')
+    );
+    for (const el of btns) {
+      const aria = normalizeText(el.getAttribute('aria-label'));
+      const txt = normalizeText(el.textContent);
+      if (/^(?:more|more options|more actions|actions|options|manage|listing actions)\b/i.test(aria)) {
+        return el;
+      }
+      if (/^(?:\.\.\.|⋯|•••|⋮)$/.test(txt) || /more/i.test(aria)) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  async function waitForVisibleDialog(timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 1500);
+    while (Date.now() < deadline) {
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(
+        (d) => isVisible(d) && !d.closest('#tonevault-pending-banner')
+      );
+      if (dialogs.length) return dialogs[dialogs.length - 1];
+      await sleep(75);
+    }
+    return null;
+  }
+
+  async function waitForVisibleMenuItem(regex, timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 1500);
+    while (Date.now() < deadline) {
+      const menus = Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], [role="dialog"]')).filter(
+        (m) => isVisible(m) && !m.closest('#tonevault-pending-banner')
+      );
+      for (const m of menus) {
+        const hit = findVisibleClickable(m, regex);
+        if (hit) return hit;
+      }
+      const globalHit = Array.from(document.querySelectorAll('[role="menuitem"]')).find((el) => {
+        if (!isVisible(el) || el.closest('#tonevault-pending-banner')) return false;
+        const txt = normalizeText(el.textContent);
+        const aria = normalizeText(el.getAttribute('aria-label'));
+        return regex.test(txt) || regex.test(aria);
+      });
+      if (globalHit) return globalHit;
+      await sleep(75);
+    }
+    return null;
+  }
+
+  async function runPendingFacebookAction(act) {
+    const fbItemId = String(act?.fb_item_id || '').trim();
+    const action = String(act?.action || '').trim().toLowerCase();
+    const listingUrl = String(act?.listing_url || `https://www.facebook.com/marketplace/item/${fbItemId}/`);
+
+    if (!fbItemId || (action !== 'delete' && action !== 'mark_sold')) {
+      return { ok: false, reason: 'invalid_action', fb_item_id: fbItemId, action, listing_url: listingUrl };
+    }
+
+    const found = findListingContainerByFbId(fbItemId);
+    if (!found || !found.node) {
+      return {
+        ok: false,
+        reason: 'not_found_on_page',
+        fb_item_id: fbItemId,
+        action,
+        listing_url: listingUrl,
+        error: 'Listing not visible on this page. Open its link directly or scroll Your Listings.',
+      };
+    }
+
+    const cardNode = found.node;
+
+    if (action === 'mark_sold') {
+      // STRICT: Mark as sold ONLY — never click Delete!
+      const alreadySoldBtn = findVisibleClickable(cardNode, /^mark as available$/i);
+      if (alreadySoldBtn) {
+        return { ok: true, completed: true, already_done: true, action: 'mark_sold', fb_item_id: fbItemId };
+      }
+
+      let trigger = findVisibleClickable(cardNode, /^mark as sold$/i);
+      if (!trigger) {
+        const moreBtn = findMoreMenuButton(cardNode);
+        if (moreBtn) {
+          moreBtn.click();
+          trigger = await waitForVisibleMenuItem(/mark as sold/i, 1200);
+        }
+      }
+      if (!trigger) {
+        return {
+          ok: false,
+          reason: 'control_not_found',
+          fb_item_id: fbItemId,
+          action: 'mark_sold',
+          listing_url: listingUrl,
+          error: 'Could not locate Facebook "Mark as sold" button on this card.',
+        };
+      }
+
+      trigger.click();
+      await sleep(180);
+
+      // Handle optional Facebook "Who bought this?" / "Did you sell on Facebook?" survey dialog
+      const dlg = await waitForVisibleDialog(700);
+      if (dlg) {
+        const surveyBtn =
+          findVisibleClickable(dlg, /(?:no,?\s*sold elsewhere|sold elsewhere|skip|not on facebook|didn't sell on facebook|done|confirm|next)/i);
+        if (surveyBtn && !/delete/i.test(normalizeText(surveyBtn.textContent))) {
+          surveyBtn.click();
+          await sleep(150);
+          // Handle 2nd-step Done/Confirm if present
+          const dlg2 = await waitForVisibleDialog(350);
+          if (dlg2) {
+            const doneBtn = findVisibleClickable(dlg2, /^(?:done|confirm|save|skip|submit)$/i);
+            if (doneBtn && !/delete/i.test(normalizeText(doneBtn.textContent))) {
+              doneBtn.click();
+              await sleep(120);
+            }
+          }
+        }
+      }
+
+      return { ok: true, completed: true, action: 'mark_sold', fb_item_id: fbItemId };
+    }
+
+    // action === 'delete'
+    let delTrigger = findVisibleClickable(cardNode, /^delete listing$|^delete$/i);
+    if (!delTrigger) {
+      const moreBtn = findMoreMenuButton(cardNode);
+      if (moreBtn) {
+        moreBtn.click();
+        delTrigger = await waitForVisibleMenuItem(/^delete listing$|^delete$/i, 1400);
+      }
+    }
+    if (!delTrigger) {
+      return {
+        ok: false,
+        reason: 'control_not_found',
+        fb_item_id: fbItemId,
+        action: 'delete',
+        listing_url: listingUrl,
+        error: 'Could not locate Facebook "Delete listing" option on this card.',
+      };
+    }
+
+    delTrigger.click();
+    await sleep(180);
+
+    // Confirm deletion inside Facebook's confirmation dialog
+    const confirmDlg = await waitForVisibleDialog(1200);
+    if (confirmDlg) {
+      const confirmBtn = findVisibleClickable(confirmDlg, /^(?:delete|delete listing|confirm|yes,?\s*delete)$/i);
+      if (confirmBtn) {
+        confirmBtn.click();
+        await sleep(180);
+      }
+      // Handle optional follow-up survey dialog ("Did you sell this item?")
+      const surveyDlg = await waitForVisibleDialog(450);
+      if (surveyDlg) {
+        const skipBtn = findVisibleClickable(surveyDlg, /^(?:no|skip|not sold|prefer not to answer|done|close)$/i);
+        if (skipBtn) {
+          skipBtn.click();
+          await sleep(120);
+        }
+      }
+    }
+
+    return { ok: true, completed: true, action: 'delete', fb_item_id: fbItemId };
+  }
+
+  function escHtml(s) {
+    return String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function renderPendingActionsBanner(actions, meta) {
+    const existing = document.getElementById('tonevault-pending-banner');
+    if (existing) existing.remove();
+
+    const list = Array.isArray(actions) ? actions : [];
+    if (!list.length) return;
+
+    const matchedCount = list.filter((a) => !!findListingContainerByFbId(a.fb_item_id)).length;
+    const banner = document.createElement('div');
+    banner.id = 'tonevault-pending-banner';
+    banner.setAttribute('role', 'region');
+    banner.setAttribute('aria-label', 'ToneVault Pending Facebook Marketplace Actions');
+    banner.style.cssText = [
+      'position:fixed',
+      'top:72px',
+      'right:18px',
+      'z-index:2147483640',
+      'width:360px',
+      'max-width:calc(100vw - 32px)',
+      'background:#ffffff',
+      'color:#132022',
+      'border:1px solid #cbd5d1',
+      'border-radius:14px',
+      'box-shadow:0 12px 32px rgba(15, 23, 42, 0.22)',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
+      'font-size:12.5px',
+      'overflow:hidden',
+    ].join(';');
+
+    const rowsHtml = list
+      .map((a) => {
+        const isDel = a.action === 'delete';
+        const onPage = !!findListingContainerByFbId(a.fb_item_id);
+        const pillBg = isDel ? '#fee2e2' : '#fef3c7';
+        const pillFg = isDel ? '#991b1b' : '#92400e';
+        const pillLabel = isDel ? 'DELETE' : 'MARK AS SOLD';
+        return `
+          <div class="tv-pa-row" data-action-id="${escHtml(a.id)}" style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid #eef2f0;">
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px;">
+                <span style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;letter-spacing:0.3px;background:${pillBg};color:${pillFg};">${pillLabel}</span>
+                <span style="font-size:11px;color:${onPage ? '#0f766e' : '#64748b'};font-weight:600;">${onPage ? 'Found on page' : 'Open link'}</span>
+              </div>
+              <div style="font-weight:600;color:#132022;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(a.item_title)}">${escHtml(a.item_title || a.sku)}</div>
+              <div style="font-size:11px;color:#5b6b6e;">SKU ${escHtml(a.sku)} &bull; <a href="${escHtml(a.listing_url)}" target="_blank" rel="noopener" style="color:#0f766e;text-decoration:none;font-weight:600;">Open &nearr;</a></div>
+            </div>
+            <button type="button" class="tv-pa-dismiss" data-action-id="${escHtml(a.id)}" title="Dismiss from queue" style="border:none;background:transparent;color:#64748b;cursor:pointer;font-size:16px;line-height:1;padding:2px 4px;">&times;</button>
+          </div>
+        `;
+      })
+      .join('');
+
+    banner.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:#0f766e;color:#ffffff;">
+        <div>
+          <div style="font-weight:700;font-size:13px;">ToneVault Pending FB Actions (${list.length})</div>
+          <div style="font-size:11px;opacity:0.9;">1-click Delete (deleted SKUs) &amp; Mark Sold (sold-out SKUs)</div>
+        </div>
+        <button type="button" id="tv-pa-close" aria-label="Close ToneVault banner" style="border:none;background:transparent;color:#ffffff;cursor:pointer;font-size:18px;line-height:1;padding:2px 4px;">&times;</button>
+      </div>
+      <div style="padding:8px 12px;max-height:220px;overflow-y:auto;">
+        ${rowsHtml}
+      </div>
+      <div id="tv-pa-status" style="display:none;padding:6px 12px;font-size:11.5px;background:#f8faf9;border-top:1px solid #e2e8f0;"></div>
+      <div style="display:flex;gap:8px;padding:10px 12px;background:#f8faf9;border-top:1px solid #e2e8f0;">
+        <button type="button" id="tv-pa-run-all" ${matchedCount ? '' : 'disabled'} style="flex:1;border:none;border-radius:9px;padding:8px 10px;font-weight:700;font-size:12.5px;cursor:${matchedCount ? 'pointer' : 'not-allowed'};background:${matchedCount ? '#0f766e' : '#94a3b8'};color:#ffffff;">
+          ${matchedCount ? `Run ${matchedCount} Action${matchedCount === 1 ? '' : 's'} on Page` : 'No Matched Items on This Page'}
+        </button>
+      </div>
+    `;
+
+    document.body.appendChild(banner);
+
+    banner.querySelector('#tv-pa-close')?.addEventListener('click', () => banner.remove());
+
+    banner.querySelectorAll('.tv-pa-dismiss').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const aid = btn.dataset.actionId;
+        btn.disabled = true;
+        try {
+          const res = await new Promise((resolve) =>
+            chrome.runtime.sendMessage(
+              { type: 'TONEVAULT_RESOLVE_PENDING_ACTION', action_id: aid, status: 'dismissed' },
+              resolve
+            )
+          );
+          const next = Array.isArray(res?.actions) ? res.actions : list.filter((x) => x.id !== aid);
+          renderPendingActionsBanner(next, meta);
+        } catch (_) {
+          banner.querySelector(`.tv-pa-row[data-action-id="${CSS.escape(aid)}"]`)?.remove();
+        }
+      });
+    });
+
+    const runBtn = banner.querySelector('#tv-pa-run-all');
+    const statusEl = banner.querySelector('#tv-pa-status');
+    runBtn?.addEventListener('click', async () => {
+      runBtn.disabled = true;
+      runBtn.textContent = 'Running...';
+      if (statusEl) {
+        statusEl.style.display = 'block';
+        statusEl.textContent = 'Executing pending Facebook Marketplace actions...';
+      }
+      let succeeded = 0;
+      let failed = 0;
+      const remaining = [];
+      for (const act of list) {
+        if (!findListingContainerByFbId(act.fb_item_id)) {
+          remaining.push(act);
+          continue;
+        }
+        const res = await runPendingFacebookAction(act);
+        if (res.ok && res.completed) {
+          succeeded += 1;
+          try {
+            await new Promise((resolve) =>
+              chrome.runtime.sendMessage(
+                { type: 'TONEVAULT_RESOLVE_PENDING_ACTION', action_id: act.id, status: 'completed' },
+                resolve
+              )
+            );
+          } catch (_) {}
+        } else {
+          failed += 1;
+          remaining.push(act);
+        }
+        await sleep(220);
+      }
+      if (!remaining.length) {
+        if (statusEl) {
+          statusEl.style.color = '#0f766e';
+          statusEl.textContent = `Done! Completed ${succeeded} action(s) and updated ToneVault.`;
+        }
+        setTimeout(() => banner.remove(), 2400);
+      } else {
+        renderPendingActionsBanner(remaining, meta);
+        const st2 = document.getElementById('tv-pa-status');
+        if (st2) {
+          st2.style.display = 'block';
+          st2.style.color = failed > 0 ? '#991b1b' : '#0f766e';
+          st2.textContent = `Completed ${succeeded}, ${remaining.length} remaining${failed ? ` (${failed} needed manual click — use Open link)` : ''}.`;
+        }
+      }
+    });
+  }
+
+  function initPendingBannerOnVisit() {
+    if (!/\/marketplace\/(?:you|item)\//i.test(String(window.location.pathname || ''))) {
+      return;
+    }
+    if (!chrome?.runtime?.sendMessage) return;
+    try {
+      chrome.runtime.sendMessage({ type: 'TONEVAULT_FETCH_PENDING_ACTIONS' }, (res) => {
+        if (chrome.runtime.lastError) return;
+        const actions = Array.isArray(res?.actions) ? res.actions : [];
+        if (actions.length) {
+          renderPendingActionsBanner(actions, res);
+        }
+      });
+    } catch (_) {}
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'TONEVAULT_FB_AUTOFILL' && msg.payload) {
       applyAutofill(msg.payload)
@@ -453,6 +840,21 @@ if (!window.__tonevaultFbAutofillLoaded) {
       }
       return true;
     }
+    if (msg?.type === 'TONEVAULT_FB_RUN_PENDING_ACTION' && msg.action) {
+      runPendingFacebookAction(msg.action)
+        .then((result) => sendResponse(result))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
+    }
+    if (msg?.type === 'TONEVAULT_FB_INIT_PENDING_BANNER') {
+      const actions = Array.isArray(msg.actions) ? msg.actions : [];
+      renderPendingActionsBanner(actions, { source: 'explicit' });
+      sendResponse({ ok: true, count: actions.length });
+      return true;
+    }
     return false;
   });
+
+  // Option 1: Non-destructively show pending Delete / Mark-as-Sold banner on FB Marketplace visits (never auto-runs)
+  setTimeout(initPendingBannerOnVisit, 900);
 }

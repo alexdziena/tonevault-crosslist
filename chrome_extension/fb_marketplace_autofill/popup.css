@@ -34,8 +34,8 @@ body {
 }
 .mode-tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 5px;
   padding: 4px;
   border-radius: 10px;
   background: #eae7df;
@@ -45,9 +45,9 @@ body {
   border: none;
   background: transparent;
   color: #4a5958;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
-  padding: 6px 8px;
+  padding: 6px 6px;
   border-radius: 7px;
   cursor: pointer;
 }
@@ -101,6 +101,23 @@ body {
 .chip-warn {
   background: #fef0d7;
   color: #4a2a04;
+}
+.chip-danger {
+  background: #fee2e2;
+  color: #991b1b;
+}
+.pending-mini-btn {
+  padding: 2px 6px;
+  font-size: 10.5px;
+  border-radius: 6px;
+  border: 1px solid #d4d1c8;
+  background: #ffffff;
+  color: #4a5958;
+  cursor: pointer;
+}
+.pending-mini-btn:hover {
+  border-color: #0f5c5c;
+  color: #0f5c5c;
 }
 .paste-wrap {
   margin-bottom: 10px;

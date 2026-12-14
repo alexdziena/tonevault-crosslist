@@ -2573,7 +2573,7 @@ def test_bulk_sync_facebook_personal_listings_and_extension_v11(isolated_env) ->
     with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
         manifest = _json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
         content_js = zf.read("tonevault-fb-autofill/content.js").decode("utf-8")
-        assert manifest["version"] == "1.1.0"
+        assert manifest["version"] == "1.2.0"
         assert "https://www.facebook.com/marketplace/you/*" in manifest["host_permissions"]
         assert "https://www.facebook.com/marketplace/item/*" in manifest["host_permissions"]
         assert "TONEVAULT_FB_SCAN_LISTINGS" in content_js
@@ -2919,6 +2919,93 @@ def test_inventory_folders_crud_move_and_safe_delete(isolated_env) -> None:
     delete_folder("folder-musical-gear", db_path=db_path)
     init_db(db_path=db_path)
     assert all(f["id"] != "folder-musical-gear" for f in list_folders(db_path=db_path))
+
+
+def test_fb_pending_actions_delete_vs_mark_sold_on_sellout_and_demo_gate(isolated_env) -> None:
+    """Verify deleted SKUs queue FB 'delete', sold-out SKUs queue FB 'mark_sold' (never delete), cart holds do not queue, and demo items never queue."""
+    from app import create_item_record
+    from inventory_ops import delete_inventory, list_fb_pending_actions, resolve_fb_pending_action
+    from marketplaces import toggle_marketplace
+    from paxos_consensus import commit_sale_consensus, reserve_cart_item
+
+    db_path, _ = isolated_env
+    for mp in ("reverb", "facebook_personal"):
+        toggle_marketplace(mp, enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    conn = get_connection(db_path)
+
+    # Create 2 real SKUs with live FB Personal URLs
+    sold_item = create_item_record(
+        {
+            "sku": "FB-SELLOUT-01",
+            "title": "Alesis Midiverb II",
+            "brand": "Alesis",
+            "model": "Midiverb II",
+            "category": "Pro Audio / Studio",
+            "base_price": 185.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    del_item = create_item_record(
+        {
+            "sku": "FB-DELETE-01",
+            "title": "Gemini BPM 500 Mixer",
+            "brand": "Gemini",
+            "model": "BPM 500",
+            "category": "Pro Audio / Studio",
+            "base_price": 75.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '2925002907452906', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/2925002907452906/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
+        (sold_item["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '1914991896341895', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/1914991896341895/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
+        (del_item["id"],),
+    )
+    # Also attach an FB URL to a demo item to prove demo safety gate blocks queueing
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '7777888899990000', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/7777888899990000/' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'facebook_personal'",
+    )
+    conn.commit()
+
+    # 1. Temporary 60-min cart hold must NOT queue mark_sold
+    resv = reserve_cart_item(sold_item["id"], "reverb", "buyer-1", quantity=1, db_path=db_path)
+    assert list_fb_pending_actions(status="pending", db_path=db_path) == []
+
+    # 2. Converting sale to SOLD OUT on Reverb queues 'mark_sold' (NEVER 'delete'!)
+    commit_sale_consensus(sold_item["id"], "reverb", reservation_id=resv["reservation"]["id"], db_path=db_path)
+    pending = list_fb_pending_actions(status="pending", db_path=db_path)
+    assert len(pending) == 1
+    assert pending[0]["sku"] == "FB-SELLOUT-01"
+    assert pending[0]["action"] == "mark_sold"
+    assert pending[0]["fb_item_id"] == "2925002907452906"
+
+    # 3. Resolving mark_sold as completed updates item_marketplace_listings.status = 'sold'
+    resolve_fb_pending_action(pending[0]["id"], status="completed", db_path=db_path)
+    fb_row = conn.execute(
+        "SELECT status FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
+        (sold_item["id"],),
+    ).fetchone()
+    assert fb_row["status"] == "sold"
+    assert list_fb_pending_actions(status="pending", db_path=db_path) == []
+
+    # 4. Deleting a real SKU with delist_remote=True queues 'delete'
+    dres = delete_inventory(scope="sku", sku="FB-DELETE-01", delist_remote=True, db_path=db_path)
+    assert dres["remote_delist"]["queued_fb_action_count"] == 1
+    pending2 = list_fb_pending_actions(status="pending", db_path=db_path)
+    assert len(pending2) == 1
+    assert pending2[0]["sku"] == "FB-DELETE-01"
+    assert pending2[0]["action"] == "delete"
+    assert pending2[0]["fb_item_id"] == "1914991896341895"
+
+    # 5. Demo item deletion never queues anything
+    delete_inventory(scope="sku", sku="GTR-FEND-1998-SB", delist_remote=True, db_path=db_path)
+    assert len(list_fb_pending_actions(status="pending", db_path=db_path)) == 1
 
 
 

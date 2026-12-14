@@ -3115,9 +3115,9 @@ function openFacebookSyncLinksModal() {
   bodyEl.innerHTML = `
     <div class="fb-helper-section fb-helper-ext-banner">
       <div class="fb-helper-section-title">
-        <span>Fastest Path: Chrome Extension v1.1 (1-Click Sync)</span>
+        <span>Fastest Path: Chrome Extension v1.2 (1-Click Sync &amp; Pending Delete / Mark Sold)</span>
         <a href="/api/extensions/fb-marketplace-autofill.zip" download="tonevault-fb-marketplace-autofill-extension.zip" style="font-size:12px;font-weight:600;color:var(--md-sys-color-primary);text-decoration:none;">
-          Download Extension v1.1 (.zip)
+          Download Extension v1.2 (.zip)
         </a>
       </div>
       <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-bottom:8px;">
@@ -3777,7 +3777,9 @@ function applyDeleteInventoryResult(res, defaultMsg) {
       ...reminders.map((m) => ({
         ok: true,
         warn: true,
-        text: `${m.sku} on ${m.marketplace_name || m.marketplace_id}: no public delete API — remove manually`,
+        text: m.queued_action === 'delete'
+          ? `${m.sku} on ${m.marketplace_name || m.marketplace_id}: queued for 1-click delete in Chrome Extension on your next FB Marketplace visit (or remove manually)`
+          : `${m.sku} on ${m.marketplace_name || m.marketplace_id}: no public delete API — remove manually`,
         url: m.listing_url || '',
         linkLabel: 'Open Listing to Delete',
       })),

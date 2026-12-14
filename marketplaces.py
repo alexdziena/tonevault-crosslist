@@ -781,6 +781,40 @@ def sync_item_across_enabled_marketplaces(
         )
         results.append({"marketplace_id": mp_id, "marketplace_name": mp["name"], **res})
 
+    # If a non-demo item is genuinely sold out (all units sold, not just cart-held),
+    # queue a 'mark_sold' action (NEVER delete!) for the Chrome extension on Facebook Marketplace Personal.
+    total_qty = int(item.get("total_quantity") or 0)
+    sold_qty = int(item.get("sold_quantity") or 0)
+    if (
+        available_qty == 0
+        and total_qty > 0
+        and sold_qty >= total_qty
+        and not int(item.get("is_demo") or 0)
+        and reason != "sale_committed_facebook_personal"
+    ):
+        fbp_row = conn.execute(
+            """
+            SELECT external_listing_id, listing_url, status
+            FROM item_marketplace_listings
+            WHERE item_id = ? AND marketplace_id = 'facebook_personal'
+            """,
+            (item_id,),
+        ).fetchone()
+        if fbp_row and str(fbp_row["status"] or "") not in ("sold", "ended", "deleted", "local_draft"):
+            from inventory_ops import queue_facebook_personal_action
+
+            queue_facebook_personal_action(
+                sku=str(item.get("sku") or ""),
+                item_title=str(item.get("title") or ""),
+                fb_item_id=str(fbp_row["external_listing_id"] or ""),
+                listing_url=str(fbp_row["listing_url"] or ""),
+                action="mark_sold",
+                reason=f"sold_out:{reason}",
+                item_id=item_id,
+                is_demo=bool(item.get("is_demo")),
+                db_path=db_path,
+            )
+
     log_sync_event(
         "cross_marketplace_sync",
         f"Propagated qty={available_qty}, rev={item['attribute_revision']} to {len(results)} active marketplaces ({reason})",

@@ -3,6 +3,8 @@ const DEFAULT_TONEVAULT_ORIGIN = 'https://tonevault.alexdziena.com';
 let currentPayload = null;
 let scannedListings = [];
 let selectedFbIds = new Set();
+let pendingActions = [];
+let selectedPendingIds = new Set();
 let activeMode = 'autofill';
 
 function esc(s) {
@@ -60,7 +62,7 @@ async function saveOrigin(origin) {
 }
 
 function switchMode(mode) {
-  activeMode = mode === 'sync' ? 'sync' : 'autofill';
+  activeMode = mode === 'sync' ? 'sync' : mode === 'pending' ? 'pending' : 'autofill';
   document.querySelectorAll('.mode-tab').forEach((btn) => {
     const isAct = btn.dataset.mode === activeMode;
     btn.classList.toggle('active', isAct);
@@ -68,6 +70,7 @@ function switchMode(mode) {
   });
   document.getElementById('pane-autofill').hidden = activeMode !== 'autofill';
   document.getElementById('pane-sync').hidden = activeMode !== 'sync';
+  document.getElementById('pane-pending').hidden = activeMode !== 'pending';
   clearStatus();
 }
 
@@ -410,12 +413,216 @@ async function copySyncJson() {
   }
 }
 
+function updatePendingButtons() {
+  const count = selectedPendingIds.size;
+  const runBtn = document.getElementById('btn-run-pending');
+  if (runBtn) {
+    runBtn.disabled = count === 0;
+    runBtn.textContent = `Run ${count} Pending Action${count === 1 ? '' : 's'} on Page`;
+  }
+  const tabCnt = document.getElementById('pending-tab-count');
+  if (tabCnt) tabCnt.textContent = String(pendingActions.length);
+}
+
+function renderPendingQueue() {
+  const container = document.getElementById('pending-list-body');
+  if (!container) return;
+  if (!pendingActions.length) {
+    selectedPendingIds.clear();
+    container.innerHTML =
+      '<div class="muted">No pending Delete or Mark-as-Sold actions in ToneVault. You&rsquo;re all caught up!</div>';
+    updatePendingButtons();
+    return;
+  }
+
+  selectedPendingIds = new Set(pendingActions.map((a) => a.id));
+  container.innerHTML = `
+    <div class="sync-items">
+      ${pendingActions
+        .map((a) => {
+          const isDel = a.action === 'delete';
+          const chipClass = isDel ? 'chip-danger' : 'chip-warn';
+          const chipLabel = isDel ? 'DELETE' : 'MARK AS SOLD';
+          return `
+            <label class="sync-item-row">
+              <input type="checkbox" class="pending-cb" data-action-id="${esc(a.id)}" checked />
+              <div class="sync-item-meta">
+                <div class="sync-item-title">${esc(a.item_title || a.sku)}</div>
+                <div class="sync-item-sub">
+                  <span class="chip ${chipClass}">${chipLabel}</span>
+                  <span class="chip chip-muted">${esc(a.sku)}</span>
+                  <a href="${esc(a.listing_url)}" target="_blank" rel="noopener" style="color:#0f5c5c;font-weight:600;text-decoration:none;">Open &nearr;</a>
+                  <button type="button" class="pending-mini-btn btn-pending-done" data-action-id="${esc(a.id)}" title="Mark already completed in ToneVault">Done</button>
+                  <button type="button" class="pending-mini-btn btn-pending-dismiss" data-action-id="${esc(a.id)}" title="Dismiss from queue">Dismiss</button>
+                </div>
+              </div>
+            </label>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
+
+  container.querySelectorAll('.pending-cb').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      if (cb.checked) selectedPendingIds.add(cb.dataset.actionId);
+      else selectedPendingIds.delete(cb.dataset.actionId);
+      updatePendingButtons();
+    });
+  });
+
+  const handleResolveClick = async (aid, status) => {
+    const origin = normalizeToneVaultOrigin(document.getElementById('tv-origin-input')?.value || DEFAULT_TONEVAULT_ORIGIN);
+    const res = await new Promise((resolve) =>
+      chrome.runtime.sendMessage(
+        { type: 'TONEVAULT_RESOLVE_PENDING_ACTION', action_id: aid, status, origin },
+        resolve
+      )
+    );
+    if (res?.ok) {
+      pendingActions = Array.isArray(res.actions) ? res.actions : pendingActions.filter((x) => x.id !== aid);
+      renderPendingQueue();
+      setStatus('ok', `Marked action ${status === 'dismissed' ? 'dismissed' : 'completed'} in ToneVault.`);
+    } else {
+      setStatus('err', `Could not update ToneVault: ${esc(res?.error || 'Unknown error')}`);
+    }
+  };
+
+  container.querySelectorAll('.btn-pending-done').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      handleResolveClick(btn.dataset.actionId, 'completed');
+    });
+  });
+  container.querySelectorAll('.btn-pending-dismiss').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      handleResolveClick(btn.dataset.actionId, 'dismissed');
+    });
+  });
+
+  updatePendingButtons();
+}
+
+async function fetchPendingQueue(silent, allowPermissionPrompt) {
+  const origin = normalizeToneVaultOrigin(document.getElementById('tv-origin-input')?.value || DEFAULT_TONEVAULT_ORIGIN);
+  if (!origin) {
+    if (!silent) setStatus('err', 'Enter a valid ToneVault URL first.');
+    return [];
+  }
+  await saveOrigin(origin);
+
+  const permPattern = `${origin}/*`;
+  let hasPerm = await chrome.permissions.contains({ origins: [permPattern] }).catch(() => false);
+  if (!hasPerm && allowPermissionPrompt) {
+    hasPerm = await chrome.permissions.request({ origins: [permPattern] }).catch(() => false);
+  }
+  if (!hasPerm) {
+    if (!silent) {
+      setStatus(
+        'warn',
+        `Permission needed to fetch pending actions from <strong>${esc(origin)}</strong>. Click <strong>Refresh Queue</strong> and allow access.`
+      );
+    }
+    return [];
+  }
+
+  const res = await new Promise((resolve) =>
+    chrome.runtime.sendMessage({ type: 'TONEVAULT_FETCH_PENDING_ACTIONS', origin }, resolve)
+  );
+  if (res?.ok) {
+    pendingActions = Array.isArray(res.actions) ? res.actions : [];
+    renderPendingQueue();
+    if (!silent) {
+      setStatus(
+        'ok',
+        pendingActions.length
+          ? `Loaded <strong>${pendingActions.length}</strong> pending action${pendingActions.length === 1 ? '' : 's'} from ToneVault.`
+          : 'No pending Facebook Marketplace actions in ToneVault.'
+      );
+    }
+    return pendingActions;
+  }
+
+  pendingActions = Array.isArray(res?.actions) ? res.actions : [];
+  renderPendingQueue();
+  if (!silent) {
+    setStatus('warn', esc(res?.error || 'Could not load pending actions from ToneVault.'));
+  }
+  return pendingActions;
+}
+
+async function runSelectedPendingActionsOnPage() {
+  const chosen = pendingActions.filter((a) => selectedPendingIds.has(a.id));
+  if (!chosen.length) return;
+
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const url = tab?.url || '';
+  if (!tab?.id || !/^https:\/\/(?:www|m)\.facebook\.com\/marketplace\/(?:you|item)/i.test(url)) {
+    setStatus(
+      'warn',
+      'Open <strong>facebook.com/marketplace/you/selling</strong> (or a specific listing page) first, then click <strong>Run Pending Actions on Page</strong>.'
+    );
+    return;
+  }
+
+  const origin = normalizeToneVaultOrigin(document.getElementById('tv-origin-input')?.value || DEFAULT_TONEVAULT_ORIGIN);
+  const runBtn = document.getElementById('btn-run-pending');
+  runBtn.disabled = true;
+  runBtn.textContent = 'Running...';
+
+  let completed = 0;
+  const failedItems = [];
+  for (const act of chosen) {
+    try {
+      const res = await sendMessageWithInject(tab.id, {
+        type: 'TONEVAULT_FB_RUN_PENDING_ACTION',
+        action: act,
+      });
+      if (res?.ok && res?.completed) {
+        completed += 1;
+        await new Promise((resolve) =>
+          chrome.runtime.sendMessage(
+            { type: 'TONEVAULT_RESOLVE_PENDING_ACTION', action_id: act.id, status: 'completed', origin },
+            resolve
+          )
+        );
+      } else {
+        failedItems.push({ act, reason: res?.error || res?.reason || 'Not found on page' });
+      }
+    } catch (err) {
+      failedItems.push({ act, reason: err?.message || String(err) });
+    }
+  }
+
+  await fetchPendingQueue(true, false);
+
+  if (failedItems.length === 0) {
+    setStatus('ok', `Completed <strong>${completed}</strong> Facebook Marketplace action${completed === 1 ? '' : 's'} and updated ToneVault!`);
+  } else {
+    const listHtml = failedItems
+      .map(
+        (f) =>
+          `<li><strong>${esc(f.act.sku)}</strong> (${f.act.action === 'delete' ? 'Delete' : 'Mark Sold'}): ${esc(f.reason)} &mdash; <a href="${esc(f.act.listing_url)}" target="_blank" rel="noopener">Open &nearr;</a></li>`
+      )
+      .join('');
+    setStatus(
+      completed > 0 ? 'warn' : 'err',
+      `<div>Completed ${completed}, ${failedItems.length} could not run on this page:</div><ul>${listHtml}</ul>`
+    );
+  }
+}
+
 // Wire controls
 document.querySelectorAll('.mode-tab').forEach((btn) => {
   btn.addEventListener('click', () => {
     switchMode(btn.dataset.mode);
     if (btn.dataset.mode === 'sync') {
       scanActiveFacebookTab(true);
+    } else if (btn.dataset.mode === 'pending') {
+      fetchPendingQueue(true, false);
     }
   });
 });
@@ -441,18 +648,28 @@ document.getElementById('btn-copy-sync-json').addEventListener('click', copySync
 document.getElementById('btn-open-fb-selling').addEventListener('click', () => {
   chrome.tabs.create({ url: 'https://www.facebook.com/marketplace/you/selling' });
 });
+document.getElementById('btn-refresh-pending').addEventListener('click', () => fetchPendingQueue(false, true));
+document.getElementById('btn-run-pending').addEventListener('click', runSelectedPendingActionsOnPage);
+document.getElementById('btn-pending-open-selling').addEventListener('click', () => {
+  chrome.tabs.create({ url: 'https://www.facebook.com/marketplace/you/selling' });
+});
 document.getElementById('tv-origin-input').addEventListener('change', (e) => {
   saveOrigin(e.target.value);
 });
 
-// Initialize popup smartly based on active tab URL
+// Initialize popup smartly based on active tab URL & pending actions
 (async () => {
   await loadSavedOrigin();
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const url = tab?.url || '';
+  const pending = await fetchPendingQueue(true, false);
   if (/^https:\/\/(?:www|m)\.facebook\.com\/marketplace\/(?:you|item)/i.test(url)) {
-    switchMode('sync');
-    await scanActiveFacebookTab(true);
+    if (pending.length > 0) {
+      switchMode('pending');
+    } else {
+      switchMode('sync');
+      await scanActiveFacebookTab(true);
+    }
   } else {
     switchMode('autofill');
     await readFromClipboard(true);

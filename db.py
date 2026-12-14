@@ -282,6 +282,20 @@ def init_db(db_path: Optional[Path] = None) -> None:
             folders_initialized INTEGER NOT NULL DEFAULT 0,
             updated_at REAL NOT NULL DEFAULT 0
         );
+
+        CREATE TABLE IF NOT EXISTS fb_pending_actions (
+            id TEXT PRIMARY KEY,
+            item_id TEXT,
+            sku TEXT NOT NULL,
+            item_title TEXT NOT NULL,
+            fb_item_id TEXT NOT NULL,
+            listing_url TEXT NOT NULL,
+            action TEXT NOT NULL CHECK(action IN ('delete', 'mark_sold')),
+            reason TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'completed', 'dismissed')),
+            created_at REAL NOT NULL,
+            resolved_at REAL
+        );
         """
     )
 

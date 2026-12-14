@@ -492,6 +492,7 @@ def delete_inventory(
     remote_manual_reminders: List[Dict[str, Any]] = []
     remote_errors: List[Dict[str, Any]] = []
 
+    queued_fb_actions: List[Dict[str, Any]] = []
     if delist_remote:
         for item in deleted_items:
             item_listings = [
@@ -508,7 +509,23 @@ def delete_inventory(
             ]
             d_res = delist_item_remote_channels(item, item_listings, db_path=db_path)
             remote_ended.extend(d_res.get("ended") or [])
-            remote_manual_reminders.extend(d_res.get("manual_reminders") or [])
+            for rem in d_res.get("manual_reminders") or []:
+                if rem.get("marketplace_id") == "facebook_personal" and not int(item.get("is_demo") or 0):
+                    queued = queue_facebook_personal_action(
+                        sku=str(item.get("sku") or ""),
+                        item_title=str(item.get("title") or ""),
+                        fb_item_id=str(rem.get("external_listing_id") or ""),
+                        listing_url=str(rem.get("listing_url") or ""),
+                        action="delete",
+                        reason="deleted_in_tonevault",
+                        item_id=str(item.get("id") or ""),
+                        is_demo=bool(item.get("is_demo")),
+                        db_path=db_path,
+                    )
+                    if queued:
+                        queued_fb_actions.append(queued)
+                        rem = {**rem, "queued_action_id": queued["id"], "queued_action": "delete"}
+                remote_manual_reminders.append(rem)
             remote_errors.extend(d_res.get("errors") or [])
 
     now = time.time()
@@ -544,9 +561,11 @@ def delete_inventory(
         "requested": bool(delist_remote),
         "ended_count": len(remote_ended),
         "manual_reminder_count": len(remote_manual_reminders),
+        "queued_fb_action_count": len(queued_fb_actions),
         "error_count": len(remote_errors),
         "ended": remote_ended,
         "manual_reminders": remote_manual_reminders,
+        "queued_fb_actions": queued_fb_actions,
         "errors": remote_errors,
     }
 
@@ -1356,4 +1375,154 @@ def move_items_to_folder(
         "folder_name": target_name,
         "item_ids": found_ids,
     }
+
+
+_FB_ITEM_URL_ID_RE = re.compile(r"facebook\.com/marketplace/item/(\d{6,25})", re.IGNORECASE)
+
+
+def _extract_fb_item_id_and_url(fb_item_id: str, listing_url: str) -> Tuple[str, str]:
+    """Extract canonical numeric FB Marketplace item ID and canonical URL, or ('', '') if synthetic/invalid."""
+    raw_url = str(listing_url or "").strip()
+    m = _FB_ITEM_URL_ID_RE.search(raw_url)
+    extracted_id = m.group(1) if m else ""
+    raw_id = str(fb_item_id or "").strip()
+    if not extracted_id and re.fullmatch(r"\d{6,25}", raw_id):
+        extracted_id = raw_id
+    if not extracted_id:
+        return "", ""
+    return extracted_id, f"https://www.facebook.com/marketplace/item/{extracted_id}/"
+
+
+def queue_facebook_personal_action(
+    sku: str,
+    item_title: str,
+    fb_item_id: str,
+    listing_url: str,
+    action: str,
+    reason: str = "",
+    item_id: Optional[str] = None,
+    is_demo: bool = False,
+    db_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Queue a pending Facebook Marketplace Personal action ('delete' or 'mark_sold') for the Chrome extension."""
+    if is_demo:
+        return None
+    clean_action = str(action or "").strip().lower()
+    if clean_action not in ("delete", "mark_sold"):
+        raise ValueError(f"Invalid FB pending action: {action}")
+
+    clean_fb_id, canonical_url = _extract_fb_item_id_and_url(fb_item_id, listing_url)
+    if not clean_fb_id:
+        return None
+
+    conn = get_connection(db_path)
+    now = time.time()
+    existing = conn.execute(
+        "SELECT * FROM fb_pending_actions WHERE fb_item_id = ? AND status = 'pending'",
+        (clean_fb_id,),
+    ).fetchone()
+    if existing:
+        # Upgrade mark_sold -> delete if item was later deleted; never downgrade delete -> mark_sold
+        ex_dict = row_to_dict(existing)
+        final_action = "delete" if (ex_dict["action"] == "delete" or clean_action == "delete") else "mark_sold"
+        final_reason = reason or ex_dict["reason"]
+        conn.execute(
+            """
+            UPDATE fb_pending_actions
+            SET action = ?, reason = ?, sku = ?, item_title = ?, listing_url = ?
+            WHERE id = ?
+            """,
+            (final_action, final_reason, sku or ex_dict["sku"], item_title or ex_dict["item_title"], canonical_url, ex_dict["id"]),
+        )
+        return row_to_dict(conn.execute("SELECT * FROM fb_pending_actions WHERE id = ?", (ex_dict["id"],)).fetchone())
+
+    action_id = f"fbact-{uuid.uuid4().hex[:10]}"
+    conn.execute(
+        """
+        INSERT INTO fb_pending_actions (
+            id, item_id, sku, item_title, fb_item_id, listing_url, action, reason, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        """,
+        (action_id, item_id, sku, item_title, clean_fb_id, canonical_url, clean_action, reason, now),
+    )
+    log_sync_event(
+        "fb_pending_action_queued",
+        f"Queued Facebook Marketplace {clean_action} for {sku} (FB ID {clean_fb_id})",
+        item_id=item_id,
+        marketplace_id="facebook_personal",
+        details={"action_id": action_id, "fb_item_id": clean_fb_id, "action": clean_action, "reason": reason},
+        db_path=db_path,
+    )
+    return row_to_dict(conn.execute("SELECT * FROM fb_pending_actions WHERE id = ?", (action_id,)).fetchone())
+
+
+def list_fb_pending_actions(
+    status: str = "pending",
+    db_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """List pending (or all) Facebook Marketplace Personal extension actions."""
+    conn = get_connection(db_path)
+    if status == "all":
+        rows = conn.execute("SELECT * FROM fb_pending_actions ORDER BY created_at DESC").fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM fb_pending_actions WHERE status = ? ORDER BY created_at ASC",
+            (status,),
+        ).fetchall()
+    return [row_to_dict(r) for r in rows]
+
+
+def resolve_fb_pending_action(
+    action_id: str,
+    status: str = "completed",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Mark a pending Facebook Marketplace action as completed or dismissed."""
+    clean_status = str(status or "completed").strip().lower()
+    if clean_status not in ("completed", "dismissed"):
+        raise ValueError("status must be 'completed' or 'dismissed'.")
+
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM fb_pending_actions WHERE id = ?", (action_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Pending Facebook action not found: {action_id}")
+    act = row_to_dict(row)
+    now = time.time()
+    conn.execute(
+        "UPDATE fb_pending_actions SET status = ?, resolved_at = ? WHERE id = ?",
+        (clean_status, now, action_id),
+    )
+    if clean_status == "completed" and act["action"] == "mark_sold" and act.get("item_id"):
+        conn.execute(
+            """
+            UPDATE item_marketplace_listings
+            SET status = 'sold', synced_quantity = 0
+            WHERE item_id = ? AND marketplace_id = 'facebook_personal'
+            """,
+            (act["item_id"],),
+        )
+    log_sync_event(
+        "fb_pending_action_resolved",
+        f"Facebook Marketplace {act['action']} for {act['sku']} (FB ID {act['fb_item_id']}) marked {clean_status}",
+        item_id=act.get("item_id"),
+        marketplace_id="facebook_personal",
+        details={"action_id": action_id, "action": act["action"], "status": clean_status, "fb_item_id": act["fb_item_id"]},
+        db_path=db_path,
+    )
+    return row_to_dict(conn.execute("SELECT * FROM fb_pending_actions WHERE id = ?", (action_id,)).fetchone())
+
+
+def resolve_fb_pending_actions_batch(
+    action_ids: List[str],
+    status: str = "completed",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Resolve multiple pending Facebook Marketplace actions in one request."""
+    clean_ids = [str(a).strip() for a in (action_ids or []) if str(a).strip()]
+    if not clean_ids:
+        raise ValueError("action_ids must contain at least one ID.")
+    resolved = []
+    for aid in clean_ids:
+        resolved.append(resolve_fb_pending_action(aid, status=status, db_path=db_path))
+    return {"resolved_count": len(resolved), "actions": resolved}
 

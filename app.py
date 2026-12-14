@@ -40,9 +40,12 @@ from inventory_ops import (
     delete_inventory,
     export_marketplace_listings,
     export_sweetwater_gx_csv,
+    list_fb_pending_actions,
     list_folders,
     move_items_to_folder,
     preview_marketplace_import,
+    resolve_fb_pending_action,
+    resolve_fb_pending_actions_batch,
     update_folder,
 )
 from live_sync import (
@@ -241,7 +244,7 @@ def build_item_photos_zip(
 
 def build_fb_autofill_extension_zip() -> bytes:
     """Package the local unpacked Facebook Marketplace Auto-Fill Chrome extension as a ZIP."""
-    allowed_files = ["manifest.json", "content.js", "popup.html", "popup.css", "popup.js", "README.md"]
+    allowed_files = ["manifest.json", "background.js", "content.js", "popup.html", "popup.css", "popup.js", "README.md"]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name in allowed_files:
@@ -929,6 +932,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
         "settings": get_app_settings(db_path=db_path),
         "marketplaces": mps,
         "folders": folders,
+        "fb_pending_actions": list_fb_pending_actions(status="pending", db_path=db_path),
         "items": items,
         "paxos": paxos,
         "sync_events": events,
@@ -1259,6 +1263,13 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/folders":
                 return self._send_json(HTTPStatus.OK, {"folders": list_folders()})
+
+            if path == "/api/facebook-personal/pending-actions":
+                status_filter = qs.get("status", ["pending"])[0].strip().lower() or "pending"
+                if status_filter not in ("pending", "completed", "dismissed", "all"):
+                    status_filter = "pending"
+                actions = list_fb_pending_actions(status=status_filter)
+                return self._send_json(HTTPStatus.OK, {"actions": actions, "count": len(actions)})
 
             if path == "/api/settings/etsy-profiles":
                 return self._send_json(
@@ -1648,6 +1659,21 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 if not dry_run:
                     payload["state"] = build_dashboard_state()
                 return self._send_json(HTTPStatus.OK, payload)
+
+            if path == "/api/facebook-personal/pending-actions/resolve-batch":
+                res = resolve_fb_pending_actions_batch(
+                    action_ids=body.get("ids") or body.get("action_ids") or [],
+                    status=str(body.get("status") or "completed"),
+                )
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
+            m = re.fullmatch(r"/api/facebook-personal/pending-actions/([^/]+)/resolve", path)
+            if m:
+                act = resolve_fb_pending_action(
+                    action_id=m.group(1),
+                    status=str(body.get("status") or "completed"),
+                )
+                return self._send_json(HTTPStatus.OK, {"action": act, "state": build_dashboard_state()})
 
             m = re.fullmatch(r"/api/items/([^/]+)/facebook-personal/mark-live", path)
             if m:

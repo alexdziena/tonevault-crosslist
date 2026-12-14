@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import html
 import io
@@ -20,7 +21,7 @@ import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from db import (
@@ -246,6 +247,25 @@ def build_fb_autofill_extension_zip() -> bytes:
     return buf.getvalue()
 
 
+def _canonicalize_fb_personal_url(listing_url: str) -> Tuple[str, str]:
+    """Validate and canonicalize a personal Facebook Marketplace listing URL into (fb_item_id, canonical_url)."""
+    raw_url = str(listing_url or "").strip()
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in _ALLOWED_FB_PERSONAL_HOSTS:
+        raise ValueError(
+            "Please paste a valid https://www.facebook.com/marketplace/item/<id>/ URL."
+        )
+    m = re.search(r"/marketplace/item/([A-Za-z0-9_-]{4,64})", parsed.path or "")
+    if not m:
+        raise ValueError(
+            "URL must point to a Facebook Marketplace listing (e.g. https://www.facebook.com/marketplace/item/1234567890/)."
+        )
+    fb_item_id = m.group(1)
+    canonical_url = f"https://www.facebook.com/marketplace/item/{fb_item_id}/"
+    return fb_item_id, canonical_url
+
+
 def mark_facebook_personal_listing(
     item_id: str,
     listing_url: str = "",
@@ -283,20 +303,7 @@ def mark_facebook_personal_listing(
     if is_demo_item(item_id, db_path=db_path):
         raise ValueError("Demo items ([TEST/DEMO]) cannot be marked live on Facebook Marketplace (Personal).")
 
-    raw_url = str(listing_url or "").strip()
-    parsed = urlparse(raw_url)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in _ALLOWED_FB_PERSONAL_HOSTS:
-        raise ValueError(
-            "Please paste a valid https://www.facebook.com/marketplace/item/<id>/ URL."
-        )
-    m = re.search(r"/marketplace/item/([A-Za-z0-9_-]{4,64})", parsed.path or "")
-    if not m:
-        raise ValueError(
-            "URL must point to a Facebook Marketplace listing (e.g. https://www.facebook.com/marketplace/item/1234567890/)."
-        )
-    fb_item_id = m.group(1)
-    canonical_url = f"https://www.facebook.com/marketplace/item/{fb_item_id}/"
+    fb_item_id, canonical_url = _canonicalize_fb_personal_url(listing_url)
 
     from category_matcher import match_channel_category
 
@@ -378,6 +385,315 @@ def mark_facebook_personal_listing(
         "sku": item["sku"],
         "external_listing_id": fb_item_id,
         "listing_url": canonical_url,
+    }
+
+
+_FB_MATCH_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "this", "that", "very", "good", "mint",
+        "excellent", "used", "new", "condition", "vintage", "pro", "free", "shipping",
+        "local", "pickup", "only", "sale", "item", "listing", "marketplace",
+    }
+)
+
+
+def _normalize_fb_match_text(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def _fb_match_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in _normalize_fb_match_text(text).split()
+        if len(tok) >= 2 and tok not in _FB_MATCH_STOPWORDS
+    }
+
+
+def _score_fb_listing_match(scanned_title: str, scanned_price: Optional[float], item: Dict[str, Any]) -> float:
+    """Compute a 0.0-1.0 similarity score between a scraped FB Marketplace listing and a ToneVault item."""
+    fb_norm = _normalize_fb_match_text(scanned_title)
+    if not fb_norm:
+        return 0.0
+    item_title = str(item.get("title") or "")
+    item_norm = _normalize_fb_match_text(item_title)
+    if not item_norm:
+        return 0.0
+    if fb_norm == item_norm:
+        return 1.0
+
+    # Sequence ratio (handles truncation at FB's 99-char title limit cleanly)
+    prefix_cmp = item_norm[: max(len(fb_norm), 24)]
+    seq_ratio = max(
+        difflib.SequenceMatcher(None, fb_norm, item_norm).ratio(),
+        difflib.SequenceMatcher(None, fb_norm, prefix_cmp).ratio(),
+    )
+
+    fb_tokens = _fb_match_tokens(fb_norm)
+    item_tokens = _fb_match_tokens(f"{item_title} {item.get('brand', '')} {item.get('model', '')}")
+    if not fb_tokens or not item_tokens:
+        return round(seq_ratio * 0.7, 4)
+
+    overlap = fb_tokens & item_tokens
+    if not overlap:
+        return 0.0
+
+    # Symmetric containment + Jaccard
+    recall_fb = len(overlap) / len(fb_tokens)
+    recall_item = len(overlap) / len(item_tokens)
+    jaccard = len(overlap) / len(fb_tokens | item_tokens)
+    token_score = 0.45 * recall_fb + 0.30 * recall_item + 0.25 * jaccard
+
+    # Brand & model exact match bonus
+    brand_norm = _normalize_fb_match_text(str(item.get("brand") or ""))
+    model_norm = _normalize_fb_match_text(str(item.get("model") or ""))
+    bonus = 0.0
+    if brand_norm and brand_norm in fb_norm:
+        bonus += 0.08
+    if model_norm and len(model_norm) >= 2 and model_norm in fb_norm:
+        bonus += 0.14
+
+    # Price proximity bonus (never sufficient alone without title overlap)
+    if scanned_price is not None and scanned_price > 0:
+        base_price = float(item.get("base_price") or 0.0)
+        if base_price > 0:
+            diff_pct = abs(scanned_price - base_price) / max(base_price, 1.0)
+            if diff_pct <= 0.15:
+                bonus += 0.06
+            elif diff_pct > 0.75:
+                bonus -= 0.08
+
+    score = max(0.0, min(0.99, 0.55 * token_score + 0.45 * seq_ratio + bonus))
+    return round(score, 4)
+
+
+def bulk_sync_facebook_personal_listings(
+    listings: List[Dict[str, Any]],
+    dry_run: bool = False,
+    include_inactive: bool = False,
+    min_confidence: float = 0.45,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Match and link scraped personal Facebook Marketplace listings to non-demo ToneVault items.
+
+    Supports both `dry_run=True` preview mode and live commit mode. Enforces HTTPS FB URL validation,
+    strict `is_demo` gating, and 1-to-1 highest-confidence assignment so non-gear personal listings
+    on the seller's Facebook page are never erroneously attached to musical gear SKUs.
+    """
+    if not isinstance(listings, list):
+        raise ValueError("listings must be a JSON array.")
+    if len(listings) > 250:
+        raise ValueError("Too many listings in a single sync request (max 250).")
+
+    conn = get_connection(db_path)
+    item_rows = [
+        row_to_dict(r)
+        for r in conn.execute("SELECT * FROM items WHERE COALESCE(is_demo, 0) = 0 ORDER BY created_at DESC").fetchall()
+    ]
+    items_by_id = {it["id"]: it for it in item_rows}
+
+    existing_fb_rows = conn.execute(
+        """
+        SELECT item_id, external_listing_id, listing_url, status
+        FROM item_marketplace_listings
+        WHERE marketplace_id = 'facebook_personal'
+        """
+    ).fetchall()
+    existing_by_fb_id: Dict[str, str] = {}
+    existing_url_by_item: Dict[str, str] = {}
+    for r in existing_fb_rows:
+        ext_id = str(r["external_listing_id"] or "").strip()
+        url = str(r["listing_url"] or "").strip()
+        if ext_id and url and "/marketplace/item/" in url and r["item_id"] in items_by_id:
+            existing_by_fb_id[ext_id] = r["item_id"]
+            existing_url_by_item[r["item_id"]] = url
+
+    valid_entries: List[Dict[str, Any]] = []
+    seen_fb_ids: set[str] = set()
+    skipped: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+
+    for idx, raw in enumerate(listings):
+        if not isinstance(raw, dict):
+            errors.append({"index": idx, "error": "Listing entry must be an object."})
+            continue
+        raw_url = str(raw.get("listing_url") or raw.get("url") or "").strip()
+        title = str(raw.get("title") or "").strip()
+        status = str(raw.get("status") or "active").strip().lower()
+        explicit_item_id = str(raw.get("item_id") or "").strip()
+        raw_price = raw.get("price")
+        parsed_price: Optional[float] = None
+        if raw_price is not None and raw_price != "":
+            try:
+                parsed_price = float(str(raw_price).replace("$", "").replace(",", "").strip())
+            except ValueError:
+                parsed_price = None
+
+        try:
+            fb_item_id, canonical_url = _canonicalize_fb_personal_url(raw_url)
+        except ValueError as exc:
+            errors.append({"index": idx, "title": title, "listing_url": raw_url, "error": str(exc)})
+            continue
+
+        if fb_item_id in seen_fb_ids:
+            skipped.append(
+                {"fb_item_id": fb_item_id, "listing_url": canonical_url, "title": title, "reason": "Duplicate listing URL in batch."}
+            )
+            continue
+        seen_fb_ids.add(fb_item_id)
+
+        if status in ("sold", "deleted", "draft", "archived", "out_of_stock") and not include_inactive and not explicit_item_id:
+            skipped.append(
+                {
+                    "fb_item_id": fb_item_id,
+                    "listing_url": canonical_url,
+                    "title": title,
+                    "status": status,
+                    "reason": f"Listing status is '{status}' (inactive).",
+                }
+            )
+            continue
+
+        if explicit_item_id:
+            if explicit_item_id not in items_by_id:
+                if is_demo_item(explicit_item_id, db_path=db_path):
+                    errors.append(
+                        {
+                            "index": idx,
+                            "title": title,
+                            "listing_url": canonical_url,
+                            "item_id": explicit_item_id,
+                            "error": "Demo items ([TEST/DEMO]) cannot be marked live on Facebook Marketplace (Personal).",
+                        }
+                    )
+                else:
+                    errors.append(
+                        {
+                            "index": idx,
+                            "title": title,
+                            "listing_url": canonical_url,
+                            "item_id": explicit_item_id,
+                            "error": f"Item {explicit_item_id} not found.",
+                        }
+                    )
+                continue
+
+        valid_entries.append(
+            {
+                "entry_idx": len(valid_entries),
+                "fb_item_id": fb_item_id,
+                "listing_url": canonical_url,
+                "title": title,
+                "price": parsed_price,
+                "status": status,
+                "explicit_item_id": explicit_item_id,
+            }
+        )
+
+    assigned_entries: Dict[int, Tuple[str, float, str]] = {}
+    used_item_ids: set[str] = set()
+
+    # Priority 1: Explicit user-selected item_id overrides
+    for entry in valid_entries:
+        eid = entry["explicit_item_id"]
+        if eid and eid not in used_item_ids:
+            assigned_entries[entry["entry_idx"]] = (eid, 1.0, "explicit")
+            used_item_ids.add(eid)
+
+    # Priority 2: Already linked to this exact FB item ID
+    for entry in valid_entries:
+        if entry["entry_idx"] in assigned_entries:
+            continue
+        linked_item_id = existing_by_fb_id.get(entry["fb_item_id"])
+        if linked_item_id and linked_item_id not in used_item_ids:
+            assigned_entries[entry["entry_idx"]] = (linked_item_id, 1.0, "existing_link")
+            used_item_ids.add(linked_item_id)
+
+    # Priority 3: Greedy 1-to-1 fuzzy title/brand/model/price matching
+    candidates: List[Tuple[float, int, str]] = []
+    for entry in valid_entries:
+        if entry["entry_idx"] in assigned_entries:
+            continue
+        if not entry["title"]:
+            continue
+        for item in item_rows:
+            if item["id"] in used_item_ids:
+                continue
+            score = _score_fb_listing_match(entry["title"], entry["price"], item)
+            if score >= min_confidence:
+                candidates.append((score, entry["entry_idx"], item["id"]))
+    candidates.sort(key=lambda tup: tup[0], reverse=True)
+    for score, eidx, iid in candidates:
+        if eidx in assigned_entries or iid in used_item_ids:
+            continue
+        assigned_entries[eidx] = (iid, score, "fuzzy_title")
+        used_item_ids.add(iid)
+
+    matched: List[Dict[str, Any]] = []
+    unmatched: List[Dict[str, Any]] = []
+    linked_count = 0
+    already_linked_count = 0
+
+    for entry in valid_entries:
+        assignment = assigned_entries.get(entry["entry_idx"])
+        if not assignment:
+            unmatched.append(
+                {
+                    "fb_item_id": entry["fb_item_id"],
+                    "listing_url": entry["listing_url"],
+                    "title": entry["title"],
+                    "price": entry["price"],
+                    "status": entry["status"],
+                }
+            )
+            continue
+
+        item_id, score, match_reason = assignment
+        item = items_by_id[item_id]
+        already_linked = existing_url_by_item.get(item_id) == entry["listing_url"]
+        if not dry_run:
+            if not already_linked:
+                mark_facebook_personal_listing(
+                    item_id=item_id,
+                    listing_url=entry["listing_url"],
+                    clear=False,
+                    db_path=db_path,
+                )
+                linked_count += 1
+            else:
+                already_linked_count += 1
+        elif already_linked:
+            already_linked_count += 1
+
+        matched.append(
+            {
+                "item_id": item_id,
+                "sku": item["sku"],
+                "item_title": item["title"],
+                "fb_item_id": entry["fb_item_id"],
+                "listing_url": entry["listing_url"],
+                "scanned_title": entry["title"],
+                "price": entry["price"],
+                "confidence": int(round(score * 100)),
+                "match_reason": match_reason,
+                "already_linked": already_linked,
+                "linked": (not dry_run and not already_linked),
+            }
+        )
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "matched_count": len(matched),
+        "linked_count": linked_count,
+        "already_linked_count": already_linked_count,
+        "unmatched_count": len(unmatched),
+        "skipped_count": len(skipped),
+        "error_count": len(errors),
+        "matched": matched,
+        "unmatched": unmatched,
+        "skipped": skipped,
+        "errors": errors,
     }
 
 
@@ -1279,6 +1595,18 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             if m:
                 res = activate_ebay_draft(item_id=m.group(1))
                 return self._send_json(HTTPStatus.OK, {"result": res, "state": build_dashboard_state()})
+
+            if path == "/api/facebook-personal/bulk-sync-links":
+                dry_run = bool(body.get("dry_run", False))
+                res = bulk_sync_facebook_personal_listings(
+                    listings=body.get("listings") or [],
+                    dry_run=dry_run,
+                    include_inactive=bool(body.get("include_inactive", False)),
+                )
+                payload: Dict[str, Any] = {"result": res}
+                if not dry_run:
+                    payload["state"] = build_dashboard_state()
+                return self._send_json(HTTPStatus.OK, payload)
 
             m = re.fullmatch(r"/api/items/([^/]+)/facebook-personal/mark-live", path)
             if m:

@@ -2383,7 +2383,12 @@ def test_facebook_personal_photo_zip_extension_bundle_and_mark_live(isolated_env
             assert expected in ext_names
         manifest = json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
         assert manifest["manifest_version"] == 3
-        assert manifest["host_permissions"] == ["https://www.facebook.com/marketplace/create/*"]
+        assert manifest["host_permissions"] == [
+            "https://www.facebook.com/marketplace/create/*",
+            "https://www.facebook.com/marketplace/you/*",
+            "https://www.facebook.com/marketplace/item/*",
+            "https://m.facebook.com/marketplace/*",
+        ]
 
     # 4. Mark live & unlink Facebook Marketplace (Personal) listing URL
     with pytest.raises(ValueError, match="Demo items"):
@@ -2544,6 +2549,147 @@ def test_legacy_active_ebay_sku_rows_migrate_to_draft_and_suppress_broken_links(
     assert bulk["skipped_count"] == 1
     assert bulk["results"][0]["external_listing_id"] == "335987654321"
     assert bulk["results"][0]["listing_url"] == "https://www.ebay.com/itm/335987654321"
+
+
+def test_bulk_sync_facebook_personal_listings_and_extension_v11(isolated_env) -> None:
+    """Verify 1-to-1 fuzzy FB Marketplace link sync, demo gating, non-gear filtering, idempotency, and v1.1.0 extension bundle."""
+    import io
+    import json as _json
+    import zipfile
+
+    from app import (
+        build_dashboard_state,
+        build_fb_autofill_extension_zip,
+        bulk_sync_facebook_personal_listings,
+        create_item_record,
+    )
+    from marketplaces import toggle_marketplace
+
+    db_path, _ = isolated_env
+    toggle_marketplace("facebook_personal", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    # 1. Extension ZIP includes v1.1.0 manifest with /marketplace/you/* and /marketplace/item/* scanner support
+    raw_zip = build_fb_autofill_extension_zip()
+    with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+        manifest = _json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
+        content_js = zf.read("tonevault-fb-autofill/content.js").decode("utf-8")
+        assert manifest["version"] == "1.1.0"
+        assert "https://www.facebook.com/marketplace/you/*" in manifest["host_permissions"]
+        assert "https://www.facebook.com/marketplace/item/*" in manifest["host_permissions"]
+        assert "TONEVAULT_FB_SCAN_LISTINGS" in content_js
+
+    it_synth = create_item_record(
+        {
+            "sku": "REV-76111042",
+            "title": "Yamaha CS2X Control Synthesizer 61-Key",
+            "brand": "Yamaha",
+            "model": "CS2X",
+            "category": "Synths & Keyboards",
+            "base_price": 495.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    it_pedal = create_item_record(
+        {
+            "sku": "REV-105274144",
+            "title": "Joyo R-11 Baatsin 8-Mode Overdrive Pedal",
+            "brand": "Joyo",
+            "model": "R-11 Baatsin",
+            "category": "Effects Pedals",
+            "base_price": 58.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+
+    scanned_batch = [
+        # Exact/near match with mobile URL + query params
+        {
+            "listing_url": "https://m.facebook.com/marketplace/item/999111222333/?ref=selling",
+            "title": "Yamaha CS2X Control Synthesizer",
+            "price": 490,
+            "status": "active",
+        },
+        # Fuzzy match on pedal
+        {
+            "listing_url": "https://www.facebook.com/marketplace/item/888444555666/",
+            "title": "Joyo R-11 Baatsin Overdrive Guitar Pedal",
+            "price": 55,
+            "status": "active",
+        },
+        # Non-gear personal item -> must NOT match any gear SKU!
+        {
+            "listing_url": "https://www.facebook.com/marketplace/item/777111000222/",
+            "title": "IKEA Mid-Century Wooden Coffee Table",
+            "price": 80,
+            "status": "active",
+        },
+        # Sold listing -> skipped
+        {
+            "listing_url": "https://www.facebook.com/marketplace/item/666111000222/",
+            "title": "Yamaha CS2X Old Sold Listing",
+            "price": 450,
+            "status": "sold",
+        },
+        # Explicit attempt to link a demo item -> rejected in errors
+        {
+            "listing_url": "https://www.facebook.com/marketplace/item/555111000222/",
+            "title": "Fender Stratocaster",
+            "item_id": "item-fender-strat-62",
+            "status": "active",
+        },
+        # Invalid external domain -> rejected in errors
+        {
+            "listing_url": "https://evil.example.com/marketplace/item/444111000222/",
+            "title": "Bad Link",
+            "status": "active",
+        },
+    ]
+
+    # 2. Dry-run preview matches 2 gear SKUs without mutating DB
+    preview = bulk_sync_facebook_personal_listings(scanned_batch, dry_run=True, db_path=db_path)
+    assert preview["dry_run"] is True
+    assert preview["matched_count"] == 2
+    assert preview["linked_count"] == 0
+    assert preview["unmatched_count"] == 1
+    assert preview["skipped_count"] == 1
+    assert preview["error_count"] == 2
+    assert preview["unmatched"][0]["title"] == "IKEA Mid-Century Wooden Coffee Table"
+    matched_map = {m["item_id"]: m for m in preview["matched"]}
+    assert matched_map[it_synth["id"]]["listing_url"] == "https://www.facebook.com/marketplace/item/999111222333/"
+    assert matched_map[it_pedal["id"]]["listing_url"] == "https://www.facebook.com/marketplace/item/888444555666/"
+
+    # Confirm DB still unlinked after dry_run
+    st_pre = build_dashboard_state(db_path=db_path)
+    ch_pre = next(
+        c for it in st_pre["items"] if it["id"] == it_synth["id"] for c in it["channels"] if c["marketplace_id"] == "facebook_personal"
+    )
+    assert ch_pre["is_live_remote"] is False
+
+    # 3. Commit links both gear SKUs live
+    commit = bulk_sync_facebook_personal_listings(scanned_batch, dry_run=False, db_path=db_path)
+    assert commit["dry_run"] is False
+    assert commit["linked_count"] == 2
+    assert commit["already_linked_count"] == 0
+    assert commit["unmatched_count"] == 1
+    assert commit["error_count"] == 2
+
+    st_live = build_dashboard_state(db_path=db_path)
+    for iid, expected_url in [
+        (it_synth["id"], "https://www.facebook.com/marketplace/item/999111222333/"),
+        (it_pedal["id"], "https://www.facebook.com/marketplace/item/888444555666/"),
+    ]:
+        ch = next(c for it in st_live["items"] if it["id"] == iid for c in it["channels"] if c["marketplace_id"] == "facebook_personal")
+        assert ch["is_live_remote"] is True
+        assert ch["status"] == "active"
+        assert ch["listing_url"] == expected_url
+
+    # 4. Re-running same sync is idempotent (already_linked_count == 2, linked_count == 0)
+    rerun = bulk_sync_facebook_personal_listings(scanned_batch, dry_run=False, db_path=db_path)
+    assert rerun["linked_count"] == 0
+    assert rerun["already_linked_count"] == 2
+
 
 
 

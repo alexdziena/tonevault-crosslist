@@ -2,34 +2,80 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>ToneVault FB Auto-Fill</title>
+  <title>ToneVault FB Sync &amp; Auto-Fill</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <header class="hdr">
-    <div class="brand">ToneVault &rarr; FB Marketplace</div>
-    <div class="sub">Local auto-filler for facebook.com/marketplace/create/item</div>
+    <div class="row-between" style="margin-bottom:0;">
+      <div class="brand">ToneVault &rarr; FB Marketplace</div>
+      <span class="ver-pill">v1.1</span>
+    </div>
+    <div class="sub">Auto-fill new posts &amp; 1-click sync live FB listing URLs</div>
   </header>
 
-  <section class="card" id="preview-card">
-    <div class="row-between">
-      <strong>Loaded Listing</strong>
-      <button type="button" id="btn-read-clip" class="btn-secondary">Read Clipboard</button>
-    </div>
-    <div id="preview-body" class="muted">
-      Click <strong>Copy for Extension</strong> in ToneVault's FB Post Helper modal, then click <strong>Read Clipboard</strong> (or paste JSON below).
-    </div>
-  </section>
+  <nav class="mode-tabs" role="tablist" aria-label="Extension modes">
+    <button type="button" class="mode-tab active" data-mode="autofill" role="tab" aria-selected="true">Auto-Fill Create</button>
+    <button type="button" class="mode-tab" data-mode="sync" role="tab" aria-selected="false">Sync Live Links</button>
+  </nav>
 
-  <details class="paste-wrap" id="paste-details">
-    <summary>Or paste ToneVault JSON payload manually</summary>
-    <textarea id="payload-textarea" rows="4" placeholder='{"__tonevault_fb":1,"title":"...","price":199}'></textarea>
-    <button type="button" id="btn-parse-text" class="btn-secondary" style="margin-top:6px;width:100%;">Load Pasted Payload</button>
-  </details>
+  <!-- Mode 1: Auto-Fill Create Item Form -->
+  <div id="pane-autofill">
+    <section class="card" id="preview-card">
+      <div class="row-between">
+        <strong>Loaded Listing</strong>
+        <button type="button" id="btn-read-clip" class="btn-secondary">Read Clipboard</button>
+      </div>
+      <div id="preview-body" class="muted">
+        Click <strong>Copy for Extension</strong> in ToneVault's FB Post Helper modal, then click <strong>Read Clipboard</strong> (or paste JSON below).
+      </div>
+    </section>
 
-  <div class="actions">
-    <button type="button" id="btn-autofill" class="btn-primary" disabled>Auto-Fill Facebook Form</button>
-    <button type="button" id="btn-open-fb" class="btn-link">Open FB Create Item Page &nearr;</button>
+    <details class="paste-wrap" id="paste-details">
+      <summary>Or paste ToneVault JSON payload manually</summary>
+      <textarea id="payload-textarea" rows="4" placeholder='{"__tonevault_fb":1,"title":"...","price":199}'></textarea>
+      <button type="button" id="btn-parse-text" class="btn-secondary" style="margin-top:6px;width:100%;">Load Pasted Payload</button>
+    </details>
+
+    <div class="actions">
+      <button type="button" id="btn-autofill" class="btn-primary" disabled>Auto-Fill Facebook Form</button>
+      <button type="button" id="btn-open-fb" class="btn-link">Open FB Create Item Page &nearr;</button>
+    </div>
+  </div>
+
+  <!-- Mode 2: Scan & Sync Live FB Marketplace Links Back to ToneVault -->
+  <div id="pane-sync" hidden>
+    <section class="card">
+      <div class="row-between">
+        <strong>Scanned FB Listings</strong>
+        <button type="button" id="btn-rescan-fb" class="btn-secondary">Rescan Page</button>
+      </div>
+      <div id="sync-list-body" class="muted">
+        Open <strong>facebook.com/marketplace/you/selling</strong> and click <strong>Rescan Page</strong> to detect all your live listings.
+      </div>
+    </section>
+
+    <section class="card">
+      <label class="field-label" for="tv-origin-input">ToneVault App URL</label>
+      <input
+        type="url"
+        id="tv-origin-input"
+        class="text-input"
+        placeholder="https://tonevault.alexdziena.com"
+        value="https://tonevault.alexdziena.com"
+      />
+      <div class="muted" style="margin-top:4px;font-size:11px;">
+        Direct sync uses your active ToneVault browser login. Or use <strong>Copy Sync JSON</strong> to paste into ToneVault's <em>Sync FB Links</em> modal.
+      </div>
+    </section>
+
+    <div class="actions">
+      <button type="button" id="btn-sync-to-tv" class="btn-primary" disabled>Sync 0 Links to ToneVault</button>
+      <div class="btn-pair">
+        <button type="button" id="btn-copy-sync-json" class="btn-secondary" style="flex:1;" disabled>Copy Sync JSON</button>
+        <button type="button" id="btn-open-fb-selling" class="btn-link" style="flex:1;">Your FB Listings &nearr;</button>
+      </div>
+    </div>
   </div>
 
   <div id="status-box" class="status" hidden></div>

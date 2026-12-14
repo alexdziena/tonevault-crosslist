@@ -790,4 +790,153 @@ def test_e2e_inventory_ux_channel_filtering_search_banner_and_error_formatting(u
     expect(page.locator("html")).to_have_attribute("data-theme", "light")
 
 
+def test_e2e_chrome_extension_fb_scanner_and_bulk_sync_modal(ui_page: Page, isolated_env) -> None:
+    """Verify Chrome extension v1.1 content.js DOM scanner on facebook.com/marketplace/you/selling and ToneVault Sync FB Links modal."""
+    import json as _json
+    from pathlib import Path
+
+    from app import create_item_record
+    from marketplaces import toggle_marketplace
+
+    db_path, _ = isolated_env
+    toggle_marketplace("facebook_personal", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    it1 = create_item_record(
+        {
+            "sku": "REV-76111042",
+            "title": "Yamaha CS2X Control Synthesizer 61-Key",
+            "brand": "Yamaha",
+            "model": "CS2X",
+            "category": "Synths & Keyboards",
+            "base_price": 495.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    it2 = create_item_record(
+        {
+            "sku": "REV-103989055",
+            "title": "Alesis Midiverb II Vintage Digital Reverb Rack",
+            "brand": "Alesis",
+            "model": "Midiverb II",
+            "category": "Pro Audio / Studio",
+            "base_price": 185.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+
+    # 1. Verify Chrome extension content.js TONEVAULT_FB_SCAN_LISTINGS on simulated FB "Your Listings" DOM
+    ext_content_js = (
+        Path(__file__).resolve().parent.parent
+        / "chrome_extension"
+        / "fb_marketplace_autofill"
+        / "content.js"
+    ).read_text(encoding="utf-8")
+
+    fb_selling_page = ui_page.context.new_page()
+    try:
+        fb_selling_page.set_content(
+            """
+            <!doctype html>
+            <html><body>
+              <div role="main">
+                <div role="listitem">
+                  <a href="/marketplace/item/900111222333/?ref=your_listings">
+                    <span>Yamaha CS2X Control Synthesizer 61-Key</span>
+                    <span>$495</span>
+                  </a>
+                  <span>Active</span>
+                  <span>14 clicks on listing</span>
+                  <button>Mark as sold</button>
+                  <button>Boost listing</button>
+                </div>
+                <div role="listitem">
+                  <a href="/marketplace/item/900444555666/">
+                    <span>Alesis Midiverb II Digital Reverb Rack</span>
+                    <span>$185</span>
+                  </a>
+                  <span>Active</span>
+                  <button>Mark as sold</button>
+                </div>
+                <div role="listitem">
+                  <a href="/marketplace/item/900777888999/">
+                    <span>Leather Sectional Sofa</span>
+                    <span>$300</span>
+                  </a>
+                  <span>Active</span>
+                </div>
+                <div role="listitem">
+                  <a href="/marketplace/item/900000111222/">
+                    <span>Boss DS-1 Distortion Pedal</span>
+                    <span>$45</span>
+                  </a>
+                  <span>Sold</span>
+                </div>
+              </div>
+            </body></html>
+            """
+        )
+        fb_selling_page.evaluate(
+            """() => {
+              window.__fbListener = null;
+              window.chrome = {
+                runtime: {
+                  onMessage: { addListener: (fn) => { window.__fbListener = fn; } }
+                }
+              };
+            }"""
+        )
+        fb_selling_page.add_script_tag(content=ext_content_js)
+        scan_result = fb_selling_page.evaluate(
+            """() => new Promise((resolve) => {
+              window.__fbListener({ type: 'TONEVAULT_FB_SCAN_LISTINGS' }, {}, resolve);
+            })"""
+        )
+        assert scan_result["ok"] is True
+        assert scan_result["count"] == 4
+        by_id = {l["fb_item_id"]: l for l in scan_result["listings"]}
+        assert by_id["900111222333"]["title"] == "Yamaha CS2X Control Synthesizer 61-Key"
+        assert by_id["900111222333"]["price"] == 495
+        assert by_id["900111222333"]["status"] == "active"
+        assert by_id["900444555666"]["title"] == "Alesis Midiverb II Digital Reverb Rack"
+        assert by_id["900444555666"]["status"] == "active"
+        assert by_id["900000111222"]["status"] == "sold"
+    finally:
+        fb_selling_page.close()
+
+    # 2. Feed scanned extension JSON into ToneVault's Sync FB Links modal and commit live links
+    page = ui_page
+    page.reload(wait_until="networkidle")
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#panel-inventory")).to_be_visible()
+
+    page.locator("#btn-open-fb-sync").click()
+    dlg = page.locator("#fb-sync-links-dialog")
+    expect(dlg).to_be_visible()
+
+    sync_payload = _json.dumps(
+        {
+            "__tonevault_fb_sync": 1,
+            "source": "chrome_extension",
+            "listings": scan_result["listings"],
+        }
+    )
+    page.locator("#fb-sync-input").fill(sync_payload)
+    page.locator("#btn-fb-sync-preview").click()
+
+    # 2 gear SKUs auto-matched, 1 non-gear sofa left on Manual pick / Skip, 1 sold skipped
+    expect(page.locator("#fb-sync-preview-area")).to_contain_text("REV-76111042")
+    expect(page.locator("#fb-sync-preview-area")).to_contain_text("REV-103989055")
+    expect(page.locator("#fb-sync-preview-area")).to_contain_text("Manual pick")
+    expect(page.locator("#fb-sync-preview-area")).to_contain_text("Skipped 1 inactive/duplicate")
+    expect(page.locator("#btn-fb-sync-commit")).to_contain_text("Link 2 Matched SKUs")
+
+    page.locator("#btn-fb-sync-commit").click()
+    expect(dlg).not_to_be_visible()
+    expect(page.locator("#inventory-action-banner")).to_contain_text("2 newly linked")
+    expect(page.locator("a.listing-link[href='https://www.facebook.com/marketplace/item/900111222333/']")).to_have_count(2)  # banner + item row
+    expect(page.locator("a.listing-link[href='https://www.facebook.com/marketplace/item/900444555666/']")).to_have_count(2)
+    assert it1["id"] and it2["id"]
+
+
 

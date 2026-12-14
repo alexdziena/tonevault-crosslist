@@ -889,6 +889,62 @@ def test_facebook_personal_helper_endpoints(live_server_url: str, api_client: re
     )
     assert ch_cleared["is_live_remote"] is False
 
+    # 7. Bulk sync links endpoint (dry_run preview + live commit + non-gear exclusion)
+    bulk_preview = api_client.post(
+        f"{live_server_url}/api/facebook-personal/bulk-sync-links",
+        json={
+            "dry_run": True,
+            "listings": [
+                {
+                    "listing_url": "https://www.facebook.com/marketplace/item/554433221100/?ref=your_listings",
+                    "title": "MXR Phase 90 Script Phaser Pedal",
+                    "price": 120,
+                    "status": "active",
+                },
+                {
+                    "listing_url": "https://www.facebook.com/marketplace/item/998877665544/",
+                    "title": "Vintage Oak Dining Chair",
+                    "price": 40,
+                    "status": "active",
+                },
+            ],
+        },
+    )
+    assert bulk_preview.status_code == 200
+    pr = bulk_preview.json()["result"]
+    assert pr["matched_count"] == 1
+    assert pr["unmatched_count"] == 1
+    assert pr["matched"][0]["item_id"] == created["id"]
+    assert pr["matched"][0]["listing_url"] == "https://www.facebook.com/marketplace/item/554433221100/"
+    assert "state" not in bulk_preview.json()
+
+    bulk_commit = api_client.post(
+        f"{live_server_url}/api/facebook-personal/bulk-sync-links",
+        json={
+            "dry_run": False,
+            "listings": [
+                {
+                    "listing_url": "https://www.facebook.com/marketplace/item/554433221100/",
+                    "title": "MXR Phase 90 Script Phaser Pedal",
+                    "price": 120,
+                    "status": "active",
+                },
+            ],
+        },
+    )
+    assert bulk_commit.status_code == 200
+    cr = bulk_commit.json()["result"]
+    assert cr["linked_count"] == 1
+    ch_synced = next(
+        c
+        for it in bulk_commit.json()["state"]["items"]
+        if it["id"] == created["id"]
+        for c in it["channels"]
+        if c["marketplace_id"] == "facebook_personal"
+    )
+    assert ch_synced["is_live_remote"] is True
+    assert ch_synced["listing_url"] == "https://www.facebook.com/marketplace/item/554433221100/"
+
 
 
 

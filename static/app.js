@@ -1039,6 +1039,16 @@ function renderInventory() {
             ${selectedCount ? `Export JSON (${selectedCount})` : 'Export All JSON'}
           </md-outlined-button>
         </div>
+        ${
+          mpById.facebook_personal?.enabled
+            ? `<div class="inv-cmd-group">
+                 <md-filled-tonal-button id="btn-open-fb-sync" title="Bulk sync live facebook.com/marketplace/item/... URLs from the Chrome extension or pasted links" style="--md-filled-tonal-button-container-height:32px;">
+                   <md-icon slot="icon">add_link</md-icon>
+                   Sync FB Links
+                 </md-filled-tonal-button>
+               </div>`
+            : ''
+        }
       </div>
     </div>
 
@@ -1338,6 +1348,7 @@ function renderInventory() {
     const mpId = document.getElementById('export-channel-select').value;
     exportMarketplaceListings(mpId, 'json');
   });
+  document.getElementById('btn-open-fb-sync')?.addEventListener('click', openFacebookSyncLinksModal);
 
   const bulkPubBtn = document.getElementById('btn-bulk-publish');
   if (bulkPubBtn) {
@@ -2345,6 +2356,7 @@ document.getElementById('item-form')?.addEventListener('submit', (e) => e.preven
     'sku-delete-dialog',
     'intense-delete-dialog',
     'fb-personal-dialog',
+    'fb-sync-links-dialog',
   ]);
 
   document.querySelectorAll('md-dialog').forEach((dlg) => {
@@ -2413,6 +2425,7 @@ function openFacebookPersonalModal(itemId) {
 
   const extPayload = {
     __tonevault_fb: 1,
+    tonevault_origin: window.location.origin,
     item_id: item.id,
     sku: item.sku,
     title: titleVal,
@@ -2684,6 +2697,293 @@ function openFacebookPersonalModal(itemId) {
 
 document.getElementById('btn-fb-personal-close')?.addEventListener('click', () => {
   document.getElementById('fb-personal-dialog')?.close();
+});
+
+function parseFacebookSyncInput(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return [];
+  // 1. Try JSON payload from Chrome extension or raw JSON array
+  try {
+    const parsed = JSON.parse(text);
+    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.listings) ? parsed.listings : null;
+    if (list) {
+      return list
+        .filter((x) => x && typeof x === 'object' && (x.listing_url || x.url))
+        .map((x) => ({
+          listing_url: String(x.listing_url || x.url || '').trim(),
+          title: String(x.title || '').trim(),
+          price: x.price ?? null,
+          status: String(x.status || 'active').trim().toLowerCase(),
+        }));
+    }
+  } catch (_) {
+    // Fall through to plain-text URL extraction
+  }
+
+  // 2. Plain text: one listing per line with optional title text beside the FB URL
+  const results = [];
+  const seen = new Set();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const urlMatch = line.match(/https:\/\/(?:www\.|m\.|mbasic\.)?facebook\.com\/marketplace\/item\/[A-Za-z0-9_-]{4,64}[^\s]*/i);
+    if (!urlMatch) continue;
+    const url = urlMatch[0];
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const title = line
+      .replace(url, '')
+      .replace(/^[\s\-–—:|•]+|[\s\-–—:|•]+$/g, '')
+      .trim();
+    results.push({ listing_url: url, title, price: null, status: 'active' });
+  }
+  return results;
+}
+
+function openFacebookSyncLinksModal() {
+  const dlg = document.getElementById('fb-sync-links-dialog');
+  const bodyEl = document.getElementById('fb-sync-links-body');
+  const commitBtn = document.getElementById('btn-fb-sync-commit');
+  if (!dlg || !bodyEl || !commitBtn) return;
+
+  const nonDemoItems = (state.data?.items || []).filter((it) => !it.is_demo);
+  let previewRows = [];
+
+  const updateCommitButton = () => {
+    const selected = previewRows.filter((r) => r.selectedItemId);
+    commitBtn.disabled = selected.length === 0;
+    commitBtn.innerHTML = `<md-icon slot="icon">link</md-icon>Link ${selected.length} Matched SKU${selected.length === 1 ? '' : 's'}`;
+  };
+
+  const renderPreviewTable = (summary) => {
+    const box = bodyEl.querySelector('#fb-sync-preview-area');
+    if (!box) return;
+    if (!previewRows.length) {
+      box.innerHTML = `<div style="font-size:12.5px;color:var(--md-sys-color-on-surface-variant);">No valid Facebook Marketplace listing URLs found yet.</div>`;
+      updateCommitButton();
+      return;
+    }
+
+    const skuOptions = (selectedId) =>
+      `<option value="">— Skip / Do Not Link —</option>` +
+      nonDemoItems
+        .map(
+          (it) =>
+            `<option value="${esc(it.id)}" ${it.id === selectedId ? 'selected' : ''}>${esc(it.sku)} — ${esc(it.title)} (${money(it.base_price)})</option>`
+        )
+        .join('');
+
+    const rowsHtml = previewRows
+      .map(
+        (r, idx) => `
+          <tr>
+            <td>
+              <div style="font-weight:600;font-size:12.5px;">${esc(r.title || `FB Listing #${r.fb_item_id}`)}</div>
+              <a href="${esc(r.listing_url)}" target="_blank" rel="noopener" style="font-size:11.5px;color:var(--md-sys-color-primary);text-decoration:none;">
+                facebook.com/marketplace/item/${esc(r.fb_item_id)}/ &nearr;
+              </a>
+            </td>
+            <td>
+              ${
+                r.already_linked
+                  ? '<span class="badge badge-success">Already linked</span>'
+                  : r.confidence > 0
+                  ? `<span class="badge badge-primary">${r.confidence}% match</span>`
+                  : '<span class="badge badge-secondary">Manual pick</span>'
+              }
+            </td>
+            <td>
+              <select class="inline-input fb-sync-sku-select" data-row-idx="${idx}" aria-label="Matched ToneVault SKU for ${esc(r.title || r.fb_item_id)}" style="padding:6px 9px;font-size:12px;">
+                ${skuOptions(r.selectedItemId)}
+              </select>
+            </td>
+          </tr>
+        `
+      )
+      .join('');
+
+    const skippedNote = summary?.skipped_count
+      ? `<div style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);margin-top:6px;">Skipped ${summary.skipped_count} inactive/duplicate FB listing(s).</div>`
+      : '';
+    const errNote = summary?.error_count
+      ? `<div style="font-size:11.5px;color:var(--md-sys-color-error);margin-top:4px;">${summary.error_count} invalid URL(s) ignored.</div>`
+      : '';
+
+    box.innerHTML = `
+      <div class="channel-table-wrap" style="margin-top:8px;">
+        <table class="m3-table">
+          <thead>
+            <tr>
+              <th>Facebook Marketplace Listing</th>
+              <th>Match</th>
+              <th>ToneVault SKU</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+      ${skippedNote}${errNote}
+    `;
+
+    box.querySelectorAll('.fb-sync-sku-select').forEach((sel) => {
+      sel.addEventListener('change', (e) => {
+        const idx = Number(e.target.dataset.rowIdx);
+        if (previewRows[idx]) {
+          previewRows[idx].selectedItemId = e.target.value;
+          updateCommitButton();
+        }
+      });
+    });
+
+    updateCommitButton();
+  };
+
+  const runPreview = async (rawText) => {
+    const parsed = parseFacebookSyncInput(rawText);
+    if (!parsed.length) {
+      previewRows = [];
+      renderPreviewTable(null);
+      showSnackbar('Paste extension Sync JSON or one or more https://www.facebook.com/marketplace/item/... URLs.', true);
+      return;
+    }
+    try {
+      const res = await api('/api/facebook-personal/bulk-sync-links', {
+        method: 'POST',
+        body: JSON.stringify({ listings: parsed, dry_run: true }),
+      });
+      const r = res.result || {};
+      previewRows = [
+        ...(r.matched || []).map((m) => ({
+          fb_item_id: m.fb_item_id,
+          listing_url: m.listing_url,
+          title: m.scanned_title,
+          price: m.price,
+          confidence: m.confidence || 0,
+          already_linked: !!m.already_linked,
+          selectedItemId: m.item_id,
+        })),
+        ...(r.unmatched || []).map((u) => ({
+          fb_item_id: u.fb_item_id,
+          listing_url: u.listing_url,
+          title: u.title,
+          price: u.price,
+          confidence: 0,
+          already_linked: false,
+          selectedItemId: '',
+        })),
+      ];
+      renderPreviewTable(r);
+    } catch (err) {
+      showSnackbar(err.message, true);
+    }
+  };
+
+  bodyEl.innerHTML = `
+    <div class="fb-helper-section fb-helper-ext-banner">
+      <div class="fb-helper-section-title">
+        <span>Fastest Path: Chrome Extension v1.1 (1-Click Sync)</span>
+        <a href="/api/extensions/fb-marketplace-autofill.zip" download="tonevault-fb-marketplace-autofill-extension.zip" style="font-size:12px;font-weight:600;color:var(--md-sys-color-primary);text-decoration:none;">
+          Download Extension v1.1 (.zip)
+        </a>
+      </div>
+      <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-bottom:8px;">
+        Open <strong>facebook.com/marketplace/you/selling</strong>, click the <strong>ToneVault FB Sync &amp; Auto-Fill</strong> extension icon, and click <strong>Sync Links to ToneVault</strong> (or click <strong>Copy Sync JSON</strong> and paste below).
+      </div>
+      <div class="btn-row">
+        <a class="btn-link-pill" href="https://www.facebook.com/marketplace/you/selling" target="_blank" rel="noopener">
+          <span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>
+          Open Your FB Listings
+        </a>
+      </div>
+    </div>
+
+    <div class="fb-helper-section" style="margin-bottom:0;">
+      <div class="fb-helper-section-title">
+        <span>Paste Extension Sync JSON or Facebook Listing URLs</span>
+        <md-filled-tonal-button id="btn-fb-sync-read-clip" style="--md-filled-tonal-button-container-height:30px;">
+          <md-icon slot="icon">content_paste</md-icon>
+          Read Clipboard &amp; Match
+        </md-filled-tonal-button>
+      </div>
+      <textarea
+        id="fb-sync-input"
+        class="inline-input mono"
+        rows="4"
+        placeholder='Paste extension Sync JSON ({"__tonevault_fb_sync":1,...}) OR one https://www.facebook.com/marketplace/item/... URL per line'
+        style="resize:vertical;font-size:12px;"
+      ></textarea>
+      <div class="btn-row" style="margin-top:8px;">
+        <md-outlined-button id="btn-fb-sync-preview" style="--md-outlined-button-container-height:32px;">
+          <md-icon slot="icon">search</md-icon>
+          Preview Matches
+        </md-outlined-button>
+      </div>
+      <div id="fb-sync-preview-area" style="margin-top:8px;"></div>
+    </div>
+  `;
+
+  bodyEl.querySelector('#btn-fb-sync-read-clip')?.addEventListener('click', async () => {
+    try {
+      const txt = await navigator.clipboard.readText();
+      const ta = bodyEl.querySelector('#fb-sync-input');
+      if (ta) ta.value = txt;
+      await runPreview(txt);
+    } catch (err) {
+      showSnackbar(`Could not read clipboard (${err.message}). Paste into the box and click Preview Matches.`, true);
+    }
+  });
+
+  bodyEl.querySelector('#btn-fb-sync-preview')?.addEventListener('click', () => {
+    const txt = bodyEl.querySelector('#fb-sync-input')?.value || '';
+    runPreview(txt);
+  });
+
+  commitBtn.onclick = async () => {
+    const selected = previewRows.filter((r) => r.selectedItemId);
+    if (!selected.length) return;
+    commitBtn.disabled = true;
+    try {
+      const res = await api('/api/facebook-personal/bulk-sync-links', {
+        method: 'POST',
+        body: JSON.stringify({
+          dry_run: false,
+          listings: selected.map((r) => ({
+            listing_url: r.listing_url,
+            title: r.title,
+            price: r.price,
+            status: 'active',
+            item_id: r.selectedItemId,
+          })),
+        }),
+      });
+      const r = res.result || {};
+      state.inventoryBanner = {
+        kind: r.error_count > 0 ? 'err' : 'ok',
+        title: `Synced Facebook Marketplace (Personal): ${r.linked_count} newly linked, ${r.already_linked_count} already linked`,
+        entries: (r.matched || []).map((m) => ({
+          ok: true,
+          text: `${m.sku} (${m.item_title})`,
+          url: m.listing_url,
+        })),
+      };
+      state.data = res.state;
+      dlg.close();
+      renderAll();
+      showSnackbar(`Linked ${r.linked_count} live Facebook Marketplace listing(s)!`, false, 7000);
+    } catch (err) {
+      showSnackbar(err.message, true);
+      updateCommitButton();
+    }
+  };
+
+  updateCommitButton();
+  if (!dlg.open) {
+    dlg.show();
+  }
+}
+
+document.getElementById('btn-fb-sync-close')?.addEventListener('click', () => {
+  document.getElementById('fb-sync-links-dialog')?.close();
 });
 
 async function exportMarketplaceListings(mpId, fmt = 'csv') {

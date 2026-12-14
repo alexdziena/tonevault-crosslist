@@ -265,11 +265,192 @@ if (!window.__tonevaultFbAutofillLoaded) {
     };
   }
 
+  const FB_NOISE_LINE_RE =
+    /^(active|sold|pending|draft|in stock|out of stock|renew|relist|mark as sold|mark as pending|mark as available|boost listing|share|edit listing|delete listing|view listing|more options|see insights|listing insights|message|save|send|free|local pickup|shipping available|available|\d+\s+clicks?|\d+\s+views?|\d+\s+saves?|listed\s+.*|posted\s+.*|updated\s+.*|\$[\d,]+(?:\.\d{2})?)$/i;
+
+  function parsePriceFromText(text) {
+    const str = String(text || '');
+    if (/^\s*free\s*$/i.test(str)) return 0;
+    const m = str.match(/\$\s*([\d,]+(?:\.\d{1,2})?)/);
+    if (!m) return null;
+    const n = Number(m[1].replace(/,/g, ''));
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function detectStatusFromText(fullText) {
+    const lower = String(fullText || '').toLowerCase();
+    if (/\b(sold|marked as sold)\b/.test(lower) && !/\bmark as sold\b/.test(lower.replace(/\bmarked as sold\b/g, ''))) {
+      // Distinguish "Sold" badge from action button "Mark as sold"
+      const withoutAction = lower.replace(/mark as sold/g, '').trim();
+      if (/\bsold\b/.test(withoutAction)) return 'sold';
+    }
+    if (/\b(draft|unpublished)\b/.test(lower)) return 'draft';
+    if (/\bpending\b/.test(lower) && !/\bmark as pending\b/.test(lower.replace(/\bpending\b/, ''))) {
+      const withoutAction = lower.replace(/mark as pending/g, '').trim();
+      if (/\bpending\b/.test(withoutAction)) return 'pending';
+    }
+    if (/\bout of stock\b/.test(lower)) return 'out_of_stock';
+    return 'active';
+  }
+
+  function extractLinesFromNode(node) {
+    if (!node) return [];
+    const lines = [];
+    const seen = new Set();
+    const pushLine = (rawPart) => {
+      const clean = normalizeText(rawPart);
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      lines.push(clean);
+    };
+    // First collect leaf element texts so inline <span>Title</span><span>$495</span> stay distinct
+    const leaves = Array.from(node.querySelectorAll('span, h1, h2, h3, h4, p, div')).filter(
+      (el) => el.children.length === 0
+    );
+    for (const leaf of leaves) {
+      pushLine(leaf.textContent);
+    }
+    const raw = (node.innerText || node.textContent || '').split(/\r?\n/);
+    for (const part of raw) {
+      pushLine(part);
+    }
+    return lines;
+  }
+
+  function pickBestTitleFromLines(lines, fallbackAria) {
+    const candidates = [];
+    for (const rawLine of lines) {
+      const line = normalizeText(rawLine.replace(/\s+\$\s*[\d,]+(?:\.\d{1,2})?\s*$/, ''));
+      if (line.length < 3 || line.length > 140) continue;
+      if (FB_NOISE_LINE_RE.test(line)) continue;
+      if (/^[\$\d,\.\s•·\-]+$/.test(line)) continue;
+      if (/^(clicks on listing|views on listing|listed on|listed in|shared to)/i.test(line)) continue;
+      candidates.push(line);
+    }
+    if (candidates.length) {
+      // Prefer the first substantive descriptive line (Facebook renders Title above price/metadata)
+      return candidates[0];
+    }
+    const aria = normalizeText(fallbackAria);
+    if (aria && !FB_NOISE_LINE_RE.test(aria) && aria.length >= 3) {
+      return aria.replace(/^(view|open|edit)\s+/i, '').trim();
+    }
+    return '';
+  }
+
+  function findCompactListingCard(anchorEl, fbItemId) {
+    let cur = anchorEl;
+    let best = anchorEl;
+    for (let depth = 0; depth < 7 && cur && cur.parentElement; depth += 1) {
+      const parent = cur.parentElement;
+      if (parent === document.body || parent === document.documentElement) break;
+      // Stop ascending as soon as parent contains a *different* marketplace item link
+      const links = Array.from(parent.querySelectorAll('a[href*="/marketplace/item/"]'));
+      const distinctIds = new Set();
+      for (const a of links) {
+        const m = String(a.getAttribute('href') || '').match(/\/marketplace\/item\/([A-Za-z0-9_-]{4,64})/);
+        if (m) distinctIds.add(m[1]);
+      }
+      if (distinctIds.size > 1) break;
+      if (parent.matches('[role="article"], [role="listitem"], li, div')) {
+        best = parent;
+      }
+      cur = parent;
+    }
+    return best;
+  }
+
+  function scanFacebookListings() {
+    const pageUrl = window.location.href;
+    const byId = new Map();
+
+    // 1. Single listing detail page (/marketplace/item/<id>/)
+    const pageMatch = String(window.location.pathname || '').match(/\/marketplace\/item\/([A-Za-z0-9_-]{4,64})/);
+    if (pageMatch) {
+      const fbId = pageMatch[1];
+      const canonical = `https://www.facebook.com/marketplace/item/${fbId}/`;
+      const h1 = Array.from(document.querySelectorAll('h1'))
+        .filter(isVisible)
+        .map((el) => normalizeText(el.textContent))
+        .find((t) => t.length >= 3 && !/^marketplace$/i.test(t));
+      const ogTitle = normalizeText(document.querySelector('meta[property="og:title"]')?.getAttribute('content') || '');
+      const docTitle = normalizeText(document.title)
+        .replace(/^\(\d+\)\s*/, '')
+        .replace(/^Marketplace\s*[-–|]\s*/i, '')
+        .replace(/\s*\|\s*Facebook\s*$/i, '')
+        .trim();
+      const title = h1 || ogTitle || docTitle || '';
+      const mainText = document.querySelector('[role="main"]')?.innerText || document.body.innerText || '';
+      const price = parsePriceFromText(mainText.slice(0, 600));
+      const status = detectStatusFromText(mainText.slice(0, 400));
+      byId.set(fbId, {
+        fb_item_id: fbId,
+        listing_url: canonical,
+        title,
+        price,
+        status,
+      });
+    }
+
+    // 2. Seller dashboard (/marketplace/you/selling* or any page listing item links)
+    const anchors = Array.from(document.querySelectorAll('a[href*="/marketplace/item/"]'));
+    for (const anchor of anchors) {
+      const href = String(anchor.getAttribute('href') || '');
+      const m = href.match(/\/marketplace\/item\/([A-Za-z0-9_-]{4,64})/);
+      if (!m) continue;
+      const fbId = m[1];
+      const canonical = `https://www.facebook.com/marketplace/item/${fbId}/`;
+
+      const card = findCompactListingCard(anchor, fbId);
+      const anchorLines = extractLinesFromNode(anchor);
+      const cardLines = extractLinesFromNode(card);
+      const combinedLines = anchorLines.length ? [...anchorLines, ...cardLines.filter((l) => !anchorLines.includes(l))] : cardLines;
+
+      const title = pickBestTitleFromLines(combinedLines, anchor.getAttribute('aria-label') || anchor.getAttribute('title') || '');
+      let price = null;
+      for (const l of combinedLines) {
+        const p = parsePriceFromText(l);
+        if (p !== null) {
+          price = p;
+          break;
+        }
+      }
+      const status = detectStatusFromText(cardLines.join(' \n '));
+
+      const prev = byId.get(fbId);
+      if (!prev || (!prev.title && title) || (prev.price === null && price !== null)) {
+        byId.set(fbId, {
+          fb_item_id: fbId,
+          listing_url: canonical,
+          title: title || prev?.title || '',
+          price: price !== null ? price : (prev?.price ?? null),
+          status: prev?.status && prev.status !== 'active' ? prev.status : status,
+        });
+      }
+    }
+
+    const listings = Array.from(byId.values());
+    return {
+      ok: true,
+      page_url: pageUrl,
+      count: listings.length,
+      listings,
+    };
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'TONEVAULT_FB_AUTOFILL' && msg.payload) {
       applyAutofill(msg.payload)
         .then((result) => sendResponse(result))
         .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
+    }
+    if (msg?.type === 'TONEVAULT_FB_SCAN_LISTINGS') {
+      try {
+        sendResponse(scanFacebookListings());
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || String(err), listings: [] });
+      }
       return true;
     }
     return false;

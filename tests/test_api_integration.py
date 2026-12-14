@@ -1025,6 +1025,71 @@ def test_api_inventory_delete_remote_delist_and_manual_reminders(
     assert all(i["sku"] != "REV-API-DEL1" for i in body["state"]["items"])
 
 
+def test_inventory_folders_api_crud_and_bulk_move(live_server_url: str, api_client: requests.Session) -> None:
+    """Verify GET/POST/PATCH/DELETE /api/folders and POST /api/inventory/move-folder endpoints."""
+    # 1. Starter folder exists
+    r_list = api_client.get(f"{live_server_url}/api/folders")
+    assert r_list.status_code == 200
+    assert any(f["name"] == "Musical Gear" for f in r_list.json()["folders"])
+
+    # 2. Create Video Games & Fitness Equipment folders + duplicate rejected with 400
+    r_vg = api_client.post(
+        f"{live_server_url}/api/folders",
+        json={"name": "Video Games", "icon": "sports_esports", "color": "#7c3aed"},
+    )
+    assert r_vg.status_code == 201
+    vg_id = r_vg.json()["folder"]["id"]
+
+    r_dup = api_client.post(f"{live_server_url}/api/folders", json={"name": "video games"})
+    assert r_dup.status_code == 400
+
+    r_fit = api_client.post(
+        f"{live_server_url}/api/folders",
+        json={"name": "Fitness Equipment", "icon": "fitness_center", "color": "#d97706"},
+    )
+    assert r_fit.status_code == 201
+    fit_id = r_fit.json()["folder"]["id"]
+
+    # 3. Create item in Video Games folder
+    r_item = api_client.post(
+        f"{live_server_url}/api/items",
+        json={
+            "sku": "VG-PS5-01",
+            "title": "Elden Ring PS5",
+            "brand": "Bandai Namco",
+            "model": "PS5",
+            "category": "Video Games & Consoles",
+            "base_price": 39.0,
+            "total_quantity": 1,
+            "folder_id": vg_id,
+        },
+    )
+    assert r_item.status_code == 201
+    item_id = r_item.json()["item"]["id"]
+    assert r_item.json()["item"]["folder_id"] == vg_id
+
+    # 4. Move item to Fitness Equipment folder via /api/inventory/move-folder
+    r_mv = api_client.post(
+        f"{live_server_url}/api/inventory/move-folder",
+        json={"item_ids": [item_id], "folder_id": fit_id},
+    )
+    assert r_mv.status_code == 200
+    assert r_mv.json()["moved_count"] == 1
+    assert any(i["id"] == item_id and i["folder_id"] == fit_id for i in r_mv.json()["state"]["items"])
+
+    # 5. Rename folder via PATCH /api/folders/<id>
+    r_ren = api_client.patch(f"{live_server_url}/api/folders/{fit_id}", json={"name": "Fitness & Gym"})
+    assert r_ren.status_code == 200
+    assert r_ren.json()["folder"]["name"] == "Fitness & Gym"
+
+    # 6. Delete folder via DELETE /api/folders/<id> -> item safely unfiled, NOT deleted
+    r_del = api_client.delete(f"{live_server_url}/api/folders/{fit_id}")
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] is True
+    assert r_del.json()["unfiled_count"] == 1
+    assert any(i["id"] == item_id and i["folder_id"] is None for i in r_del.json()["state"]["items"])
+
+
 
 
 

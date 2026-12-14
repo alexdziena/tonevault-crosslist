@@ -1120,3 +1120,240 @@ def export_sweetwater_gx_csv(
         db_path=db_path,
     )
 
+
+FOLDER_ALLOWED_ICONS = (
+    "folder",
+    "music_note",
+    "sports_esports",
+    "fitness_center",
+    "devices",
+    "headphones",
+    "photo_camera",
+    "home",
+    "checkroom",
+    "toys",
+    "menu_book",
+    "directions_bike",
+    "inventory_2",
+)
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _sanitize_folder_icon(icon: Optional[str]) -> str:
+    cleaned = str(icon or "folder").strip()
+    return cleaned if cleaned in FOLDER_ALLOWED_ICONS else "folder"
+
+
+def _sanitize_folder_color(color: Optional[str]) -> str:
+    cleaned = str(color or "#0f766e").strip()
+    return cleaned.lower() if _HEX_COLOR_RE.fullmatch(cleaned) else "#0f766e"
+
+
+def list_folders(db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """List all inventory folders with live item counts."""
+    conn = get_connection(db_path)
+    rows = conn.execute(
+        """
+        SELECT f.*, COUNT(i.id) AS item_count
+        FROM inventory_folders f
+        LEFT JOIN items i ON i.folder_id = f.id
+        GROUP BY f.id
+        ORDER BY f.sort_order ASC, f.name COLLATE NOCASE ASC
+        """
+    ).fetchall()
+    return [row_to_dict(r) for r in rows]
+
+
+def create_folder(
+    name: str,
+    icon: str = "folder",
+    color: str = "#0f766e",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Create a new inventory folder (e.g., Musical Gear, Video Games, Fitness Equipment)."""
+    clean_name = re.sub(r"\s+", " ", str(name or "")).strip()
+    if not clean_name:
+        raise ValueError("Folder name is required.")
+    if len(clean_name) > 60:
+        raise ValueError("Folder name must be 60 characters or fewer.")
+
+    conn = get_connection(db_path)
+    existing = conn.execute(
+        "SELECT id FROM inventory_folders WHERE LOWER(name) = LOWER(?)",
+        (clean_name,),
+    ).fetchone()
+    if existing:
+        raise ValueError(f"A folder named '{clean_name}' already exists.")
+
+    slug = re.sub(r"[^a-z0-9]+", "-", clean_name.lower()).strip("-")[:28] or "folder"
+    folder_id = f"folder-{slug}-{uuid.uuid4().hex[:6]}"
+    max_order_row = conn.execute("SELECT COALESCE(MAX(sort_order), -1) AS mx FROM inventory_folders").fetchone()
+    next_order = int(max_order_row["mx"]) + 1 if max_order_row else 0
+    clean_icon = _sanitize_folder_icon(icon)
+    clean_color = _sanitize_folder_color(color)
+    now = time.time()
+
+    conn.execute(
+        """
+        INSERT INTO inventory_folders (id, name, icon, color, sort_order, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (folder_id, clean_name, clean_icon, clean_color, next_order, now),
+    )
+    log_sync_event(
+        "folder_created",
+        f"Created inventory folder '{clean_name}'",
+        details={"folder_id": folder_id, "name": clean_name, "icon": clean_icon, "color": clean_color},
+        db_path=db_path,
+    )
+    row = conn.execute(
+        """
+        SELECT f.*, COUNT(i.id) AS item_count
+        FROM inventory_folders f
+        LEFT JOIN items i ON i.folder_id = f.id
+        WHERE f.id = ?
+        GROUP BY f.id
+        """,
+        (folder_id,),
+    ).fetchone()
+    return row_to_dict(row)
+
+
+def update_folder(
+    folder_id: str,
+    name: Optional[str] = None,
+    icon: Optional[str] = None,
+    color: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Rename or restyle an existing inventory folder."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM inventory_folders WHERE id = ?", (folder_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Folder not found: {folder_id}")
+
+    cur = row_to_dict(row)
+    new_name = cur["name"]
+    if name is not None:
+        clean_name = re.sub(r"\s+", " ", str(name)).strip()
+        if not clean_name:
+            raise ValueError("Folder name cannot be empty.")
+        if len(clean_name) > 60:
+            raise ValueError("Folder name must be 60 characters or fewer.")
+        dup = conn.execute(
+            "SELECT id FROM inventory_folders WHERE LOWER(name) = LOWER(?) AND id != ?",
+            (clean_name, folder_id),
+        ).fetchone()
+        if dup:
+            raise ValueError(f"A folder named '{clean_name}' already exists.")
+        new_name = clean_name
+
+    new_icon = _sanitize_folder_icon(icon) if icon is not None else cur["icon"]
+    new_color = _sanitize_folder_color(color) if color is not None else cur["color"]
+
+    conn.execute(
+        "UPDATE inventory_folders SET name = ?, icon = ?, color = ? WHERE id = ?",
+        (new_name, new_icon, new_color, folder_id),
+    )
+    log_sync_event(
+        "folder_updated",
+        f"Updated inventory folder '{new_name}'",
+        details={"folder_id": folder_id, "name": new_name, "icon": new_icon, "color": new_color},
+        db_path=db_path,
+    )
+    updated = conn.execute(
+        """
+        SELECT f.*, COUNT(i.id) AS item_count
+        FROM inventory_folders f
+        LEFT JOIN items i ON i.folder_id = f.id
+        WHERE f.id = ?
+        GROUP BY f.id
+        """,
+        (folder_id,),
+    ).fetchone()
+    return row_to_dict(updated)
+
+
+def delete_folder(folder_id: str, db_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Delete an inventory folder and move its items safely to Unfiled (never deletes items)."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM inventory_folders WHERE id = ?", (folder_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Folder not found: {folder_id}")
+    folder_name = str(row["name"])
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        unfiled_count = conn.execute(
+            "SELECT COUNT(*) FROM items WHERE folder_id = ?",
+            (folder_id,),
+        ).fetchone()[0]
+        conn.execute("UPDATE items SET folder_id = NULL WHERE folder_id = ?", (folder_id,))
+        conn.execute("DELETE FROM inventory_folders WHERE id = ?", (folder_id,))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+    log_sync_event(
+        "folder_deleted",
+        f"Deleted folder '{folder_name}' ({unfiled_count} item(s) moved to Unfiled)",
+        details={"folder_id": folder_id, "name": folder_name, "unfiled_count": unfiled_count},
+        db_path=db_path,
+    )
+    return {
+        "deleted": True,
+        "folder_id": folder_id,
+        "folder_name": folder_name,
+        "unfiled_count": int(unfiled_count),
+    }
+
+
+def move_items_to_folder(
+    item_ids: List[str],
+    folder_id: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Move one or more inventory items into a folder (or None/empty string for Unfiled)."""
+    clean_ids = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
+    if not clean_ids:
+        raise ValueError("Select at least one SKU to move.")
+
+    conn = get_connection(db_path)
+    target_id = str(folder_id or "").strip() or None
+    target_name = "Unfiled"
+    if target_id is not None:
+        frow = conn.execute("SELECT id, name FROM inventory_folders WHERE id = ?", (target_id,)).fetchone()
+        if not frow:
+            raise ValueError(f"Folder not found: {target_id}")
+        target_name = str(frow["name"])
+
+    placeholders = ",".join("?" for _ in clean_ids)
+    existing_rows = conn.execute(
+        f"SELECT id, sku FROM items WHERE id IN ({placeholders})",
+        clean_ids,
+    ).fetchall()
+    if not existing_rows:
+        raise ValueError("None of the specified items were found.")
+
+    found_ids = [r["id"] for r in existing_rows]
+    found_skus = [r["sku"] for r in existing_rows]
+    now = time.time()
+    p2 = ",".join("?" for _ in found_ids)
+    conn.execute(
+        f"UPDATE items SET folder_id = ?, updated_at = ? WHERE id IN ({p2})",
+        [target_id, now, *found_ids],
+    )
+    log_sync_event(
+        "items_moved_folder",
+        f"Moved {len(found_ids)} item(s) to folder '{target_name}'",
+        details={"folder_id": target_id, "folder_name": target_name, "item_ids": found_ids, "skus": found_skus},
+        db_path=db_path,
+    )
+    return {
+        "moved_count": len(found_ids),
+        "folder_id": target_id,
+        "folder_name": target_name,
+        "item_ids": found_ids,
+    }
+

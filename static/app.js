@@ -1,8 +1,63 @@
 /* ToneVault Material Design 3 Multi-Channel Gear Crosslister Frontend */
 
+const ACTIVE_FOLDER_STORAGE_KEY = 'tonevault.activeFolder';
+
+function getInitialFolder() {
+  try {
+    const saved = localStorage.getItem(ACTIVE_FOLDER_STORAGE_KEY);
+    if (saved && saved.trim()) return saved.trim();
+  } catch (_) {}
+  return 'all';
+}
+
+function setActiveFolder(folderKey) {
+  state.activeFolder = folderKey || 'all';
+  try {
+    localStorage.setItem(ACTIVE_FOLDER_STORAGE_KEY, state.activeFolder);
+  } catch (_) {}
+}
+
+const FOLDER_ICON_OPTIONS = [
+  { id: 'folder', label: 'Folder' },
+  { id: 'music_note', label: 'Musical Gear' },
+  { id: 'sports_esports', label: 'Video Games' },
+  { id: 'fitness_center', label: 'Fitness Equipment' },
+  { id: 'devices', label: 'Electronics' },
+  { id: 'headphones', label: 'Audio' },
+  { id: 'photo_camera', label: 'Cameras' },
+  { id: 'home', label: 'Home & Kitchen' },
+  { id: 'checkroom', label: 'Apparel' },
+  { id: 'toys', label: 'Collectibles' },
+  { id: 'menu_book', label: 'Books & Media' },
+  { id: 'directions_bike', label: 'Sports & Outdoors' },
+  { id: 'inventory_2', label: 'General Box' },
+];
+
+const FOLDER_COLOR_OPTIONS = [
+  '#0f766e',
+  '#2563eb',
+  '#7c3aed',
+  '#d97706',
+  '#dc2626',
+  '#059669',
+  '#db2777',
+  '#475569',
+];
+
+const FOLDER_QUICK_PRESETS = [
+  { name: 'Musical Gear', icon: 'music_note', color: '#0f766e' },
+  { name: 'Video Games', icon: 'sports_esports', color: '#7c3aed' },
+  { name: 'Fitness Equipment', icon: 'fitness_center', color: '#d97706' },
+  { name: 'Electronics', icon: 'devices', color: '#2563eb' },
+  { name: 'Home & Goods', icon: 'home', color: '#059669' },
+];
+
 const state = {
   data: null,
   activeTab: 'marketplaces',
+  activeFolder: getInitialFolder(),
+  editingFolderId: null,
+  pendingDeleteFolderId: null,
   pendingToggleMpId: null,
   pendingAuthMpId: null,
   selectedShippingItemId: null,
@@ -602,6 +657,17 @@ function setBtnBusy(btn, busy, busyText) {
 
 function renderInventory() {
   const allItems = state.data.items;
+  const folders = state.data.folders || [];
+  const foldersById = Object.fromEntries(folders.map((f) => [f.id, f]));
+  if (
+    state.activeFolder !== 'all' &&
+    state.activeFolder !== 'unfiled' &&
+    !foldersById[state.activeFolder]
+  ) {
+    setActiveFolder('all');
+  }
+  const unfiledCount = allItems.filter((i) => !i.folder_id).length;
+  const activeFolderObj = foldersById[state.activeFolder] || null;
   const mps = state.data.marketplaces;
   const mpById = Object.fromEntries(mps.map((m) => [m.id, m]));
   const enabledCount = mps.filter((m) => m.enabled).length;
@@ -612,12 +678,15 @@ function renderInventory() {
 
   const getFilteredItems = () => {
     const query = (state.inventorySearch || '').trim().toLowerCase();
-    return query
-      ? allItems.filter((it) => {
-          const hay = `${it.title || ''} ${it.sku || ''} ${it.brand || ''} ${it.model || ''} ${it.category || ''}`.toLowerCase();
-          return hay.includes(query);
-        })
-      : allItems;
+    return allItems.filter((it) => {
+      if (state.activeFolder === 'unfiled' && it.folder_id) return false;
+      if (state.activeFolder !== 'all' && state.activeFolder !== 'unfiled' && it.folder_id !== state.activeFolder) {
+        return false;
+      }
+      if (!query) return true;
+      const hay = `${it.title || ''} ${it.sku || ''} ${it.brand || ''} ${it.model || ''} ${it.category || ''} ${it.folder_name || ''}`.toLowerCase();
+      return hay.includes(query);
+    });
   };
 
   const isPrimaryChannel = (ch) => {
@@ -627,10 +696,16 @@ function renderInventory() {
 
   const buildItemsHtml = (items) => {
     if (allItems.length === 0) {
-      return `<div class="m3-card"><strong>Inventory is empty.</strong> Click <strong>Add Gear</strong> or <strong>Import from Marketplace</strong> to add musical equipment.</div>`;
+      return `<div class="m3-card"><strong>Inventory is empty.</strong> Click <strong>Add Gear</strong> or <strong>Import from Marketplace</strong> to add items.</div>`;
     }
     if (items.length === 0) {
-      return `<div class="m3-card"><strong>No matching SKUs</strong> for &ldquo;${esc(state.inventorySearch)}&rdquo;. Clear the search box to see all ${allItems.length} item${allItems.length === 1 ? '' : 's'}.</div>`;
+      if ((state.inventorySearch || '').trim()) {
+        return `<div class="m3-card"><strong>No matching SKUs</strong> for &ldquo;${esc(state.inventorySearch)}&rdquo;${activeFolderObj ? ` in <strong>${esc(activeFolderObj.name)}</strong>` : ''}. Clear the search box or switch folders to view all ${allItems.length} item${allItems.length === 1 ? '' : 's'}.</div>`;
+      }
+      if (activeFolderObj) {
+        return `<div class="m3-card"><strong>${esc(activeFolderObj.name)}</strong> has no items yet. Click <strong>Add Gear</strong> to create an item directly in this folder, or move items here using any item&rsquo;s folder menu or <strong>Move to Folder</strong> above.</div>`;
+      }
+      return `<div class="m3-card"><strong>No unfiled items.</strong> All ${allItems.length} item${allItems.length === 1 ? '' : 's'} are organized into folders.</div>`;
     }
     return items
       .map((item) => {
@@ -814,6 +889,15 @@ function renderInventory() {
           ? `<img class="item-thumb" src="${esc(firstPhoto)}" alt="${esc(item.title)}" loading="lazy" onerror="this.style.display='none'" />`
           : '';
 
+        const itemFolderOpts = [
+          `<option value="" ${!item.folder_id ? 'selected' : ''}>Unfiled</option>`,
+          ...folders.map(
+            (f) => `<option value="${esc(f.id)}" ${item.folder_id === f.id ? 'selected' : ''}>${esc(f.name)}</option>`
+          ),
+        ].join('');
+        const itemFolderIcon = item.folder_icon || 'folder_open';
+        const itemFolderColor = item.folder_color || 'var(--md-sys-color-on-surface-variant)';
+
         return `
           <div class="item-card ${isSelected ? 'selected-item-card' : ''}">
             <div class="item-header">
@@ -826,6 +910,10 @@ function renderInventory() {
                   </div>
                   <div class="item-meta">
                     <span class="item-price-pill">${money(item.base_price)}</span>
+                    <span class="item-folder-pill" title="Move ${esc(item.sku)} to another folder">
+                      <span class="material-symbols-rounded" aria-hidden="true" style="font-size:14px;color:${esc(itemFolderColor)};">${esc(itemFolderIcon)}</span>
+                      <select class="item-folder-select" data-item-id="${esc(item.id)}" aria-label="Folder for ${esc(item.sku)}">${itemFolderOpts}</select>
+                    </span>
                     ${item.is_demo ? '<span class="badge badge-warning">TEST/DEMO &bull; Live Push Blocked</span>' : ''}
                     <span class="badge badge-secondary">${esc(item.category)}</span>
                     <span class="badge badge-secondary mono">${esc(item.sku)}</span>
@@ -941,14 +1029,68 @@ function renderInventory() {
        </div>`
     : '';
 
+  const folderPillsHtml = `
+    <div id="inv-folder-strip" class="folder-strip" role="tablist" aria-label="Inventory Folders">
+      <div class="folder-pill-wrap ${state.activeFolder === 'all' ? 'active' : ''}">
+        <button type="button" class="folder-pill-btn" data-folder="all" role="tab" aria-selected="${state.activeFolder === 'all' ? 'true' : 'false'}">
+          <span class="material-symbols-rounded" aria-hidden="true" style="font-size:17px;">apps</span>
+          <span>All Items</span>
+          <span class="folder-count-badge">${allItems.length}</span>
+        </button>
+      </div>
+      ${folders
+        .map((f) => {
+          const isAct = state.activeFolder === f.id;
+          return `
+            <div class="folder-pill-wrap ${isAct ? 'active' : ''}" data-folder-wrap="${esc(f.id)}">
+              <button type="button" class="folder-pill-btn" data-folder="${esc(f.id)}" role="tab" aria-selected="${isAct ? 'true' : 'false'}">
+                <span class="material-symbols-rounded" aria-hidden="true" style="font-size:17px;color:${esc(f.color || '#0f766e')};">${esc(f.icon || 'folder')}</span>
+                <span>${esc(f.name)}</span>
+                <span class="folder-count-badge">${Number(f.item_count || 0)}</span>
+              </button>
+              <span class="folder-pill-actions">
+                <button type="button" class="folder-pill-icon-btn btn-edit-folder" data-folder-id="${esc(f.id)}" title="Rename or restyle folder ${esc(f.name)}" aria-label="Edit folder ${esc(f.name)}">
+                  <span class="material-symbols-rounded" aria-hidden="true" style="font-size:14px;">edit</span>
+                </button>
+                <button type="button" class="folder-pill-icon-btn danger btn-delete-folder" data-folder-id="${esc(f.id)}" title="Delete folder ${esc(f.name)} (items move to Unfiled)" aria-label="Delete folder ${esc(f.name)}">
+                  <span class="material-symbols-rounded" aria-hidden="true" style="font-size:14px;">close</span>
+                </button>
+              </span>
+            </div>
+          `;
+        })
+        .join('')}
+      ${
+        unfiledCount > 0 || state.activeFolder === 'unfiled'
+          ? `<div class="folder-pill-wrap ${state.activeFolder === 'unfiled' ? 'active' : ''}">
+               <button type="button" class="folder-pill-btn" data-folder="unfiled" role="tab" aria-selected="${state.activeFolder === 'unfiled' ? 'true' : 'false'}">
+                 <span class="material-symbols-rounded" aria-hidden="true" style="font-size:17px;">folder_off</span>
+                 <span>Unfiled</span>
+                 <span class="folder-count-badge">${unfiledCount}</span>
+               </button>
+             </div>`
+          : ''
+      }
+      <button type="button" id="btn-new-folder" class="folder-new-btn">
+        <span class="material-symbols-rounded" aria-hidden="true" style="font-size:16px;">create_new_folder</span>
+        <span>New Folder</span>
+      </button>
+    </div>
+  `;
+
+  const bulkMoveOptions = [
+    ...folders.map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`),
+    '<option value="">Unfiled</option>',
+  ].join('');
+
   const etsyDraftBtnTag = selectedEtsyDraftIds.length ? 'md-filled-button' : 'md-outlined-button';
   const ebayDraftBtnTag = selectedEbayDraftIds.length ? 'md-filled-button' : 'md-outlined-button';
 
   document.getElementById('panel-inventory').innerHTML = `
     <div class="section-header">
       <div>
-        <h2>Catalog &amp; Multi-Channel Sync (${allItems.length} SKU${allItems.length === 1 ? '' : 's'} &bull; ${enabledCount} Channels Enabled)</h2>
-        <div class="section-sub">Connected &amp; active channels are shown first; attribute edits propagate automatically across live channels.</div>
+        <h2>Catalog &amp; Multi-Channel Sync (${items.length}${state.activeFolder !== 'all' ? ` of ${allItems.length}` : ''} SKU${items.length === 1 ? '' : 's'} &bull; ${enabledCount} Channels Enabled)</h2>
+        <div class="section-sub">Organize inventory into folders; connected &amp; active channels are shown first and attribute edits propagate automatically.</div>
       </div>
       <div class="btn-row">
         <md-filled-tonal-button id="btn-open-import" style="--md-filled-tonal-button-container-height:34px;">
@@ -957,6 +1099,8 @@ function renderInventory() {
         </md-filled-tonal-button>
       </div>
     </div>
+
+    ${folderPillsHtml}
 
     <div class="inv-command-deck">
       <div class="inv-cmd-row">
@@ -972,6 +1116,13 @@ function renderInventory() {
             <md-icon slot="icon">edit_note</md-icon>
             Bulk Edit (${selectedCount})
           </md-filled-tonal-button>
+          <select id="bulk-move-folder-select" aria-label="Destination folder for selected SKUs" class="inline-input" style="width:auto;min-width:135px;padding:6px 9px;font-size:12.5px;" ${selectedCount ? '' : 'disabled'}>
+            ${bulkMoveOptions}
+          </select>
+          <md-outlined-button id="btn-bulk-move-folder" ${selectedCount ? '' : 'disabled'} aria-label="Move ${selectedCount} selected SKUs to folder" style="--md-outlined-button-container-height:32px;">
+            <md-icon slot="icon">drive_file_move</md-icon>
+            Move (${selectedCount})
+          </md-outlined-button>
           <md-outlined-button id="btn-bulk-delete" class="danger-outlined-btn" ${selectedCount ? '' : 'disabled'} aria-label="Bulk delete ${selectedCount} selected SKUs" style="--md-outlined-button-container-height:32px;">
             <md-icon slot="icon">delete_sweep</md-icon>
             Bulk Delete (${selectedCount})
@@ -1301,9 +1452,74 @@ function renderInventory() {
     root.querySelectorAll('.btn-delete-sku').forEach((b) =>
       b.addEventListener('click', () => openSkuDeleteDialog(b.dataset.sku))
     );
+    root.querySelectorAll('.item-folder-select').forEach((sel) => {
+      sel.addEventListener('change', async () => {
+        const itemId = sel.dataset.itemId;
+        const folderId = sel.value || null;
+        sel.disabled = true;
+        try {
+          const res = await api('/api/inventory/move-folder', {
+            method: 'POST',
+            body: JSON.stringify({ item_ids: [itemId], folder_id: folderId }),
+          });
+          state.data = res.state;
+          renderInventory();
+          showSnackbar(`Moved item to "${res.folder_name}".`);
+        } catch (err) {
+          sel.disabled = false;
+          showSnackbar(err.message, true);
+        }
+      });
+    });
   };
 
   wireItemCardEvents(document.getElementById('inv-items-container'));
+
+  document.querySelectorAll('#inv-folder-strip .folder-pill-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setActiveFolder(btn.dataset.folder);
+      renderInventory();
+    });
+  });
+
+  document.querySelectorAll('#inv-folder-strip .btn-edit-folder').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openFolderDialog(btn.dataset.folderId);
+    });
+  });
+
+  document.querySelectorAll('#inv-folder-strip .btn-delete-folder').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openFolderDeleteDialog(btn.dataset.folderId);
+    });
+  });
+
+  document.getElementById('btn-new-folder')?.addEventListener('click', () => {
+    openFolderDialog(null);
+  });
+
+  document.getElementById('btn-bulk-move-folder')?.addEventListener('click', async () => {
+    const ids = [...state.selectedItemIds];
+    if (!ids.length) return;
+    const targetFolderId = document.getElementById('bulk-move-folder-select')?.value || null;
+    const moveBtn = document.getElementById('btn-bulk-move-folder');
+    setBtnBusy(moveBtn, true, 'Moving...');
+    try {
+      const res = await api('/api/inventory/move-folder', {
+        method: 'POST',
+        body: JSON.stringify({ item_ids: ids, folder_id: targetFolderId }),
+      });
+      state.selectedItemIds.clear();
+      state.data = res.state;
+      renderInventory();
+      showSnackbar(`Moved ${res.moved_count} SKU(s) to "${res.folder_name}".`);
+    } catch (err) {
+      setBtnBusy(moveBtn, false);
+      showSnackbar(err.message, true);
+    }
+  });
 
   document.getElementById('btn-close-inv-banner')?.addEventListener('click', () => {
     state.inventoryBanner = null;
@@ -1518,13 +1734,29 @@ function openItemDialog(itemId = null) {
   const item = itemId ? state.data.items.find((i) => i.id === itemId) : null;
   document.getElementById('item-dialog-title').textContent = item
     ? `Edit Attributes — ${item.sku} (Propagates Everywhere)`
-    : 'Add Used Musical Equipment';
+    : 'Add Inventory Item';
   document.getElementById('edit-item-id').value = item ? item.id : '';
   document.getElementById('f-title').value = item ? item.title : '';
   document.getElementById('f-sku').value = item ? item.sku : `GEAR-${Math.floor(1000 + Math.random() * 9000)}`;
   document.getElementById('f-brand').value = item ? item.brand : '';
   document.getElementById('f-model').value = item ? item.model : '';
   document.getElementById('f-year').value = item ? item.year : '';
+
+  const folderSelect = document.getElementById('f-folder');
+  if (folderSelect) {
+    const folders = state.data?.folders || [];
+    const defaultFolderId = item
+      ? (item.folder_id || '')
+      : (state.activeFolder && state.activeFolder !== 'all' && state.activeFolder !== 'unfiled'
+          ? state.activeFolder
+          : '');
+    folderSelect.innerHTML = [
+      '<option value="">Unfiled</option>',
+      ...folders.map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`),
+    ].join('');
+    folderSelect.value = defaultFolderId;
+  }
+
   document.getElementById('f-category').value = item ? item.category : 'Electric Guitars';
   document.getElementById('f-condition').value = item ? item.condition : 'Very Good';
   document.getElementById('f-finish').value = item ? item.finish_color : '';
@@ -2357,6 +2589,8 @@ document.getElementById('item-form')?.addEventListener('submit', (e) => e.preven
     'intense-delete-dialog',
     'fb-personal-dialog',
     'fb-sync-links-dialog',
+    'folder-dialog',
+    'folder-delete-dialog',
   ]);
 
   document.querySelectorAll('md-dialog').forEach((dlg) => {
@@ -3803,6 +4037,193 @@ document.getElementById('btn-disclosure-confirm').addEventListener('click', asyn
   }
 });
 
+function openFolderDialog(folderId = null) {
+  const folder = folderId ? (state.data?.folders || []).find((f) => f.id === folderId) : null;
+  state.editingFolderId = folder ? folder.id : null;
+  let selectedIcon = folder?.icon || 'folder';
+  let selectedColor = folder?.color || '#0f766e';
+
+  document.getElementById('folder-dialog-title').textContent = folder
+    ? `Edit Folder — ${folder.name}`
+    : 'Create Inventory Folder';
+  document.getElementById('btn-folder-save-label').textContent = folder ? 'Save Folder' : 'Create Folder';
+
+  const existingNames = new Set((state.data?.folders || []).map((f) => f.name.toLowerCase()));
+  const presetHtml = !folder
+    ? `<div style="margin-top:12px;">
+         <div style="font-size:12px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">Quick presets</div>
+         <div class="folder-preset-row">
+           ${FOLDER_QUICK_PRESETS.filter((p) => !existingNames.has(p.name.toLowerCase()))
+             .map(
+               (p) => `<button type="button" class="folder-preset-chip" data-preset-name="${esc(p.name)}" data-preset-icon="${esc(p.icon)}" data-preset-color="${esc(p.color)}">
+                         <span class="material-symbols-rounded" aria-hidden="true" style="font-size:15px;color:${esc(p.color)};">${esc(p.icon)}</span>
+                         <span>${esc(p.name)}</span>
+                       </button>`
+             )
+             .join('')}
+         </div>
+       </div>`
+    : '';
+
+  const bodyEl = document.getElementById('folder-dialog-body');
+  bodyEl.innerHTML = `
+    <div id="folder-dialog-alert"></div>
+    <label class="native-select-wrap">
+      <span>Folder Name</span>
+      <input type="text" id="folder-name-input" class="inline-input" maxlength="60" placeholder="e.g. Video Games, Fitness Equipment..." value="${esc(folder?.name || '')}" autocomplete="off" />
+    </label>
+    ${presetHtml}
+    <div style="margin-top:14px;">
+      <div style="font-size:12px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">Icon</div>
+      <div class="folder-icon-grid" id="folder-icon-grid">
+        ${FOLDER_ICON_OPTIONS.map(
+          (opt) => `<button type="button" class="folder-icon-opt ${opt.id === selectedIcon ? 'selected' : ''}" data-icon="${esc(opt.id)}" title="${esc(opt.label)}" aria-label="${esc(opt.label)}">
+                      <span class="material-symbols-rounded" aria-hidden="true" style="font-size:20px;">${esc(opt.id)}</span>
+                    </button>`
+        ).join('')}
+      </div>
+    </div>
+    <div style="margin-top:14px;">
+      <div style="font-size:12px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">Accent Color</div>
+      <div class="folder-color-row" id="folder-color-row">
+        ${FOLDER_COLOR_OPTIONS.map(
+          (hex) => `<button type="button" class="folder-color-swatch ${hex.toLowerCase() === selectedColor.toLowerCase() ? 'selected' : ''}" data-color="${esc(hex)}" style="background:${esc(hex)};" aria-label="Color ${esc(hex)}"></button>`
+        ).join('')}
+      </div>
+    </div>
+  `;
+
+  const syncSelection = () => {
+    bodyEl.dataset.selectedIcon = selectedIcon;
+    bodyEl.dataset.selectedColor = selectedColor;
+    bodyEl.querySelectorAll('.folder-icon-opt').forEach((b) => {
+      b.classList.toggle('selected', b.dataset.icon === selectedIcon);
+    });
+    bodyEl.querySelectorAll('.folder-color-swatch').forEach((b) => {
+      b.classList.toggle('selected', b.dataset.color.toLowerCase() === selectedColor.toLowerCase());
+    });
+  };
+  syncSelection();
+
+  bodyEl.querySelectorAll('.folder-icon-opt').forEach((b) => {
+    b.addEventListener('click', () => {
+      selectedIcon = b.dataset.icon;
+      syncSelection();
+    });
+  });
+  bodyEl.querySelectorAll('.folder-color-swatch').forEach((b) => {
+    b.addEventListener('click', () => {
+      selectedColor = b.dataset.color;
+      syncSelection();
+    });
+  });
+  bodyEl.querySelectorAll('.folder-preset-chip').forEach((b) => {
+    b.addEventListener('click', () => {
+      const nameInput = document.getElementById('folder-name-input');
+      if (nameInput) nameInput.value = b.dataset.presetName;
+      selectedIcon = b.dataset.presetIcon;
+      selectedColor = b.dataset.presetColor;
+      syncSelection();
+    });
+  });
+  document.getElementById('folder-name-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      document.getElementById('btn-folder-save')?.click();
+    }
+  });
+
+  document.getElementById('folder-dialog').show();
+  setTimeout(() => document.getElementById('folder-name-input')?.focus(), 50);
+}
+
+function openFolderDeleteDialog(folderId) {
+  const folder = (state.data?.folders || []).find((f) => f.id === folderId);
+  if (!folder) return;
+  state.pendingDeleteFolderId = folder.id;
+  const count = Number(folder.item_count || 0);
+  document.getElementById('folder-delete-body').innerHTML = `
+    <p>Delete folder <strong>${esc(folder.name)}</strong>?</p>
+    <p style="font-size:13px;color:var(--md-sys-color-on-surface-variant);">
+      ${
+        count > 0
+          ? `Its <strong>${count} item${count === 1 ? '' : 's'}</strong> will <strong>NOT</strong> be deleted — they will simply move to <strong>Unfiled</strong>.`
+          : 'This empty folder will be removed.'
+      }
+    </p>
+  `;
+  document.getElementById('folder-delete-dialog').show();
+}
+
+document.getElementById('btn-folder-cancel')?.addEventListener('click', () => {
+  document.getElementById('folder-dialog').close();
+});
+
+document.getElementById('btn-folder-save')?.addEventListener('click', async () => {
+  const bodyEl = document.getElementById('folder-dialog-body');
+  const name = (document.getElementById('folder-name-input')?.value || '').trim();
+  const icon = bodyEl?.dataset.selectedIcon || 'folder';
+  const color = bodyEl?.dataset.selectedColor || '#0f766e';
+  if (!name) {
+    showSnackbar('Please enter a folder name.', true);
+    return;
+  }
+  const editId = state.editingFolderId;
+  const saveBtn = document.getElementById('btn-folder-save');
+  setBtnBusy(saveBtn, true, editId ? 'Saving...' : 'Creating...');
+  try {
+    const res = editId
+      ? await api(`/api/folders/${encodeURIComponent(editId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ name, icon, color }),
+        })
+      : await api('/api/folders', {
+          method: 'POST',
+          body: JSON.stringify({ name, icon, color }),
+        });
+    document.getElementById('folder-dialog').close();
+    state.data = res.state;
+    if (!editId && res.folder?.id) {
+      setActiveFolder(res.folder.id);
+    }
+    renderAll();
+    showSnackbar(editId ? `Updated folder "${res.folder.name}".` : `Created folder "${res.folder.name}".`);
+  } catch (err) {
+    showSnackbar(err.message, true);
+  } finally {
+    setBtnBusy(saveBtn, false);
+  }
+});
+
+document.getElementById('btn-folder-del-cancel')?.addEventListener('click', () => {
+  document.getElementById('folder-delete-dialog').close();
+});
+
+document.getElementById('btn-folder-del-confirm')?.addEventListener('click', async () => {
+  const fid = state.pendingDeleteFolderId;
+  if (!fid) return;
+  const delBtn = document.getElementById('btn-folder-del-confirm');
+  setBtnBusy(delBtn, true, 'Deleting...');
+  try {
+    const res = await api(`/api/folders/${encodeURIComponent(fid)}`, { method: 'DELETE' });
+    document.getElementById('folder-delete-dialog').close();
+    if (state.activeFolder === fid) {
+      setActiveFolder('all');
+    }
+    state.data = res.state;
+    renderAll();
+    showSnackbar(
+      res.unfiled_count > 0
+        ? `Deleted folder "${res.folder_name}" (${res.unfiled_count} item(s) moved to Unfiled).`
+        : `Deleted folder "${res.folder_name}".`
+    );
+  } catch (err) {
+    showSnackbar(err.message, true);
+  } finally {
+    setBtnBusy(delBtn, false);
+  }
+});
+
 document.getElementById('btn-item-save').addEventListener('click', async () => {
   const saveBtn = document.getElementById('btn-item-save');
   const cancelBtn = document.getElementById('btn-item-cancel');
@@ -3817,6 +4238,7 @@ document.getElementById('btn-item-save').addEventListener('click', async () => {
     brand: document.getElementById('f-brand').value,
     model: document.getElementById('f-model').value,
     year: document.getElementById('f-year').value,
+    folder_id: document.getElementById('f-folder')?.value || '',
     category: document.getElementById('f-category').value,
     condition: document.getElementById('f-condition').value,
     finish_color: document.getElementById('f-finish').value,

@@ -883,6 +883,18 @@ def update_item_attributes(
         if key in updates and updates[key] is not None:
             filtered[key] = updates[key]
 
+    has_folder_update = "folder_id" in updates
+    folder_val: Optional[str] = None
+    if has_folder_update:
+        raw_fid = str(updates.get("folder_id") or "").strip()
+        if raw_fid:
+            frow = conn.execute("SELECT id FROM inventory_folders WHERE id = ?", (raw_fid,)).fetchone()
+            if not frow:
+                raise ValueError(f"Folder not found: {raw_fid}")
+            folder_val = raw_fid
+        else:
+            folder_val = None
+
     if "total_quantity" in filtered:
         min_required = int(item["reserved_quantity"]) + int(item["sold_quantity"])
         if int(filtered["total_quantity"]) < min_required:
@@ -890,25 +902,32 @@ def update_item_attributes(
                 f"Cannot reduce total_quantity below active reserved+sold ({min_required})."
             )
 
-    if not filtered:
+    if not filtered and not has_folder_update:
         return item
 
-    new_rev = int(item["attribute_revision"]) + 1
     now = time.time()
-    set_clauses = [f"{k} = ?" for k in filtered] + ["attribute_revision = ?", "updated_at = ?"]
-    values = list(filtered.values()) + [new_rev, now, item_id]
-    conn.execute(f"UPDATE items SET {', '.join(set_clauses)} WHERE id = ?", values)
+    if filtered:
+        new_rev = int(item["attribute_revision"]) + 1
+        set_clauses = [f"{k} = ?" for k in filtered] + ["attribute_revision = ?", "updated_at = ?"]
+        values = list(filtered.values()) + [new_rev, now]
+        if has_folder_update:
+            set_clauses.append("folder_id = ?")
+            values.append(folder_val)
+        values.append(item_id)
+        conn.execute(f"UPDATE items SET {', '.join(set_clauses)} WHERE id = ?", values)
 
-    log_sync_event(
-        "attribute_update",
-        f"Updated {', '.join(filtered.keys())} from {source} (rev {new_rev})",
-        item_id=item_id,
-        marketplace_id=None if source == "app" else source,
-        details={"source": source, "fields": filtered, "revision": new_rev},
-        db_path=db_path,
-    )
+        log_sync_event(
+            "attribute_update",
+            f"Updated {', '.join(filtered.keys())} from {source} (rev {new_rev})",
+            item_id=item_id,
+            marketplace_id=None if source == "app" else source,
+            details={"source": source, "fields": filtered, "revision": new_rev},
+            db_path=db_path,
+        )
 
-    sync_item_across_enabled_marketplaces(item_id, reason=f"attr_update_{source}", db_path=db_path)
+        sync_item_across_enabled_marketplaces(item_id, reason=f"attr_update_{source}", db_path=db_path)
+    elif has_folder_update:
+        conn.execute("UPDATE items SET folder_id = ?, updated_at = ? WHERE id = ?", (folder_val, now, item_id))
     updated_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
     return row_to_dict(updated_row)
 

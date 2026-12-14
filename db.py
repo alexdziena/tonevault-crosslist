@@ -75,6 +75,15 @@ def init_db(db_path: Optional[Path] = None) -> None:
             config_json TEXT NOT NULL DEFAULT '{}'
         );
 
+        CREATE TABLE IF NOT EXISTS inventory_folders (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            icon TEXT NOT NULL DEFAULT 'folder',
+            color TEXT NOT NULL DEFAULT '#0f766e',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS items (
             id TEXT PRIMARY KEY,
             sku TEXT NOT NULL UNIQUE,
@@ -101,6 +110,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             seller_email TEXT NOT NULL DEFAULT 'orders@tonevaultgear.local',
             is_demo INTEGER NOT NULL DEFAULT 0,
             image_urls_json TEXT NOT NULL DEFAULT '[]',
+            folder_id TEXT REFERENCES inventory_folders(id) ON DELETE SET NULL,
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL
         );
@@ -269,6 +279,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             return_deadline_days INTEGER NOT NULL DEFAULT 14,
             etsy_shipping_profile_id TEXT NOT NULL DEFAULT '',
             ebay_verification_token TEXT NOT NULL DEFAULT '',
+            folders_initialized INTEGER NOT NULL DEFAULT 0,
             updated_at REAL NOT NULL DEFAULT 0
         );
         """
@@ -280,6 +291,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
         conn.execute("ALTER TABLE app_settings ADD COLUMN etsy_shipping_profile_id TEXT NOT NULL DEFAULT '';")
     if "ebay_verification_token" not in settings_cols:
         conn.execute("ALTER TABLE app_settings ADD COLUMN ebay_verification_token TEXT NOT NULL DEFAULT '';")
+    if "folders_initialized" not in settings_cols:
+        conn.execute("ALTER TABLE app_settings ADD COLUMN folders_initialized INTEGER NOT NULL DEFAULT 0;")
     tok_row = conn.execute("SELECT ebay_verification_token FROM app_settings WHERE id = 1").fetchone()
     if not tok_row or not str(tok_row["ebay_verification_token"] or "").strip():
         env_tok = os.environ.get("EBAY_VERIFICATION_TOKEN", "").strip()
@@ -296,6 +309,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
         conn.execute("ALTER TABLE items ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;")
     if "image_urls_json" not in item_cols:
         conn.execute("ALTER TABLE items ADD COLUMN image_urls_json TEXT NOT NULL DEFAULT '[]';")
+    if "folder_id" not in item_cols:
+        conn.execute("ALTER TABLE items ADD COLUMN folder_id TEXT;")
     for demo_id in ("item-fender-strat-62", "item-strymon-bigsky", "item-princeton-reverb", "item-prophet-rev2"):
         row = conn.execute("SELECT title, is_demo FROM items WHERE id = ?", (demo_id,)).fetchone()
         if row:
@@ -611,6 +626,21 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 now,
             ),
         )
+
+    # One-time starter folder initialization: place pre-existing musical gear into "Musical Gear"
+    f_init_row = conn.execute("SELECT folders_initialized FROM app_settings WHERE id = 1").fetchone()
+    if not f_init_row or not int(f_init_row["folders_initialized"] or 0):
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO inventory_folders (id, name, icon, color, sort_order, created_at)
+            VALUES ('folder-musical-gear', 'Musical Gear', 'music_note', '#0f766e', 0, ?)
+            """,
+            (now,),
+        )
+        conn.execute(
+            "UPDATE items SET folder_id = 'folder-musical-gear' WHERE folder_id IS NULL OR folder_id = ''"
+        )
+        conn.execute("UPDATE app_settings SET folders_initialized = 1 WHERE id = 1")
 
 
 def log_sync_event(

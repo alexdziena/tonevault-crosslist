@@ -2836,6 +2836,91 @@ def test_delete_inventory_remote_delist_all_channels_demo_gate_and_manual_remind
         assert by_mp2["reverb"]["already_ended"] is True
 
 
+def test_inventory_folders_crud_move_and_safe_delete(isolated_env) -> None:
+    """Verify starter Musical Gear folder, creating Video Games & Fitness Equipment folders, moving items, and safe folder deletion without deleting SKUs."""
+    from app import build_dashboard_state, create_item_record
+    from db import init_db
+    from inventory_ops import create_folder, delete_folder, list_folders, move_items_to_folder, update_folder
+
+    db_path, _ = isolated_env
+
+    # 1. Starter "Musical Gear" folder created automatically with all 4 seed items
+    folders = list_folders(db_path=db_path)
+    assert len(folders) == 1
+    assert folders[0]["id"] == "folder-musical-gear"
+    assert folders[0]["name"] == "Musical Gear"
+    assert folders[0]["item_count"] == 4
+
+    # 2. Create "Video Games" & "Fitness Equipment" folders + reject duplicate names case-insensitively
+    vg = create_folder("Video Games", icon="sports_esports", color="#7c3aed", db_path=db_path)
+    fit = create_folder("Fitness Equipment", icon="fitness_center", color="#d97706", db_path=db_path)
+    assert vg["name"] == "Video Games"
+    assert vg["icon"] == "sports_esports"
+    assert vg["color"] == "#7c3aed"
+    assert fit["name"] == "Fitness Equipment"
+
+    with pytest.raises(ValueError, match="already exists"):
+        create_folder("video games", db_path=db_path)
+
+    # 3. Create items directly into specific folders
+    it_vg = create_item_record(
+        {
+            "sku": "VG-SNES-01",
+            "title": "Super Mario World SNES Cartridge",
+            "brand": "Nintendo",
+            "model": "SNES",
+            "category": "Video Games & Consoles",
+            "base_price": 45.0,
+            "total_quantity": 1,
+            "folder_id": vg["id"],
+        },
+        db_path=db_path,
+    )
+    it_fit = create_item_record(
+        {
+            "sku": "FIT-KB-35",
+            "title": "Rogue 35lb Cast Iron Kettlebell",
+            "brand": "Rogue",
+            "model": "35lb Kettlebell",
+            "category": "Fitness & Exercise Equipment",
+            "base_price": 65.0,
+            "total_quantity": 1,
+            "folder_id": fit["id"],
+        },
+        db_path=db_path,
+    )
+    assert it_vg["folder_id"] == vg["id"]
+    assert it_fit["folder_id"] == fit["id"]
+
+    # 4. Rename folder & move items across folders
+    renamed = update_folder(fit["id"], name="Home Gym & Fitness", color="#059669", db_path=db_path)
+    assert renamed["name"] == "Home Gym & Fitness"
+    assert renamed["color"] == "#059669"
+
+    mv = move_items_to_folder([it_vg["id"]], fit["id"], db_path=db_path)
+    assert mv["moved_count"] == 1
+    assert mv["folder_name"] == "Home Gym & Fitness"
+
+    st = build_dashboard_state(db_path=db_path)
+    by_id = {f["id"]: f for f in st["folders"]}
+    assert by_id[fit["id"]]["item_count"] == 2
+    assert by_id[vg["id"]]["item_count"] == 0
+
+    # 5. Deleting a folder NEVER deletes items — moves them cleanly to Unfiled (folder_id=None)
+    del_res = delete_folder(fit["id"], db_path=db_path)
+    assert del_res["deleted"] is True
+    assert del_res["unfiled_count"] == 2
+    st_after = build_dashboard_state(db_path=db_path)
+    items_by_sku = {i["sku"]: i for i in st_after["items"]}
+    assert "VG-SNES-01" in items_by_sku and items_by_sku["VG-SNES-01"]["folder_id"] is None
+    assert "FIT-KB-35" in items_by_sku and items_by_sku["FIT-KB-35"]["folder_id"] is None
+
+    # 6. Deleting starter folder + re-running init_db does NOT recreate starter folder
+    delete_folder("folder-musical-gear", db_path=db_path)
+    init_db(db_path=db_path)
+    assert all(f["id"] != "folder-musical-gear" for f in list_folders(db_path=db_path))
+
+
 
 
 

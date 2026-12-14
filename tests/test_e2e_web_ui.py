@@ -1032,4 +1032,89 @@ def test_e2e_delete_sku_remote_delist_checkbox_and_manual_reminder_banner(ui_pag
     expect(banner.locator("a.listing-link[href='https://www.facebook.com/marketplace/item/1914991896341895/']")).to_have_count(1)
 
 
+def test_e2e_inventory_folders_create_filter_move_and_safe_delete(ui_page: Page) -> None:
+    """Verify Inventory Folders strip: starter Musical Gear folder, creating Video Games & Fitness Equipment folders, creating & moving items, persistence across reload, and safe folder deletion."""
+    page = ui_page
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#panel-inventory")).to_be_visible()
+
+    # 1. Starter "Musical Gear" folder pill appears with all 4 demo items
+    strip = page.locator("#inv-folder-strip")
+    expect(strip).to_be_visible()
+    expect(strip.locator(".folder-pill-btn[data-folder='all']")).to_contain_text("All Items")
+    expect(strip.locator(".folder-pill-btn[data-folder='folder-musical-gear']")).to_contain_text("Musical Gear")
+    expect(strip.locator(".folder-pill-btn[data-folder='folder-musical-gear'] .folder-count-badge")).to_have_text("4")
+
+    # 2. Create "Video Games" folder using preset chip
+    page.locator("#btn-new-folder").click()
+    fdlg = page.locator("#folder-dialog")
+    expect(fdlg).to_be_visible()
+    fdlg.locator(".folder-preset-chip[data-preset-name='Video Games']").click()
+    expect(page.locator("#folder-name-input")).to_have_value("Video Games")
+    page.locator("#btn-folder-save").click()
+    expect(fdlg).not_to_be_visible()
+
+    # Active folder automatically switches to new empty "Video Games" folder
+    expect(page.locator("#inv-items-container")).to_contain_text("Video Games has no items yet")
+
+    # 3. Click Add Gear -> Folder dropdown auto-preselects "Video Games"
+    page.locator("#btn-open-new-item").click()
+    idlg = page.locator("#item-dialog")
+    expect(idlg).to_be_visible()
+    selected_folder_text = page.locator("#f-folder option:checked").inner_text()
+    assert selected_folder_text == "Video Games"
+
+    page.locator("#f-title input").fill("Chrono Trigger SNES")
+    page.locator("#f-sku input").fill("VG-CHRONO-95")
+    page.locator("#f-brand input").fill("Square")
+    page.locator("#f-model input").fill("SNES")
+    page.locator("#f-category").select_option("Video Games & Consoles")
+    page.locator("#f-price input").fill("220")
+    page.locator("#f-qty input").fill("1")
+    page.locator("#btn-item-save").click()
+    expect(idlg).not_to_be_visible()
+
+    # Video Games folder now shows 1 item and persists across reload!
+    expect(page.locator("#inv-items-container .item-card")).to_have_count(1)
+    expect(page.locator("#inv-items-container")).to_contain_text("Chrono Trigger SNES")
+    page.reload(wait_until="networkidle")
+    expect(page.locator("#inv-items-container .item-card")).to_have_count(1)
+    expect(page.locator("#inv-items-container")).to_contain_text("Chrono Trigger SNES")
+
+    # 4. Create "Fitness Equipment" folder, switch to All Items, and move Chrono Trigger via per-card dropdown
+    page.locator("#btn-new-folder").click()
+    expect(fdlg).to_be_visible()
+    page.locator("#folder-name-input").fill("Fitness Equipment")
+    page.locator("#btn-folder-save").click()
+    expect(fdlg).not_to_be_visible()
+
+    page.locator("#inv-folder-strip .folder-pill-btn[data-folder='all']").click()
+    expect(page.locator("#inv-items-container .item-card")).to_have_count(5)
+
+    vg_select = page.locator("select.item-folder-select[aria-label='Folder for VG-CHRONO-95']")
+    vg_select.select_option(label="Fitness Equipment")
+    expect(page.locator("#inv-folder-strip")).to_contain_text("Fitness Equipment")
+
+    # Filter to Fitness Equipment -> contains Chrono Trigger
+    fit_tab = page.locator("#inv-folder-strip .folder-pill-btn", has_text="Fitness Equipment")
+    fit_tab.click()
+    expect(page.locator("#inv-items-container .item-card")).to_have_count(1)
+    expect(page.locator("#inv-items-container")).to_contain_text("Chrono Trigger SNES")
+
+    # 5. Delete "Fitness Equipment" folder -> confirms item is NOT deleted and moves to Unfiled
+    page.locator("button.btn-delete-folder[aria-label='Delete folder Fitness Equipment']").click()
+    del_dlg = page.locator("#folder-delete-dialog")
+    expect(del_dlg).to_be_visible()
+    expect(del_dlg).to_contain_text("will NOT be deleted")
+    page.locator("#btn-folder-del-confirm").click()
+    expect(del_dlg).not_to_be_visible()
+
+    # Unfiled tab appears with count 1 and still holds Chrono Trigger SNES
+    unfiled_tab = page.locator("#inv-folder-strip .folder-pill-btn[data-folder='unfiled']")
+    expect(unfiled_tab).to_be_visible()
+    unfiled_tab.click()
+    expect(page.locator("#inv-items-container .item-card")).to_have_count(1)
+    expect(page.locator("#inv-items-container")).to_contain_text("Chrono Trigger SNES")
+
+
 

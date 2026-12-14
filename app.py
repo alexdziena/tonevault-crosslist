@@ -35,10 +35,15 @@ from db import (
 from inventory_ops import (
     bulk_update_items,
     commit_marketplace_import,
+    create_folder,
+    delete_folder,
     delete_inventory,
     export_marketplace_listings,
     export_sweetwater_gx_csv,
+    list_folders,
+    move_items_to_folder,
     preview_marketplace_import,
+    update_folder,
 )
 from live_sync import (
     activate_ebay_draft,
@@ -730,10 +735,18 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
         mp["disclosure"] = get_marketplace_fee_disclosure(mp["id"], db_path=db_path)
         mp["auth"] = get_auth_status_for_marketplace(mp["id"], db_path=db_path)
 
+    folders = list_folders(db_path=db_path)
+    folders_by_id = {f["id"]: f for f in folders}
     items = [row_to_dict(r) for r in conn.execute("SELECT * FROM items ORDER BY updated_at DESC").fetchall()]
     mp_by_id = {m["id"]: m for m in mps}
 
     for item in items:
+        fid = str(item.get("folder_id") or "").strip() or None
+        fobj = folders_by_id.get(fid) if fid else None
+        item["folder_id"] = fobj["id"] if fobj else None
+        item["folder_name"] = fobj["name"] if fobj else ""
+        item["folder_icon"] = fobj["icon"] if fobj else ""
+        item["folder_color"] = fobj["color"] if fobj else ""
         item["available_quantity"] = max(
             0, int(item["total_quantity"]) - int(item["reserved_quantity"]) - int(item["sold_quantity"])
         )
@@ -915,6 +928,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
         "cart_grace_period_seconds": CART_GRACE_PERIOD_SECONDS,
         "settings": get_app_settings(db_path=db_path),
         "marketplaces": mps,
+        "folders": folders,
         "items": items,
         "paxos": paxos,
         "sync_events": events,
@@ -925,7 +939,7 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Insert a new musical gear item and sync to any currently enabled marketplaces."""
+    """Insert a new inventory item and sync to any currently enabled marketplaces."""
     conn = get_connection(db_path)
     app_cfg = get_app_settings(db_path=db_path)
     now = time.time()
@@ -941,6 +955,13 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
     if total_qty < 1:
         raise ValueError("total_quantity must be >= 1.")
     image_urls = [str(u).strip() for u in (payload.get("image_urls") or []) if str(u).strip()][:10]
+    raw_folder_id = str(payload.get("folder_id") or "").strip()
+    folder_id: Optional[str] = None
+    if raw_folder_id:
+        frow = conn.execute("SELECT id FROM inventory_folders WHERE id = ?", (raw_folder_id,)).fetchone()
+        if not frow:
+            raise ValueError(f"Folder not found: {raw_folder_id}")
+        folder_id = raw_folder_id
 
     conn.execute(
         """
@@ -949,8 +970,8 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
             base_price, total_quantity, reserved_quantity, sold_quantity,
             attribute_revision, origin_zip, seller_name, seller_email, is_demo, image_urls_json,
-            created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?, ?, ?)
+            folder_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             item_id,
@@ -975,6 +996,7 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             payload.get("seller_email") or app_cfg["seller_email"],
             1 if payload.get("is_demo") else 0,
             json.dumps(image_urls),
+            folder_id,
             now,
             now,
         ),
@@ -1234,6 +1256,9 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/settings":
                 return self._send_json(HTTPStatus.OK, {"settings": get_app_settings()})
+
+            if path == "/api/folders":
+                return self._send_json(HTTPStatus.OK, {"folders": list_folders()})
 
             if path == "/api/settings/etsy-profiles":
                 return self._send_json(
@@ -1524,6 +1549,21 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 )
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
 
+            if path == "/api/folders":
+                folder = create_folder(
+                    name=body.get("name", ""),
+                    icon=body.get("icon", "folder"),
+                    color=body.get("color", "#0f766e"),
+                )
+                return self._send_json(HTTPStatus.CREATED, {"folder": folder, "state": build_dashboard_state()})
+
+            if path == "/api/inventory/move-folder":
+                res = move_items_to_folder(
+                    item_ids=body.get("item_ids", []),
+                    folder_id=body.get("folder_id"),
+                )
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+
             if path == "/api/inventory/delete":
                 res = delete_inventory(
                     scope=body["scope"],
@@ -1741,6 +1781,13 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if not self._enforce_access_gate(parsed.path):
             return
+        m_folder = re.fullmatch(r"/api/folders/([^/]+)", parsed.path)
+        if m_folder:
+            try:
+                res = delete_folder(m_folder.group(1))
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+            except ValueError as exc:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         m = re.fullmatch(r"/api/marketplaces/([^/]+)/auth", parsed.path)
         if not m:
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
@@ -1751,6 +1798,19 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if not self._enforce_access_gate(parsed.path):
             return
+        m_folder = re.fullmatch(r"/api/folders/([^/]+)", parsed.path)
+        if m_folder:
+            try:
+                body = self._read_json()
+                folder = update_folder(
+                    m_folder.group(1),
+                    name=body.get("name"),
+                    icon=body.get("icon"),
+                    color=body.get("color"),
+                )
+                return self._send_json(HTTPStatus.OK, {"folder": folder, "state": build_dashboard_state()})
+            except ValueError as exc:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         m = re.fullmatch(r"/api/items/([^/]+)", parsed.path)
         if not m:
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
@@ -1758,7 +1818,8 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json()
             item_id = m.group(1)
             updated = update_item_attributes(item_id, body, source="app")
-            live_sync = sync_item_live_channels(item_id)
+            has_non_folder = any(k != "folder_id" for k in body.keys())
+            live_sync = sync_item_live_channels(item_id) if has_non_folder else {"synced_count": 0, "error_count": 0, "synced": [], "errors": []}
             return self._send_json(
                 HTTPStatus.OK,
                 {"item": updated, "live_sync": live_sync, "state": build_dashboard_state()},

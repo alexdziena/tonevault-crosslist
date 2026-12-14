@@ -139,16 +139,35 @@
       <md-outlined-text-field label="Year" id="f-year"></md-outlined-text-field>
 
       <label class="native-select-wrap">
+        <span>Folder</span>
+        <select id="f-folder">
+          <option value="">Unfiled</option>
+        </select>
+      </label>
+
+      <label class="native-select-wrap">
         <span>Category</span>
         <select id="f-category">
-          <option>Electric Guitars</option>
-          <option>Acoustic Guitars</option>
-          <option>Basses</option>
-          <option>Amplifiers</option>
-          <option>Effects Pedals</option>
-          <option>Synths &amp; Keyboards</option>
-          <option>Pro Audio / Studio</option>
-          <option>Drums &amp; Percussion</option>
+          <optgroup label="Musical Gear">
+            <option>Electric Guitars</option>
+            <option>Acoustic Guitars</option>
+            <option>Basses</option>
+            <option>Amplifiers</option>
+            <option>Effects Pedals</option>
+            <option>Synths &amp; Keyboards</option>
+            <option>Pro Audio / Studio</option>
+            <option>Drums &amp; Percussion</option>
+          </optgroup>
+          <optgroup label="Other Categories">
+            <option>Video Games &amp; Consoles</option>
+            <option>Fitness &amp; Exercise Equipment</option>
+            <option>Electronics &amp; Tech</option>
+            <option>Home &amp; Kitchen</option>
+            <option>Sporting Goods</option>
+            <option>Collectibles &amp; Toys</option>
+            <option>Apparel &amp; Accessories</option>
+            <option>General / Other</option>
+          </optgroup>
         </select>
       </label>
 
@@ -385,6 +404,32 @@
       <md-filled-button id="btn-fb-sync-commit" disabled>
         <md-icon slot="icon">link</md-icon>
         Link Matched SKUs
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Create / Edit Inventory Folder Dialog -->
+  <md-dialog id="folder-dialog">
+    <div slot="headline" id="folder-dialog-title">Create Inventory Folder</div>
+    <div slot="content" id="folder-dialog-body" style="width:min(100%, 440px);"></div>
+    <div slot="actions">
+      <md-text-button id="btn-folder-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-folder-save">
+        <md-icon slot="icon">create_new_folder</md-icon>
+        <span id="btn-folder-save-label">Create Folder</span>
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Delete Inventory Folder Confirmation Dialog (Items Move Safely to Unfiled) -->
+  <md-dialog id="folder-delete-dialog">
+    <div slot="headline" style="color:var(--md-sys-color-error);font-weight:700;">Delete Folder?</div>
+    <div slot="content" id="folder-delete-body"></div>
+    <div slot="actions">
+      <md-text-button id="btn-folder-del-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-folder-del-confirm" class="danger-filled-btn">
+        <md-icon slot="icon">folder_delete</md-icon>
+        Delete Folder
       </md-filled-button>
     </div>
   </md-dialog>

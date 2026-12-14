@@ -22,6 +22,7 @@ from marketplace_auth import (
     get_auth_status_for_marketplace,
     parse_seller_export_text,
 )
+from live_sync import delist_item_remote_channels
 from marketplaces import build_marketplace_listing_url, sync_item_across_enabled_marketplaces, update_item_attributes
 from pricing import resolve_all_marketplace_prices
 from shipping_optimizer import compare_shipping_options, compute_boxed_dimensions
@@ -430,6 +431,7 @@ def delete_inventory(
     category: Optional[str] = None,
     confirm_acknowledged: bool = False,
     confirm_phrase: str = "",
+    delist_remote: bool = False,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Delete a specific SKU, multiple selected SKUs, a whole category, or ALL inventory."""
@@ -486,6 +488,29 @@ def delete_inventory(
     deleted_ids = [d["id"] for d in deleted_items]
     deleted_skus = [d["sku"] for d in deleted_items]
 
+    remote_ended: List[Dict[str, Any]] = []
+    remote_manual_reminders: List[Dict[str, Any]] = []
+    remote_errors: List[Dict[str, Any]] = []
+
+    if delist_remote:
+        for item in deleted_items:
+            item_listings = [
+                row_to_dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT iml.*, m.name AS marketplace_name
+                    FROM item_marketplace_listings iml
+                    LEFT JOIN marketplaces m ON m.id = iml.marketplace_id
+                    WHERE iml.item_id = ?
+                    """,
+                    (item["id"],),
+                ).fetchall()
+            ]
+            d_res = delist_item_remote_channels(item, item_listings, db_path=db_path)
+            remote_ended.extend(d_res.get("ended") or [])
+            remote_manual_reminders.extend(d_res.get("manual_reminders") or [])
+            remote_errors.extend(d_res.get("errors") or [])
+
     now = time.time()
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -507,7 +532,7 @@ def delete_inventory(
                 INSERT INTO paxos_log (ballot, operation, item_id, payload_json, quorum_votes, status, created_at)
                 VALUES (0, 'DELETE_INVENTORY', ?, ?, 3, 'committed', ?)
                 """,
-                (item["id"], json.dumps({"scope": scope, "sku": item["sku"]}), now),
+                (item["id"], json.dumps({"scope": scope, "sku": item["sku"], "delist_remote": bool(delist_remote)}), now),
             )
             conn.execute("DELETE FROM items WHERE id = ?", (item["id"],))
         conn.execute("COMMIT")
@@ -515,17 +540,34 @@ def delete_inventory(
         conn.execute("ROLLBACK")
         raise
 
+    remote_delist = {
+        "requested": bool(delist_remote),
+        "ended_count": len(remote_ended),
+        "manual_reminder_count": len(remote_manual_reminders),
+        "error_count": len(remote_errors),
+        "ended": remote_ended,
+        "manual_reminders": remote_manual_reminders,
+        "errors": remote_errors,
+    }
+
     log_sync_event(
         "inventory_deleted",
-        f"Deleted {len(deleted_skus)} item(s) [scope={scope}]: {', '.join(deleted_skus[:6])}"
+        f"Deleted {len(deleted_skus)} item(s) [scope={scope}, delist_remote={bool(delist_remote)}]: {', '.join(deleted_skus[:6])}"
         + ("..." if len(deleted_skus) > 6 else ""),
-        details={"scope": scope, "category": category, "deleted_skus": deleted_skus, "deleted_ids": deleted_ids},
+        details={
+            "scope": scope,
+            "category": category,
+            "deleted_skus": deleted_skus,
+            "deleted_ids": deleted_ids,
+            "remote_delist": remote_delist,
+        },
         db_path=db_path,
     )
     return {
         "scope": scope,
         "deleted_count": len(deleted_skus),
         "deleted_skus": deleted_skus,
+        "remote_delist": remote_delist,
     }
 
 

@@ -1532,6 +1532,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     category=body.get("category"),
                     confirm_acknowledged=bool(body.get("confirm_acknowledged", False)),
                     confirm_phrase=str(body.get("confirm_phrase") or ""),
+                    delist_remote=bool(body.get("delist_remote", False)),
                 )
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
 

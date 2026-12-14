@@ -946,6 +946,85 @@ def test_facebook_personal_helper_endpoints(live_server_url: str, api_client: re
     assert ch_synced["listing_url"] == "https://www.facebook.com/marketplace/item/554433221100/"
 
 
+def test_api_inventory_delete_remote_delist_and_manual_reminders(
+    live_server_url: str, api_client: requests.Session, isolated_env
+) -> None:
+    """Verify POST /api/inventory/delete supports delist_remote=True, ends connected channels, and surfaces FB Personal reminders."""
+    import time
+    from unittest.mock import patch
+
+    from db import get_connection
+    from tests.test_unit_core import MockHttpResponse
+
+    db_path, _ = isolated_env
+    for mp in ("reverb", "etsy", "facebook_personal"):
+        api_client.post(
+            f"{live_server_url}/api/marketplaces/{mp}/toggle",
+            json={"enabled": True, "accepted_fee_disclosure": True},
+        )
+
+    conn = get_connection(db_path)
+    now = time.time()
+    conn.execute(
+        "INSERT OR REPLACE INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('reverb', 'token', 'rev-tok', 'RevShop', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO marketplace_credentials (marketplace_id, auth_mode, api_key, access_token, shop_or_user_id, account_label, verified_at) VALUES ('etsy', 'oauth', 'k:s', 'etsy-tok', '65588940', 'EtsyShop', ?)",
+        (now,),
+    )
+    conn.commit()
+
+    created = api_client.post(
+        f"{live_server_url}/api/items",
+        json={
+            "sku": "REV-API-DEL1",
+            "title": "Korg Minilogue XD",
+            "brand": "Korg",
+            "model": "Minilogue XD",
+            "category": "Synths & Keyboards",
+            "base_price": 450.0,
+            "total_quantity": 1,
+        },
+    ).json()["item"]
+
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '81001122', status = 'active', listing_url = 'https://reverb.com/item/81001122' WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (created["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '5566778899', status = 'active', listing_url = 'https://www.etsy.com/listing/5566778899' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (created["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '334455667788', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/334455667788/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
+        (created["id"],),
+    )
+    conn.commit()
+
+    def fake_http(req, timeout=15.0, **kwargs):
+        if req.get_method() == "PUT" and req.full_url.endswith("/api/my/listings/81001122/state/end"):
+            return MockHttpResponse(200, {"message": "Ended"})
+        if req.get_method() == "PATCH" and req.full_url.endswith("/v3/application/shops/65588940/listings/5566778899"):
+            return MockHttpResponse(200, {"listing_id": 5566778899, "state": "inactive"})
+        raise AssertionError(f"Unexpected HTTP call: {req.get_method()} {req.full_url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_http):
+        resp = api_client.post(
+            f"{live_server_url}/api/inventory/delete",
+            json={"scope": "sku", "sku": "REV-API-DEL1", "delist_remote": True},
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["deleted_count"] == 1
+    assert body["remote_delist"]["requested"] is True
+    assert body["remote_delist"]["ended_count"] == 2
+    assert body["remote_delist"]["error_count"] == 0
+    assert body["remote_delist"]["manual_reminder_count"] == 1
+    assert body["remote_delist"]["manual_reminders"][0]["listing_url"] == "https://www.facebook.com/marketplace/item/334455667788/"
+    assert all(i["sku"] != "REV-API-DEL1" for i in body["state"]["items"])
+
+
 
 
 

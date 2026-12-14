@@ -585,6 +585,21 @@ async function openFeeDisclosureDialog(mpId, samplePrice = 500, sampleShipping =
   document.getElementById('fee-disclosure-dialog').show();
 }
 
+function setBtnBusy(btn, busy, busyText) {
+  if (!btn) return;
+  if (busy) {
+    if (btn.dataset.origHtml === undefined) btn.dataset.origHtml = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = `<span class="btn-inline-content"><span class="btn-spinner" aria-hidden="true"></span><span>${esc(busyText)}</span></span>`;
+  } else {
+    btn.disabled = false;
+    if (btn.dataset.origHtml !== undefined) {
+      btn.innerHTML = btn.dataset.origHtml;
+      delete btn.dataset.origHtml;
+    }
+  }
+}
+
 function renderInventory() {
   const allItems = state.data.items;
   const mps = state.data.marketplaces;
@@ -608,21 +623,6 @@ function renderInventory() {
   const isPrimaryChannel = (ch) => {
     const mpObj = mpById[ch.marketplace_id];
     return Boolean(ch.is_live_remote || mpObj?.auth?.authenticated || ch.marketplace_id === 'facebook_personal');
-  };
-
-  const setBtnBusy = (btn, busy, busyText) => {
-    if (!btn) return;
-    if (busy) {
-      if (btn.dataset.origHtml === undefined) btn.dataset.origHtml = btn.innerHTML;
-      btn.disabled = true;
-      btn.innerHTML = `<span class="btn-inline-content"><span class="btn-spinner" aria-hidden="true"></span><span>${esc(busyText)}</span></span>`;
-    } else {
-      btn.disabled = false;
-      if (btn.dataset.origHtml !== undefined) {
-        btn.innerHTML = btn.dataset.origHtml;
-        delete btn.dataset.origHtml;
-      }
-    }
   };
 
   const buildItemsHtml = (items) => {
@@ -929,9 +929,9 @@ function renderInventory() {
              ? `<ul class="inv-action-banner-list">${state.inventoryBanner.entries
                  .map(
                    (e) =>
-                     `<li>${e.ok ? '&#10003;' : '&#10007;'} ${esc(e.text)}${
+                     `<li>${e.warn ? '&#9888;' : e.ok ? '&#10003;' : '&#10007;'} ${esc(e.text)}${
                        e.url
-                         ? ` &mdash; <a href="${esc(e.url)}" target="_blank" rel="noopener" class="listing-link">Open Live Listing &nearr;</a>`
+                         ? ` &mdash; <a href="${esc(e.url)}" target="_blank" rel="noopener" class="listing-link">${esc(e.linkLabel || 'Open Live Listing')} &nearr;</a>`
                          : ''
                      }</li>`
                  )
@@ -3495,15 +3495,116 @@ document.getElementById('btn-import-commit').addEventListener('click', async () 
   }
 });
 
+const REMOTE_API_DELIST_CHANNELS = new Set(['reverb', 'ebay', 'etsy', 'depop', 'facebook']);
+
+function collectRemoteDelistPreview(items) {
+  const apiChannelNames = new Set();
+  const manualItems = [];
+  let hasNonDemo = false;
+  (items || []).forEach((item) => {
+    if (!item || item.is_demo) return;
+    hasNonDemo = true;
+    (item.channels || []).forEach((ch) => {
+      if (!ch || !ch.is_live_remote) return;
+      if (REMOTE_API_DELIST_CHANNELS.has(ch.marketplace_id)) {
+        if (!['local_draft', 'ended', 'sold', 'deleted'].includes(ch.status)) {
+          apiChannelNames.add(ch.marketplace_name || ch.marketplace_id);
+        }
+      } else if (ch.status === 'active' && ch.listing_url) {
+        manualItems.push({
+          sku: item.sku,
+          marketplace_name: ch.marketplace_name || ch.marketplace_id,
+          listing_url: ch.listing_url,
+        });
+      }
+    });
+  });
+  return {
+    hasNonDemo,
+    apiChannelNames: [...apiChannelNames],
+    manualItems,
+  };
+}
+
+function applyDeleteInventoryResult(res, defaultMsg) {
+  const rd = res?.remote_delist || {};
+  const ended = rd.ended || [];
+  const reminders = rd.manual_reminders || [];
+  const errors = rd.errors || [];
+
+  if (ended.length || reminders.length || errors.length) {
+    const entries = [
+      ...ended.map((e) => ({
+        ok: true,
+        text: `${e.sku} on ${e.marketplace_name || e.marketplace_id}: ${
+          e.already_ended ? 'already ended/removed remotely' : `ended remotely (${e.action || 'ended'})`
+        } [ID ${e.external_listing_id}]`,
+      })),
+      ...reminders.map((m) => ({
+        ok: true,
+        warn: true,
+        text: `${m.sku} on ${m.marketplace_name || m.marketplace_id}: no public delete API — remove manually`,
+        url: m.listing_url || '',
+        linkLabel: 'Open Listing to Delete',
+      })),
+      ...errors.map((err) => ({
+        ok: false,
+        text: `${err.sku} on ${err.marketplace_name || err.marketplace_id}: remote delist failed (${formatApiError(err.error)})`,
+        url: err.listing_url || '',
+        linkLabel: 'Open Listing',
+      })),
+    ];
+    const parts = [`Deleted ${res.deleted_count} SKU(s)`];
+    if (ended.length) parts.push(`${ended.length} remote listing(s) ended`);
+    if (reminders.length) parts.push(`${reminders.length} manual delete reminder(s)`);
+    if (errors.length) parts.push(`${errors.length} remote error(s)`);
+    state.inventoryBanner = {
+      kind: errors.length > 0 ? 'err' : 'ok',
+      title: parts.join(' • '),
+      entries,
+    };
+    return {
+      snackbarText: parts.join(' • '),
+      isError: errors.length > 0,
+    };
+  }
+  return { snackbarText: defaultMsg, isError: false };
+}
+
 function openSkuDeleteDialog(sku) {
   const item = state.data.items.find((i) => i.sku === sku);
   if (!item) return;
   state.pendingDeleteSku = sku;
+  const preview = collectRemoteDelistPreview([item]);
+  const apiListText = preview.apiChannelNames.length
+    ? `Connected API listings to end/withdraw: <strong>${esc(preview.apiChannelNames.join(', '))}</strong>.`
+    : 'Will also end/withdraw any live or draft listings on connected API channels (Reverb, eBay, Etsy, Depop).';
+  const manualHint = preview.manualItems.length
+    ? `<div style="margin-top:8px;font-size:12px;color:#b45309;">
+         <strong>Manual channel reminder:</strong> ${esc(preview.manualItems.map((m) => m.marketplace_name).join(', '))} has no public delete API — after deleting, we&rsquo;ll show you a direct link to remove it manually.
+       </div>`
+    : '';
+  const remoteSection = item.is_demo
+    ? `<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--md-sys-color-surface-container-low);font-size:12px;color:var(--md-sys-color-on-surface-variant);">
+         <strong>Demo item safety gate:</strong> Demo SKUs are local-only and never send requests to live marketplaces.
+       </div>`
+    : `<div style="margin-top:12px;padding:10px 12px;border-radius:10px;border:1px solid var(--md-sys-color-outline-variant);background:var(--md-sys-color-surface-container-low);">
+         <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;font-size:13px;font-weight:600;color:var(--md-sys-color-on-surface);">
+           <input type="checkbox" id="sku-delist-remote-cb" checked style="margin-top:2px;width:16px;height:16px;accent-color:var(--md-sys-color-error);" />
+           <span>Also end / delist live &amp; draft listings on connected marketplaces</span>
+         </label>
+         <div style="margin-top:6px;margin-left:26px;font-size:12px;color:var(--md-sys-color-on-surface-variant);">
+           ${apiListText}
+           ${manualHint}
+         </div>
+       </div>`;
+
   document.getElementById('sku-delete-body').innerHTML = `
     <p>Permanently delete <strong>${esc(item.title)}</strong> (<span class="mono">${esc(item.sku)}</span>)?</p>
     <p style="font-size:13px;color:var(--md-sys-color-on-surface-variant);">
-      This will remove its marketplace listings and any active cart holds. Existing order receipts remain preserved.
+      This removes the SKU from ToneVault along with any active cart holds. Existing order receipts remain preserved.
     </p>
+    ${remoteSection}
   `;
   document.getElementById('sku-delete-dialog').show();
 }
@@ -3511,17 +3612,23 @@ function openSkuDeleteDialog(sku) {
 document.getElementById('btn-sku-del-confirm').addEventListener('click', async () => {
   const sku = state.pendingDeleteSku;
   if (!sku) return;
+  const confirmBtn = document.getElementById('btn-sku-del-confirm');
+  const delistRemote = !!document.getElementById('sku-delist-remote-cb')?.checked;
+  setBtnBusy(confirmBtn, true, delistRemote ? 'Delisting & Deleting...' : 'Deleting...');
   try {
     const res = await api('/api/inventory/delete', {
       method: 'POST',
-      body: JSON.stringify({ scope: 'sku', sku }),
+      body: JSON.stringify({ scope: 'sku', sku, delist_remote: delistRemote }),
     });
     document.getElementById('sku-delete-dialog').close();
     state.data = res.state;
+    const summary = applyDeleteInventoryResult(res, `Deleted SKU ${sku}.`);
     renderAll();
-    showSnackbar(`Deleted SKU ${sku}.`);
+    showSnackbar(summary.snackbarText, summary.isError, summary.isError ? 0 : 7000);
   } catch (err) {
     showSnackbar(err.message, true);
+  } finally {
+    setBtnBusy(confirmBtn, false);
   }
 });
 
@@ -3547,6 +3654,25 @@ function openIntenseDeleteDialog(scope, category, skus = null) {
       ? `PERMANENTLY WIPE ${affected.length} SELECTED SKUS`
       : 'PERMANENTLY WIPE ALL INVENTORY';
 
+  const preview = collectRemoteDelistPreview(affected);
+  const intenseRemoteHtml = preview.hasNonDemo
+    ? `<div style="margin-top:12px;padding:10px 12px;border-radius:10px;border:1px solid #fecaca;background:#fff5f5;">
+         <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;font-size:13px;font-weight:700;color:#7f1d1d;">
+           <input type="checkbox" id="intense-delist-remote-cb" checked style="margin-top:2px;width:16px;height:16px;accent-color:#b91c1c;" />
+           <span>Also end / delist live &amp; draft listings on connected marketplaces (${esc(
+             preview.apiChannelNames.length ? preview.apiChannelNames.join(', ') : 'Reverb, eBay, Etsy, Depop'
+           )})</span>
+         </label>
+         ${
+           preview.manualItems.length
+             ? `<div style="margin-top:6px;margin-left:26px;font-size:12px;color:#92400e;">
+                  Plus ${preview.manualItems.length} manual channel listing(s) (e.g. Facebook Marketplace Personal) will appear as clickable reminder links after deletion.
+                </div>`
+             : ''
+         }
+       </div>`
+    : '';
+
   document.getElementById('intense-delete-body').innerHTML = `
     <div class="intense-danger-banner">
       WARNING: IRREVERSIBLE DESTRUCTIVE OPERATION &mdash; ${affected.length} ITEM(S) WILL BE PERMANENTLY ERASED
@@ -3567,6 +3693,8 @@ function openIntenseDeleteDialog(scope, category, skus = null) {
         Affected SKUs: ${affected.map((i) => esc(i.sku)).join(', ') || 'None'}
       </div>
     </div>
+
+    ${intenseRemoteHtml}
 
     <div class="intense-confirm-step">
       <div class="intense-red-lettering" style="font-size:12px;margin-bottom:8px;">
@@ -3627,6 +3755,12 @@ document.getElementById('btn-intense-del-confirm').addEventListener('click', asy
   if (!spec) return;
   const acked = document.getElementById('intense-ack-checkbox').checked;
   const phrase = document.getElementById('intense-phrase-input').value;
+  const delistRemote = !!document.getElementById('intense-delist-remote-cb')?.checked;
+  const confirmBtn = document.getElementById('btn-intense-del-confirm');
+  const btnLabel = document.getElementById('intense-del-btn-label');
+  const prevLabel = btnLabel ? btnLabel.textContent : '';
+  confirmBtn.disabled = true;
+  if (btnLabel) btnLabel.textContent = delistRemote ? 'DELISTING & DELETING...' : 'DELETING...';
   try {
     const res = await api('/api/inventory/delete', {
       method: 'POST',
@@ -3636,14 +3770,19 @@ document.getElementById('btn-intense-del-confirm').addEventListener('click', asy
         skus: spec.skus,
         confirm_acknowledged: acked,
         confirm_phrase: phrase,
+        delist_remote: delistRemote,
       }),
     });
     document.getElementById('intense-delete-dialog').close();
     state.data = res.state;
+    const summary = applyDeleteInventoryResult(res, `Permanently deleted ${res.deleted_count} item(s).`);
     renderAll();
-    showSnackbar(`Permanently deleted ${res.deleted_count} item(s).`);
+    showSnackbar(summary.snackbarText, summary.isError, summary.isError ? 0 : 7000);
   } catch (err) {
     showSnackbar(err.message, true);
+    confirmBtn.disabled = false;
+  } finally {
+    if (btnLabel) btnLabel.textContent = prevLabel;
   }
 });
 

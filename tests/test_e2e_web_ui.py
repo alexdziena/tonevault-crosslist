@@ -939,4 +939,97 @@ def test_e2e_chrome_extension_fb_scanner_and_bulk_sync_modal(ui_page: Page, isol
     assert it1["id"] and it2["id"]
 
 
+def test_e2e_delete_sku_remote_delist_checkbox_and_manual_reminder_banner(ui_page: Page, isolated_env) -> None:
+    """Verify single-SKU delete modal defaults remote delist checked for real items, sends remote end calls, and renders FB Personal manual delete link in #inventory-action-banner."""
+    import time
+    from unittest.mock import patch
+
+    from app import create_item_record
+    from db import get_connection
+    from marketplaces import toggle_marketplace
+    from tests.test_unit_core import MockHttpResponse
+
+    db_path, _ = isolated_env
+    for mp in ("reverb", "etsy", "facebook_personal"):
+        toggle_marketplace(mp, enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    conn = get_connection(db_path)
+    now = time.time()
+    conn.execute(
+        "INSERT OR REPLACE INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('reverb', 'token', 'rev-tok', 'RevShop', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO marketplace_credentials (marketplace_id, auth_mode, api_key, access_token, shop_or_user_id, account_label, verified_at) VALUES ('etsy', 'oauth', 'k:s', 'etsy-tok', '65588940', 'EtsyShop', ?)",
+        (now,),
+    )
+    it = create_item_record(
+        {
+            "sku": "REV-E2E-DEL1",
+            "title": "Roland Juno-60 Synthesizer",
+            "brand": "Roland",
+            "model": "Juno-60",
+            "category": "Synths & Keyboards",
+            "base_price": 2400.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '77112233', status = 'active', listing_url = 'https://reverb.com/item/77112233' WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (it["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '4455667788', status = 'active', listing_url = 'https://www.etsy.com/listing/4455667788' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (it["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '1914991896341895', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/1914991896341895/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
+        (it["id"],),
+    )
+    conn.commit()
+
+    page = ui_page
+    page.reload(wait_until="networkidle")
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#panel-inventory")).to_be_visible()
+
+    # 1. Demo SKU delete dialog shows demo safety gate and NO remote delist checkbox
+    page.locator(".btn-delete-sku[data-sku='GTR-FEND-1998-SB']").click()
+    dlg = page.locator("#sku-delete-dialog")
+    expect(dlg).to_be_visible()
+    expect(dlg).to_contain_text("Demo item safety gate")
+    expect(page.locator("#sku-delist-remote-cb")).to_have_count(0)
+    page.locator("#btn-sku-del-cancel").click()
+    expect(dlg).not_to_be_visible()
+
+    # 2. Real SKU delete dialog defaults #sku-delist-remote-cb checked and shows connected channels + FB Personal hint
+    page.locator(".btn-delete-sku[data-sku='REV-E2E-DEL1']").click()
+    expect(dlg).to_be_visible()
+    cb = page.locator("#sku-delist-remote-cb")
+    expect(cb).to_be_checked()
+    expect(dlg).to_contain_text("Reverb")
+    expect(dlg).to_contain_text("Etsy")
+    expect(dlg).to_contain_text("Manual channel reminder")
+
+    def fake_delist(req, timeout=15.0, **kwargs):
+        if req.get_method() == "PUT" and req.full_url.endswith("/api/my/listings/77112233/state/end"):
+            return MockHttpResponse(200, {"message": "Ended"})
+        if req.get_method() == "PATCH" and req.full_url.endswith("/v3/application/shops/65588940/listings/4455667788"):
+            return MockHttpResponse(200, {"listing_id": 4455667788, "state": "inactive"})
+        raise AssertionError(f"Unexpected HTTP call: {req.get_method()} {req.full_url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_delist):
+        page.locator("#btn-sku-del-confirm").click()
+        expect(dlg).not_to_be_visible()
+
+    # 3. Item removed and #inventory-action-banner reports remote ends + clickable FB Marketplace delete link
+    expect(page.locator(".btn-delete-sku[data-sku='REV-E2E-DEL1']")).to_have_count(0)
+    banner = page.locator("#inventory-action-banner")
+    expect(banner).to_be_visible()
+    expect(banner).to_contain_text("2 remote listing(s) ended")
+    expect(banner).to_contain_text("1 manual delete reminder(s)")
+    expect(banner.locator("a.listing-link[href='https://www.facebook.com/marketplace/item/1914991896341895/']")).to_have_count(1)
+
+
 

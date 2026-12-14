@@ -482,7 +482,7 @@ def test_live_order_polling_awaiting_payment_and_outbound_put_sync(isolated_env,
         url = req.full_url
         method = req.get_method()
         body_str = req.data.decode("utf-8") if req.data else ""
-        if method in ("PUT", "POST") and ("/listings/" in url or ("/ws/api.dll" in url and "GetOrders" not in body_str)):
+        if method in ("PUT", "PATCH", "POST") and ("/listings/" in url or ("/ws/api.dll" in url and "GetOrders" not in body_str)):
             outbound_calls.append((method, url, body_str))
             return MockHttpResponse(200, {"ok": True})
         if "/my/orders/selling/all" in url:
@@ -537,7 +537,7 @@ def test_live_order_polling_awaiting_payment_and_outbound_put_sync(isolated_env,
 
         put_urls = [u for _, u, _ in outbound_calls]
         assert any("api.reverb.com/api/listings/105273711" in u for u in put_urls)
-        assert any("openapi.etsy.com/v3/application/shops/555/listings/777888999" in u for u in put_urls)
+        assert any(m == "PATCH" and "openapi.etsy.com/v3/application/shops/555/listings/777888999" in u for m, u, _ in outbound_calls)
         rev_call_body = next(b for _, u, b in outbound_calls if "105273711" in u)
         assert '"inventory": 0' in rev_call_body
 
@@ -2689,6 +2689,151 @@ def test_bulk_sync_facebook_personal_listings_and_extension_v11(isolated_env) ->
     rerun = bulk_sync_facebook_personal_listings(scanned_batch, dry_run=False, db_path=db_path)
     assert rerun["linked_count"] == 0
     assert rerun["already_linked_count"] == 2
+
+
+def test_delete_inventory_remote_delist_all_channels_demo_gate_and_manual_reminders(isolated_env) -> None:
+    """Verify delete_inventory(delist_remote=True) ends live/draft API listings, tolerates 404, flags FB Personal manual reminders, and strictly blocks demo items."""
+    import io
+    import urllib.error
+
+    from app import create_item_record
+    from inventory_ops import delete_inventory
+    from marketplaces import toggle_marketplace
+
+    db_path, _ = isolated_env
+    for mp in ("reverb", "ebay", "etsy", "facebook_personal"):
+        toggle_marketplace(mp, enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    conn = get_connection(db_path)
+    now = time.time()
+    conn.execute(
+        "INSERT OR REPLACE INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('reverb', 'token', 'rev-tok', 'RevShop', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('ebay', 'oauth', 'ebay-tok', 'eBayShop', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO marketplace_credentials (marketplace_id, auth_mode, api_key, access_token, shop_or_user_id, account_label, verified_at) VALUES ('etsy', 'oauth', 'k:s', 'etsy-tok', '65588940', 'EtsyShop', ?)",
+        (now,),
+    )
+
+    real_item = create_item_record(
+        {
+            "sku": "REV-DEL-01",
+            "title": "Yamaha CS2X Synth",
+            "brand": "Yamaha",
+            "model": "CS2X",
+            "category": "Synths & Keyboards",
+            "base_price": 235.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    draft_item = create_item_record(
+        {
+            "sku": "REV-DEL-02",
+            "title": "Gemini BPM 500 Mixer",
+            "brand": "Gemini",
+            "model": "BPM 500",
+            "category": "Pro Audio / Studio",
+            "base_price": 75.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+
+    # Wire live external listing IDs for real_item across Reverb, eBay, Etsy, and FB Personal
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '76111042', status = 'active', listing_url = 'https://reverb.com/item/76111042' WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (real_item["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '900169119977', status = 'active', listing_url = 'https://www.ebay.com/itm/900169119977' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (real_item["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '4637463749', status = 'active', listing_url = 'https://www.etsy.com/listing/4637463749' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (real_item["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '1914991896341895', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/1914991896341895/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
+        (real_item["id"],),
+    )
+
+    # Wire draft_item with Etsy draft + Reverb already-ended 404
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '4637462468', status = 'draft', listing_url = 'https://www.etsy.com/listing/4637462468' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (draft_item["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '76075167', status = 'active', listing_url = 'https://reverb.com/item/76075167' WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (draft_item["id"],),
+    )
+    # Give demo item a real-looking Reverb ID to prove demo safety gate still blocks outbound HTTP
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '99988877', status = 'active', listing_url = 'https://reverb.com/item/99988877' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'reverb'",
+    )
+    conn.commit()
+
+    calls = []
+
+    def fake_delist_http(req, timeout=15.0, **kwargs):
+        method = req.get_method()
+        url = req.full_url
+        body = req.data.decode("utf-8") if req.data else ""
+        calls.append((method, url, body))
+        if method == "PUT" and url.endswith("/api/my/listings/76111042/state/end"):
+            return MockHttpResponse(200, {"message": "Listing ended"})
+        if method == "PUT" and url.endswith("/api/my/listings/76075167/state/end"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b'{"message":"Not Found"}'))
+        if method == "GET" and "/sell/inventory/v1/offer?sku=REV-DEL-01" in url:
+            return MockHttpResponse(200, {"offers": [{"offerId": "412026437011", "status": "PUBLISHED"}]})
+        if method == "POST" and url.endswith("/sell/inventory/v1/offer/412026437011/withdraw"):
+            return MockHttpResponse(200, {"listingId": "900169119977"})
+        if method == "DELETE" and url.endswith("/sell/inventory/v1/inventory_item/REV-DEL-01"):
+            return MockHttpResponse(204, "")
+        if method == "PATCH" and url.endswith("/v3/application/shops/65588940/listings/4637463749"):
+            return MockHttpResponse(200, {"listing_id": 4637463749, "state": "inactive"})
+        if method == "DELETE" and url.endswith("/v3/application/listings/4637462468"):
+            return MockHttpResponse(204, "")
+        raise AssertionError(f"Unexpected HTTP call during delist: {method} {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_delist_http):
+        # 1. Deleting demo item with delist_remote=True makes ZERO outbound HTTP calls
+        demo_res = delete_inventory(scope="sku", sku="GTR-FEND-1998-SB", delist_remote=True, db_path=db_path)
+        assert demo_res["deleted_count"] == 1
+        assert demo_res["remote_delist"]["ended_count"] == 0
+        assert calls == []
+
+        # 2. Deleting real_item ends Reverb, withdraws + deletes eBay, deactivates Etsy via PATCH, and returns FB Personal reminder
+        res1 = delete_inventory(scope="sku", sku="REV-DEL-01", delist_remote=True, db_path=db_path)
+        assert res1["deleted_count"] == 1
+        rd1 = res1["remote_delist"]
+        assert rd1["requested"] is True
+        assert rd1["error_count"] == 0
+        assert rd1["ended_count"] == 3
+        ended_mps = {e["marketplace_id"] for e in rd1["ended"]}
+        assert ended_mps == {"reverb", "ebay", "etsy"}
+        assert rd1["manual_reminder_count"] == 1
+        assert rd1["manual_reminders"][0]["marketplace_id"] == "facebook_personal"
+        assert rd1["manual_reminders"][0]["listing_url"] == "https://www.facebook.com/marketplace/item/1914991896341895/"
+
+        # Verify exact HTTP verbs & payloads sent
+        assert any(m == "PUT" and u.endswith("/76111042/state/end") and '"not_sold"' in b for m, u, b in calls)
+        assert any(m == "POST" and u.endswith("/offer/412026437011/withdraw") for m, u, _ in calls)
+        assert any(m == "DELETE" and u.endswith("/inventory_item/REV-DEL-01") for m, u, _ in calls)
+        assert any(m == "PATCH" and u.endswith("/shops/65588940/listings/4637463749") and '"inactive"' in b for m, u, b in calls)
+
+        # 3. Deleting draft_item deletes Etsy draft via DELETE and treats Reverb 404 cleanly as already_ended
+        res2 = delete_inventory(scope="sku", sku="REV-DEL-02", delist_remote=True, db_path=db_path)
+        rd2 = res2["remote_delist"]
+        assert rd2["error_count"] == 0
+        assert rd2["ended_count"] == 2
+        by_mp2 = {e["marketplace_id"]: e for e in rd2["ended"]}
+        assert by_mp2["etsy"]["action"] == "deleted_draft"
+        assert by_mp2["reverb"]["already_ended"] is True
 
 
 

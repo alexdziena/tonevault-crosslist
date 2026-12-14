@@ -361,7 +361,7 @@ def push_live_quantity_to_marketplace(
                     raise MarketplaceAuthError("Etsy Shop ID required to deactivate listing.")
                 status, _ = _http_request(
                     f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings/{lid}",
-                    method="PUT",
+                    method="PATCH",
                     headers=headers,
                     body=json.dumps({"state": "inactive"}).encode("utf-8"),
                 )
@@ -444,6 +444,367 @@ def push_live_quantity_to_marketplace(
         return {"pushed": False, "error": str(exc)}
 
     return {"pushed": False, "reason": "unsupported"}
+
+
+def _is_already_ended_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return any(
+        needle in msg
+        for needle in (
+            "http 404",
+            "not found",
+            "already ended",
+            "has already ended",
+            "does not exist",
+            "cannot be found",
+            "25702",  # eBay offer already withdrawn/ended
+        )
+    )
+
+
+def delist_live_marketplace_listing(
+    marketplace_id: str,
+    external_listing_id: str,
+    sku: str,
+    listing_status: str = "active",
+    item_id: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """End/withdraw/delete a remote marketplace listing when a non-demo SKU is deleted in ToneVault."""
+    if is_demo_item(
+        item_id=item_id,
+        marketplace_id=marketplace_id,
+        external_listing_id=external_listing_id,
+        sku=sku,
+        db_path=db_path,
+    ):
+        log_sync_event(
+            "demo_item_push_blocked",
+            f"Blocked live {marketplace_id} delist for demo item (sku={sku or 'n/a'}).",
+            item_id=item_id,
+            marketplace_id=marketplace_id,
+            details={"reason": "is_demo", "action": "delist"},
+            db_path=db_path,
+        )
+        return {"delisted": False, "reason": "demo_item_blocked"}
+
+    if marketplace_id not in ("reverb", "ebay", "etsy", "depop", "facebook"):
+        return {"delisted": False, "reason": "no_public_write_api"}
+
+    if _is_synthetic_local_id(external_listing_id, marketplace_id=marketplace_id):
+        return {"delisted": False, "reason": "synthetic_local_listing_id"}
+
+    cred = _get_live_cred(marketplace_id, db_path=db_path)
+    if not cred:
+        return {"delisted": False, "reason": "not_authenticated"}
+
+    use_sandbox = bool(cred.get("use_sandbox"))
+    st_lower = str(listing_status or "active").strip().lower()
+
+    try:
+        if marketplace_id == "reverb":
+            base = "https://sandbox.reverb.com/api" if use_sandbox else "https://api.reverb.com/api"
+            headers = {
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Accept-Version": "3.0",
+                "Content-Type": "application/hal+json",
+                "Accept": "application/hal+json",
+            }
+            lid = urllib.parse.quote(str(external_listing_id))
+            if st_lower == "draft":
+                status, _ = _http_request(f"{base}/listings/{lid}", method="DELETE", headers=headers)
+                action = "deleted_draft"
+            else:
+                status, _ = _http_request(
+                    f"{base}/my/listings/{lid}/state/end",
+                    method="PUT",
+                    headers=headers,
+                    body=json.dumps({"reason": "not_sold"}).encode("utf-8"),
+                )
+                action = "ended"
+            log_sync_event(
+                "remote_delist_ok",
+                f"Reverb listing {external_listing_id} ({sku}) {action} (HTTP {status})",
+                item_id=item_id,
+                marketplace_id="reverb",
+                details={"external_listing_id": external_listing_id, "action": action, "http_status": status},
+                db_path=db_path,
+            )
+            return {"delisted": True, "action": action, "http_status": status, "external_listing_id": external_listing_id}
+
+        if marketplace_id == "ebay":
+            base = "https://api.sandbox.ebay.com" if use_sandbox else "https://api.ebay.com"
+            eb_headers = {
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Content-Language": "en-US",
+            }
+            handled_via_inventory = False
+            action = "ended"
+            http_status = 200
+            last_offer_exc: Optional[Exception] = None
+            if sku:
+                sku_q = urllib.parse.quote(str(sku))
+                try:
+                    _, raw_offers = _http_request(
+                        f"{base}/sell/inventory/v1/offer?sku={sku_q}",
+                        headers=eb_headers,
+                    )
+                    offers = (json.loads(raw_offers) or {}).get("offers") or []
+                    for off in offers:
+                        oid = str(off.get("offerId") or "").strip()
+                        if not oid:
+                            continue
+                        if str(off.get("status") or "").upper() == "PUBLISHED":
+                            http_status, _ = _http_request(
+                                f"{base}/sell/inventory/v1/offer/{urllib.parse.quote(oid)}/withdraw",
+                                method="POST",
+                                headers=eb_headers,
+                                body=b"{}",
+                            )
+                            action = "withdrawn_offer"
+                        else:
+                            http_status, _ = _http_request(
+                                f"{base}/sell/inventory/v1/offer/{urllib.parse.quote(oid)}",
+                                method="DELETE",
+                                headers=eb_headers,
+                            )
+                            action = "deleted_offer"
+                        handled_via_inventory = True
+                except MarketplaceAuthError as offer_exc:
+                    if not _is_already_ended_error(offer_exc):
+                        last_offer_exc = offer_exc
+
+                # Also delete Sell Inventory Item SKU if it exists (handles both ended offers & unpublished SKU drafts)
+                if handled_via_inventory or not _is_published_ebay_item_id(external_listing_id):
+                    try:
+                        del_st, _ = _http_request(
+                            f"{base}/sell/inventory/v1/inventory_item/{sku_q}",
+                            method="DELETE",
+                            headers=eb_headers,
+                        )
+                        http_status = del_st
+                        if not handled_via_inventory:
+                            action = "deleted_inventory_item"
+                        handled_via_inventory = True
+                    except MarketplaceAuthError as inv_exc:
+                        if not handled_via_inventory and not _is_already_ended_error(inv_exc):
+                            raise
+
+            if not handled_via_inventory and _is_published_ebay_item_id(external_listing_id):
+                xml_body = (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<EndFixedPriceItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">'
+                    f"<ItemID>{external_listing_id}</ItemID>"
+                    "<EndingReason>NotAvailable</EndingReason>"
+                    "</EndFixedPriceItemRequest>"
+                ).encode("utf-8")
+                http_status, xml_resp = _http_request(
+                    f"{base}/ws/api.dll",
+                    method="POST",
+                    headers={
+                        "X-EBAY-API-CALL-NAME": "EndFixedPriceItem",
+                        "X-EBAY-API-SITEID": "0",
+                        "X-EBAY-API-COMPATIBILITY-LEVEL": "1271",
+                        "X-EBAY-API-IAF-TOKEN": cred["access_token"],
+                        "Content-Type": "text/xml",
+                    },
+                    body=xml_body,
+                )
+                if "<Ack>Failure</Ack>" in xml_resp:
+                    if "1047" in xml_resp or "already ended" in xml_resp.lower() or "has ended" in xml_resp.lower():
+                        return {"delisted": True, "already_ended": True, "external_listing_id": external_listing_id}
+                    raise MarketplaceAuthError(f"eBay EndFixedPriceItem failed: {xml_resp[:300]}")
+                action = "ended_trading_item"
+                handled_via_inventory = True
+
+            if not handled_via_inventory:
+                if last_offer_exc is not None:
+                    raise last_offer_exc
+                return {"delisted": True, "already_ended": True, "external_listing_id": external_listing_id}
+
+            log_sync_event(
+                "remote_delist_ok",
+                f"eBay listing {external_listing_id} ({sku}) {action} (HTTP {http_status})",
+                item_id=item_id,
+                marketplace_id="ebay",
+                details={"external_listing_id": external_listing_id, "action": action, "http_status": http_status},
+                db_path=db_path,
+            )
+            return {"delisted": True, "action": action, "http_status": http_status, "external_listing_id": external_listing_id}
+
+        if marketplace_id == "etsy":
+            shop_id = cred.get("shop_or_user_id", "")
+            headers = {
+                "x-api-key": cred["api_key"],
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+            lid = urllib.parse.quote(str(external_listing_id))
+            if st_lower == "draft":
+                status, _ = _http_request(
+                    f"https://openapi.etsy.com/v3/application/listings/{lid}",
+                    method="DELETE",
+                    headers=headers,
+                )
+                action = "deleted_draft"
+            else:
+                if not shop_id:
+                    raise MarketplaceAuthError("Etsy Shop ID required to deactivate listing.")
+                status, _ = _http_request(
+                    f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(str(shop_id))}/listings/{lid}",
+                    method="PATCH",
+                    headers=headers,
+                    body=json.dumps({"state": "inactive"}).encode("utf-8"),
+                )
+                action = "deactivated"
+            log_sync_event(
+                "remote_delist_ok",
+                f"Etsy listing {external_listing_id} ({sku}) {action} (HTTP {status})",
+                item_id=item_id,
+                marketplace_id="etsy",
+                details={"external_listing_id": external_listing_id, "action": action, "http_status": status},
+                db_path=db_path,
+            )
+            return {"delisted": True, "action": action, "http_status": status, "external_listing_id": external_listing_id}
+
+        if marketplace_id == "depop":
+            base = "https://partnerapi-staging.depop.com" if use_sandbox else "https://partnerapi.depop.com"
+            by_path = _depop_product_path(external_listing_id)
+            status, _ = _http_request(
+                f"{base}/api/v1/products/{by_path}/mark-as-sold/",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {cred['access_token']}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+                body=b"",
+            )
+            log_sync_event(
+                "remote_delist_ok",
+                f"Depop listing {external_listing_id} ({sku}) marked sold/delisted (HTTP {status})",
+                item_id=item_id,
+                marketplace_id="depop",
+                details={"external_listing_id": external_listing_id, "action": "mark_as_sold", "http_status": status},
+                db_path=db_path,
+            )
+            return {"delisted": True, "action": "mark_as_sold", "http_status": status, "external_listing_id": external_listing_id}
+
+        if marketplace_id == "facebook":
+            lid = urllib.parse.quote(str(external_listing_id))
+            status, _ = _http_request(
+                f"https://graph.facebook.com/v21.0/{lid}",
+                method="DELETE",
+                headers={"Authorization": f"Bearer {cred['access_token']}", "Accept": "application/json"},
+            )
+            log_sync_event(
+                "remote_delist_ok",
+                f"Facebook Business Catalog item {external_listing_id} ({sku}) deleted (HTTP {status})",
+                item_id=item_id,
+                marketplace_id="facebook",
+                details={"external_listing_id": external_listing_id, "action": "deleted_catalog_item", "http_status": status},
+                db_path=db_path,
+            )
+            return {"delisted": True, "action": "deleted_catalog_item", "http_status": status, "external_listing_id": external_listing_id}
+
+    except MarketplaceAuthError as exc:
+        if _is_already_ended_error(exc):
+            log_sync_event(
+                "remote_delist_ok",
+                f"{marketplace_id} listing {external_listing_id} ({sku}) already ended/removed upstream",
+                item_id=item_id,
+                marketplace_id=marketplace_id,
+                details={"external_listing_id": external_listing_id, "already_ended": True},
+                db_path=db_path,
+            )
+            return {"delisted": True, "already_ended": True, "external_listing_id": external_listing_id}
+        log_sync_event(
+            "remote_delist_failed",
+            f"Failed to delist {marketplace_id} listing {external_listing_id} ({sku}): {exc}",
+            item_id=item_id,
+            marketplace_id=marketplace_id,
+            details={"external_listing_id": external_listing_id, "error": str(exc)},
+            db_path=db_path,
+        )
+        return {"delisted": False, "error": str(exc), "external_listing_id": external_listing_id}
+
+    return {"delisted": False, "reason": "unsupported"}
+
+
+def delist_item_remote_channels(
+    item: Dict[str, Any],
+    listings: List[Dict[str, Any]],
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Delist all remote live/draft channel listings for an item and collect manual reminders."""
+    ended: List[Dict[str, Any]] = []
+    manual_reminders: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+
+    if int(item.get("is_demo") or 0) == 1:
+        return {"ended": ended, "manual_reminders": manual_reminders, "errors": errors}
+
+    for lst in listings:
+        mp_id = str(lst.get("marketplace_id") or "")
+        ext_id = str(lst.get("external_listing_id") or "")
+        url = str(lst.get("listing_url") or "")
+        st = str(lst.get("status") or "")
+        mp_name = str(lst.get("marketplace_name") or mp_id)
+
+        if _is_synthetic_local_id(ext_id, marketplace_id=mp_id):
+            continue
+
+        if mp_id in ("reverb", "ebay", "etsy", "depop", "facebook"):
+            if st in ("local_draft", "ended", "sold", "deleted"):
+                continue
+            res = delist_live_marketplace_listing(
+                marketplace_id=mp_id,
+                external_listing_id=ext_id,
+                sku=str(item.get("sku") or ""),
+                listing_status=st,
+                item_id=str(item.get("id") or ""),
+                db_path=db_path,
+            )
+            if res.get("delisted"):
+                ended.append(
+                    {
+                        "sku": item.get("sku"),
+                        "item_title": item.get("title"),
+                        "marketplace_id": mp_id,
+                        "marketplace_name": mp_name,
+                        "external_listing_id": ext_id,
+                        "action": res.get("action") or ("already_ended" if res.get("already_ended") else "ended"),
+                        "already_ended": bool(res.get("already_ended")),
+                    }
+                )
+            elif res.get("error"):
+                errors.append(
+                    {
+                        "sku": item.get("sku"),
+                        "item_title": item.get("title"),
+                        "marketplace_id": mp_id,
+                        "marketplace_name": mp_name,
+                        "external_listing_id": ext_id,
+                        "listing_url": url,
+                        "error": res["error"],
+                    }
+                )
+        elif url and st == "active":
+            manual_reminders.append(
+                {
+                    "sku": item.get("sku"),
+                    "item_title": item.get("title"),
+                    "marketplace_id": mp_id,
+                    "marketplace_name": mp_name,
+                    "external_listing_id": ext_id,
+                    "listing_url": url,
+                }
+            )
+
+    return {"ended": ended, "manual_reminders": manual_reminders, "errors": errors}
 
 
 def push_live_price_to_marketplace(

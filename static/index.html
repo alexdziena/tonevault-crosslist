@@ -3,14 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ToneVault Crosslist — Material 3 Multi-Channel Gear Console</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%235b4397'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-size='36'%3E%E2%99%AA%3C/text%3E%3C/svg%3E" />
+  <title>ToneVault Crosslist — Multi-Channel Musical Gear Console</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230f5c5c'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-size='36'%3E%E2%99%AA%3C/text%3E%3C/svg%3E" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet" />
-  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet" />
 
   <script type="importmap">
     {
@@ -31,44 +30,44 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- M3 Navigation Rail -->
+    <!-- Navigation Rail -->
     <aside class="nav-rail" aria-label="Primary navigation">
-      <div class="brand-mark" title="ToneVault Crosslist">
-        <span class="material-symbols-rounded">music_note</span>
+      <div class="brand-mark" title="ToneVault Crosslist" aria-hidden="true">
+        <span class="material-symbols-rounded" aria-hidden="true">music_note</span>
       </div>
 
-      <button class="rail-item active" data-tab="marketplaces">
-        <span class="rail-pill"><span class="material-symbols-rounded">storefront</span></span>
+      <button class="rail-item active" data-tab="marketplaces" aria-current="page">
+        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">storefront</span></span>
         <span class="rail-label">Channels</span>
       </button>
-      <button class="rail-item" data-tab="inventory">
-        <span class="rail-pill"><span class="material-symbols-rounded">inventory_2</span></span>
+      <button class="rail-item" data-tab="inventory" aria-current="false">
+        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">inventory_2</span></span>
         <span class="rail-label">Inventory</span>
       </button>
-      <button class="rail-item" data-tab="consistency">
-        <span class="rail-pill"><span class="material-symbols-rounded">sync_lock</span></span>
+      <button class="rail-item" data-tab="consistency" aria-current="false">
+        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">sync_lock</span></span>
         <span class="rail-label">Paxos &amp; Carts</span>
       </button>
-      <button class="rail-item" data-tab="shipping">
-        <span class="rail-pill"><span class="material-symbols-rounded">local_shipping</span></span>
+      <button class="rail-item" data-tab="shipping" aria-current="false">
+        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">local_shipping</span></span>
         <span class="rail-label">Shipping</span>
       </button>
-      <button class="rail-item" data-tab="orders">
-        <span class="rail-pill"><span class="material-symbols-rounded">receipt_long</span></span>
+      <button class="rail-item" data-tab="orders" aria-current="false">
+        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">receipt_long</span></span>
         <span class="rail-label">Orders</span>
       </button>
-      <button class="rail-item" data-tab="offers">
-        <span class="rail-pill"><span class="material-symbols-rounded">local_offer</span></span>
+      <button class="rail-item" data-tab="offers" aria-current="false">
+        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">local_offer</span></span>
         <span class="rail-label">Offers</span>
       </button>
-      <button class="rail-item" data-tab="settings">
-        <span class="rail-pill"><span class="material-symbols-rounded">settings</span></span>
+      <button class="rail-item" data-tab="settings" aria-current="false">
+        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">settings</span></span>
         <span class="rail-label">Settings</span>
       </button>
 
       <div class="rail-spacer"></div>
 
-      <md-icon-button id="btn-theme-toggle" title="Toggle Light / Dark Material 3 Theme">
+      <md-icon-button id="btn-theme-toggle" title="Toggle Light / Dark Theme" aria-label="Toggle Light / Dark Theme">
         <md-icon id="theme-icon">dark_mode</md-icon>
       </md-icon-button>
     </aside>
@@ -77,7 +76,7 @@
     <div class="main-column">
       <header class="top-app-bar">
         <div>
-          <div class="eyebrow">MATERIAL DESIGN 3 &bull; USED MUSICAL EQUIPMENT CROSSLISTER</div>
+          <div class="eyebrow">TONEVAULT &bull; MULTI-CHANNEL GEAR STUDIO</div>
           <h1 class="md-typescale-headline-small app-title" id="page-title">Marketplaces &amp; Commission Transparency</h1>
         </div>
         <div class="top-actions">
@@ -100,7 +99,7 @@
       <section class="kpi-strip" id="kpi-strip"></section>
 
       <!-- Proactive Gross-Sales Offer / Price-Drop Prompt Banner -->
-      <div id="offer-prompt-banner" style="padding:10px 28px 0;"></div>
+      <div id="offer-prompt-banner" class="offer-prompt-banner"></div>
 
       <!-- Tab Panels -->
       <main class="workspace">
@@ -203,7 +202,7 @@
   <!-- Simulate External Edit Dialog -->
   <md-dialog id="ext-edit-dialog">
     <div slot="headline">Simulate External Marketplace Edit</div>
-    <div slot="content" class="form-grid" style="min-width:380px;">
+    <div slot="content" class="form-grid" style="width:min(100%, 460px);">
       <input type="hidden" id="ext-item-id" />
       <label class="native-select-wrap span-2">
         <span>Marketplace Where Seller Edited Directly</span>

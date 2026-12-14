@@ -673,4 +673,121 @@ def test_e2e_facebook_personal_post_helper_modal_and_extension_autofill(ui_page:
         fb_page.close()
 
 
+def test_e2e_inventory_ux_channel_filtering_search_banner_and_error_formatting(ui_page: Page, isolated_env) -> None:
+    """Verify connected-channel filtering, incremental search + scoped Select All, inline banner, formatApiError, and theme persistence."""
+    from unittest.mock import patch
+
+    from app import create_item_record
+    from db import get_connection
+    from marketplaces import toggle_marketplace
+    from test_unit_core import MockHttpResponse
+
+    db_path, _ = isolated_env
+    for mp_id in ("reverb", "etsy", "facebook_personal", "mercari", "offerup", "poshmark"):
+        toggle_marketplace(mp_id, enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    conn = get_connection(db_path)
+    now = time.time()
+    for mp_id, label, api_key, shop_id in [
+        ("reverb", "ReverbShop", "", ""),
+        ("etsy", "EtsyShop", "etsy-test-key", "777888"),
+    ]:
+        conn.execute(
+            """
+            INSERT INTO marketplace_credentials (
+                marketplace_id, auth_mode, access_token, api_key, shop_or_user_id, account_label, verified_at
+            ) VALUES (?, 'oauth', 'tok', ?, ?, ?, ?)
+            """,
+            (mp_id, api_key, shop_id, label, now),
+        )
+    it = create_item_record(
+        {
+            "sku": "UX-SYNTH-99",
+            "title": "Roland Juno-106 Analog Poly Synth",
+            "brand": "Roland",
+            "model": "Juno-106",
+            "category": "Synths & Keyboards",
+            "condition": "Very Good",
+            "base_price": 1450.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '99112233', status = 'draft', listing_url = 'https://www.etsy.com/listing/99112233' WHERE item_id = ? AND marketplace_id = 'etsy'",
+        (it["id"],),
+    )
+    conn.commit()
+
+    page = ui_page
+    page.reload(wait_until="networkidle")
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#panel-inventory")).to_be_visible()
+
+    # 1. Default view hides unconnected channels (Mercari/OfferUp/Poshmark) on each card, showing 3 primary channels (Reverb, Etsy, FB Personal)
+    first_card = page.locator("#panel-inventory .item-card").first
+    expect(first_card.locator("tbody tr")).to_have_count(3)
+    expand_btn = first_card.locator(".btn-expand-channels")
+    expect(expand_btn).to_contain_text("Show 3 unconnected channels")
+    expand_btn.click()
+    expect(first_card.locator("tbody tr")).to_have_count(6)
+    expect(first_card.locator(".btn-expand-channels")).to_contain_text("Hide 3 unconnected channels")
+    first_card.locator(".btn-expand-channels").click()
+    expect(first_card.locator("tbody tr")).to_have_count(3)
+
+    # Global toggle reveals all 6 channels on every card
+    toggle_all_btn = page.locator("#btn-toggle-all-channels")
+    expect(toggle_all_btn).to_have_attribute("aria-pressed", "true")
+    toggle_all_btn.click()
+    expect(first_card.locator("tbody tr")).to_have_count(6)
+    expect(page.locator("#btn-toggle-all-channels")).to_have_attribute("aria-pressed", "false")
+    page.locator("#btn-toggle-all-channels").click()
+    expect(first_card.locator("tbody tr")).to_have_count(3)
+
+    # 2. Live incremental search keeps input focus and scopes Select All strictly to visible filtered SKUs
+    search_input = page.locator("#inv-search-input")
+    search_input.focus()
+    search_input.fill("Juno-106")
+    expect(page.locator("#inv-items-container .item-card")).to_have_count(1)
+    assert page.evaluate("() => document.activeElement && document.activeElement.id") == "inv-search-input"
+
+    page.locator("#btn-select-all").click()
+    expect(page.locator("#selected-count-badge")).to_contain_text("1 SKU selected")
+    # Clear search -> only the 1 searched SKU remains selected (not hidden SKUs)
+    page.locator("#inv-search-input").fill("")
+    expect(page.locator("#inv-items-container .item-card")).to_have_count(5)
+    expect(page.locator("#selected-count-badge")).to_contain_text("1 SKU selected")
+
+    # 3. Publishing an Etsy draft displays the dismissible inline #inventory-action-banner with a live link
+    def fake_etsy_activate(req, timeout=15.0, **kwargs):
+        return MockHttpResponse(200, {"listing_id": 99112233, "state": "active", "url": "https://www.etsy.com/listing/99112233"})
+
+    with patch("urllib.request.urlopen", side_effect=fake_etsy_activate):
+        page.locator(f".btn-activate-etsy-draft[data-item='{it['id']}']").click()
+        banner = page.locator("#inventory-action-banner")
+        expect(banner).to_be_visible()
+        expect(banner).to_contain_text("Published Etsy draft live")
+        expect(banner.locator("a.listing-link[href='https://www.etsy.com/listing/99112233']")).to_have_count(1)
+        page.locator("#btn-close-inv-banner").click()
+        expect(page.locator("#inventory-action-banner")).to_have_count(0)
+
+    # 4. formatApiError parses both standard and bracket-prefixed upstream JSON errors cleanly
+    err_std = page.evaluate(
+        """() => formatApiError('Upstream HTTP 400 from api.ebay.com: {"errors":[{"errorId":25101,"longMessage":"Shipping package invalid"}]}')"""
+    )
+    assert "Error 25101" in err_std and "Shipping package invalid" in err_std
+    err_bracket = page.evaluate(
+        """() => formatApiError('eBay [US] error: {"errors":[{"errorId":25002,"message":"BrandMPN missing"}]}')"""
+    )
+    assert "Error 25002" in err_bracket and "BrandMPN missing" in err_bracket
+
+    # 5. Theme toggle persists across reload via localStorage
+    page.locator("#btn-theme-toggle").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    page.reload(wait_until="networkidle")
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    page.locator("#btn-theme-toggle").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", "light")
+
+
 

@@ -1300,4 +1300,33 @@ def test_e2e_chrome_extension_v12_option1_pending_delete_and_mark_sold(ui_page: 
         fb_page.close()
 
 
+def test_e2e_settings_invite_only_beta_admin_and_api_tokens(ui_page: Page) -> None:
+    """Verify Settings renders Invite-Only Private Beta Access (add & revoke invite) and Chrome Extension API Tokens (generate & revoke) with zero console/page errors."""
+    page = ui_page
+    page.locator(".rail-item[data-tab='settings']").click()
+    expect(page.locator("#admin-invites-card")).to_be_visible()
+    expect(page.locator("#api-tokens-card")).to_be_visible()
+
+    # 1. Invite a bandmate & verify row appears, then revoke
+    page.locator("#invite-email-input").fill("drummer@band.test")
+    page.locator("#invite-note-input").fill("Band drummer")
+    page.locator("#btn-add-invite").click()
+    expect(page.locator("#admin-invites-list")).to_contain_text("drummer@band.test")
+    expect(page.locator("#admin-invites-list")).to_contain_text("Band drummer")
+
+    page.locator("#admin-invites-list .btn-revoke-invite[data-email='drummer@band.test']").click()
+    expect(page.locator("#admin-invites-list")).not_to_contain_text("drummer@band.test")
+
+    # 2. Generate Chrome Extension API token -> verify one-time reveal box & revoke
+    page.locator("#api-token-label-input").fill("Studio MacBook")
+    page.locator("#btn-create-api-token").click()
+    expect(page.locator("#new-api-token-banner")).to_be_visible()
+    expect(page.locator("#new-api-token-banner")).to_contain_text("tv_pat_")
+    expect(page.locator("#api-tokens-list")).to_contain_text("Studio MacBook")
+
+    page.locator("#api-tokens-list .btn-revoke-api-token").first.click()
+    expect(page.locator("#api-tokens-list")).not_to_contain_text("Studio MacBook")
+
+
+
 

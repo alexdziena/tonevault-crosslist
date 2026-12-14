@@ -15,9 +15,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape as xml_escape
 
+from auth import get_active_user_id
 from category_matcher import match_channel_category
 from db import get_app_settings, get_connection, log_sync_event, row_to_dict
-from marketplace_auth import MarketplaceAuthError, _get_ssl_context, _http_request, refresh_marketplace_token
+from marketplace_auth import (
+    MarketplaceAuthError,
+    _decrypt_cred_dict,
+    _get_ssl_context,
+    _http_request,
+    refresh_marketplace_token,
+)
 from shipping_optimizer import compute_boxed_dimensions, validate_ebay_fulfillment_policy_for_item
 
 
@@ -159,9 +166,10 @@ def is_demo_item(
     db_path: Optional[Path] = None,
 ) -> bool:
     """Return True if the target item is flagged is_demo=1 in SQLite (gated from all live marketplace pushes)."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
     if item_id:
-        row = conn.execute("SELECT is_demo FROM items WHERE id = ?", (item_id,)).fetchone()
+        row = conn.execute("SELECT is_demo FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
         if row and int(row["is_demo"] or 0) == 1:
             return True
     if marketplace_id and external_listing_id:
@@ -169,34 +177,40 @@ def is_demo_item(
             """
             SELECT i.is_demo FROM items i
             JOIN item_marketplace_listings l ON l.item_id = i.id
-            WHERE l.marketplace_id = ? AND l.external_listing_id = ?
+            WHERE i.user_id = ? AND l.marketplace_id = ? AND l.external_listing_id = ?
             """,
-            (marketplace_id, str(external_listing_id)),
+            (uid, marketplace_id, str(external_listing_id)),
         ).fetchone()
         if row and int(row["is_demo"] or 0) == 1:
             return True
     if sku:
-        row = conn.execute("SELECT is_demo FROM items WHERE LOWER(sku) = LOWER(?)", (sku.strip(),)).fetchone()
+        row = conn.execute(
+            "SELECT is_demo FROM items WHERE user_id = ? AND LOWER(sku) = LOWER(?)",
+            (uid, sku.strip()),
+        ).fetchone()
         if row and int(row["is_demo"] or 0) == 1:
             return True
     return False
 
 
 def _get_live_cred(marketplace_id: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    from marketplaces import get_user_marketplace
+
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    mp = conn.execute("SELECT enabled FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
+    mp = get_user_marketplace(marketplace_id, db_path=db_path, user_id=uid)
     if not mp or not mp["enabled"]:
         return None
     cred = conn.execute(
-        "SELECT * FROM marketplace_credentials WHERE marketplace_id = ? AND verified_at IS NOT NULL",
-        (marketplace_id,),
+        "SELECT * FROM marketplace_credentials WHERE user_id = ? AND marketplace_id = ? AND verified_at IS NOT NULL",
+        (uid, marketplace_id),
     ).fetchone()
     if not cred:
         return None
-    d = row_to_dict(cred)
+    d = _decrypt_cred_dict(row_to_dict(cred))
     if d.get("refresh_token"):
         try:
-            refreshed = refresh_marketplace_token(marketplace_id, db_path=db_path)
+            refreshed = refresh_marketplace_token(marketplace_id, db_path=db_path, user_id=uid)
             if refreshed:
                 d = refreshed
         except Exception as exc:
@@ -205,6 +219,7 @@ def _get_live_cred(marketplace_id: str, db_path: Optional[Path] = None) -> Optio
                 f"Auto-refresh before live {marketplace_id} call failed: {exc}",
                 marketplace_id=marketplace_id,
                 db_path=db_path,
+                user_id=uid,
             )
     if not (d.get("access_token") or d.get("api_key")):
         return None
@@ -940,20 +955,24 @@ def _match_local_item(
     sku: str,
     db_path: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
+    uid = get_active_user_id()
     conn = get_connection(db_path)
     if external_listing_id:
         row = conn.execute(
             """
             SELECT i.* FROM items i
             JOIN item_marketplace_listings l ON l.item_id = i.id
-            WHERE l.marketplace_id = ? AND l.external_listing_id = ?
+            WHERE i.user_id = ? AND l.marketplace_id = ? AND l.external_listing_id = ?
             """,
-            (marketplace_id, str(external_listing_id)),
+            (uid, marketplace_id, str(external_listing_id)),
         ).fetchone()
         if row:
             return row_to_dict(row)
     if sku:
-        row = conn.execute("SELECT * FROM items WHERE LOWER(sku) = LOWER(?)", (sku.strip(),)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM items WHERE user_id = ? AND LOWER(sku) = LOWER(?)",
+            (uid, sku.strip()),
+        ).fetchone()
         if row:
             return row_to_dict(row)
     return None
@@ -974,10 +993,11 @@ def _process_external_order_event(
     from app import create_order_and_materials
     from paxos_consensus import InsufficientInventoryError, ReservationStateError, release_cart_reservation, reserve_cart_item
 
+    uid = get_active_user_id()
     conn = get_connection(db_path)
     existing = conn.execute(
-        "SELECT * FROM external_orders_processed WHERE marketplace_id = ? AND external_order_id = ?",
-        (marketplace_id, external_order_id),
+        "SELECT * FROM external_orders_processed WHERE user_id = ? AND marketplace_id = ? AND external_order_id = ?",
+        (uid, marketplace_id, external_order_id),
     ).fetchone()
 
     item = _match_local_item(marketplace_id, external_listing_id, sku, db_path=db_path)
@@ -1000,8 +1020,8 @@ def _process_external_order_event(
                 materials_dir=materials_dir,
             )
             conn.execute(
-                "UPDATE external_orders_processed SET order_state = 'paid', local_order_id = ?, raw_order_json = ?, processed_at = ? WHERE id = ?",
-                (order["id"], json.dumps(raw_order), now, ex["id"]),
+                "UPDATE external_orders_processed SET order_state = 'paid', local_order_id = ?, raw_order_json = ?, processed_at = ? WHERE id = ? AND user_id = ?",
+                (order["id"], json.dumps(raw_order), now, ex["id"], uid),
             )
             return {"action": "converted_awaiting_payment_to_sale", "order_number": order["order_number"], "item_sku": item["sku"]}
 
@@ -1011,8 +1031,8 @@ def _process_external_order_event(
             except ReservationStateError:
                 pass
             conn.execute(
-                "UPDATE external_orders_processed SET order_state = 'cancelled', processed_at = ? WHERE id = ?",
-                (now, ex["id"]),
+                "UPDATE external_orders_processed SET order_state = 'cancelled', processed_at = ? WHERE id = ? AND user_id = ?",
+                (now, ex["id"], uid),
             )
             return {"action": "released_cancelled_checkout", "item_sku": item["sku"]}
         return None
@@ -1034,11 +1054,11 @@ def _process_external_order_event(
         conn.execute(
             """
             INSERT INTO external_orders_processed (
-                id, marketplace_id, external_order_id, order_state, item_id,
+                id, user_id, marketplace_id, external_order_id, order_state, item_id,
                 reservation_id, raw_order_json, processed_at
-            ) VALUES (?, ?, ?, 'awaiting_payment', ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, 'awaiting_payment', ?, ?, ?, ?)
             """,
-            (proc_id, marketplace_id, external_order_id, item["id"], res_id, json.dumps(raw_order), now),
+            (proc_id, uid, marketplace_id, external_order_id, item["id"], res_id, json.dumps(raw_order), now),
         )
         log_sync_event(
             "live_awaiting_payment_detected",
@@ -1046,6 +1066,7 @@ def _process_external_order_event(
             item_id=item["id"],
             marketplace_id=marketplace_id,
             db_path=db_path,
+            user_id=uid,
         )
         return {"action": "held_awaiting_payment", "external_order_id": external_order_id, "item_sku": item["sku"]}
 
@@ -1059,11 +1080,11 @@ def _process_external_order_event(
             conn.execute(
                 """
                 INSERT INTO external_orders_processed (
-                    id, marketplace_id, external_order_id, order_state, item_id,
+                    id, user_id, marketplace_id, external_order_id, order_state, item_id,
                     local_order_id, raw_order_json, processed_at
-                ) VALUES (?, ?, ?, 'paid', ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'paid', ?, ?, ?, ?)
                 """,
-                (proc_id, marketplace_id, external_order_id, item["id"], order["id"], json.dumps(raw_order), now),
+                (proc_id, uid, marketplace_id, external_order_id, item["id"], order["id"], json.dumps(raw_order), now),
             )
             log_sync_event(
                 "live_sale_detected",
@@ -1071,6 +1092,7 @@ def _process_external_order_event(
                 item_id=item["id"],
                 marketplace_id=marketplace_id,
                 db_path=db_path,
+                user_id=uid,
             )
             return {"action": "committed_live_sale", "order_number": order["order_number"], "item_sku": item["sku"]}
         except InsufficientInventoryError as exc:
@@ -1080,6 +1102,7 @@ def _process_external_order_event(
                 item_id=item["id"],
                 marketplace_id=marketplace_id,
                 db_path=db_path,
+                user_id=uid,
             )
             return {"action": "conflict", "error": str(exc)}
 
@@ -1407,7 +1430,10 @@ def _ensure_item_image_urls(item: Dict[str, Any], db_path: Optional[Path] = None
         )
         urls = _extract_reverb_photo_urls(json.loads(raw))
         if urls:
-            conn.execute("UPDATE items SET image_urls_json = ? WHERE id = ?", (json.dumps(urls), item["id"]))
+            conn.execute(
+                "UPDATE items SET image_urls_json = ? WHERE id = ? AND user_id = ?",
+                (json.dumps(urls), item["id"], get_active_user_id()),
+            )
         return urls
     except Exception:
         return []
@@ -2009,6 +2035,7 @@ def sync_etsy_shipping_and_policies(
     reassigned_count = 0
     reassign_errors: List[Dict[str, str]] = []
     if apply_to_etsy_listings and sp_id:
+        uid = get_active_user_id()
         conn = get_connection(db_path)
         rows = conn.execute(
             """
@@ -2016,8 +2043,9 @@ def sync_etsy_shipping_and_policies(
                    l.external_listing_id
             FROM item_marketplace_listings l
             JOIN items i ON i.id = l.item_id
-            WHERE l.marketplace_id = 'etsy'
-            """
+            WHERE i.user_id = ? AND l.marketplace_id = 'etsy'
+            """,
+            (uid,),
         ).fetchall()
         for r in rows:
             ext_id = str(r["external_listing_id"] or "")
@@ -2101,8 +2129,9 @@ def publish_item_to_marketplace(
             f"{marketplace_id} does not support live API listing creation. Use Export Channel CSV/JSON instead."
         )
 
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     if not row:
         raise ValueError(f"Item {item_id} not found.")
     item = row_to_dict(row)
@@ -2518,8 +2547,9 @@ def push_live_attributes_to_marketplace(
     if marketplace_id not in _PUBLISHABLE_MARKETPLACES:
         return {"pushed": False, "marketplace_id": marketplace_id, "reason": "no_public_write_api"}
 
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     if not row:
         raise ValueError(f"Item {item_id} not found.")
     item = row_to_dict(row)
@@ -2748,6 +2778,7 @@ def sync_item_live_channels(
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Sync attributes + fuzzy-matched categories for an item across one or all live remote channels."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
     if marketplace_id:
         targets = [marketplace_id]
@@ -2756,10 +2787,11 @@ def sync_item_live_channels(
             """
             SELECT l.marketplace_id, l.external_listing_id
             FROM item_marketplace_listings l
-            JOIN marketplaces m ON m.id = l.marketplace_id
-            WHERE l.item_id = ? AND m.enabled = 1
+            JOIN items i ON i.id = l.item_id
+            JOIN user_marketplaces um ON um.marketplace_id = l.marketplace_id AND um.user_id = i.user_id
+            WHERE i.user_id = ? AND l.item_id = ? AND um.enabled = 1
             """,
-            (item_id,),
+            (uid, item_id),
         ).fetchall()
         targets = [
             r["marketplace_id"]
@@ -2794,8 +2826,9 @@ def activate_etsy_draft(
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Publish an existing unpublished Etsy draft listing live (PATCH state='active')."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     if not row:
         raise ValueError(f"Item {item_id} not found.")
     item = row_to_dict(row)
@@ -3309,8 +3342,9 @@ def activate_ebay_draft(
     """Publish an existing eBay draft live via Sell Inventory Offers (if Business Policies enabled) or Trading API AddFixedPriceItem."""
     from pricing import resolve_all_marketplace_prices
 
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    item_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    item_row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     if not item_row:
         raise ValueError(f"Item {item_id} not found")
     item = row_to_dict(item_row)

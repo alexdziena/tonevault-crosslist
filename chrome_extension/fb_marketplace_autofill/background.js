@@ -55,6 +55,24 @@ async function setCachedActions(actions) {
   return list;
 }
 
+async function getSavedApiToken() {
+  try {
+    const res = await chrome.storage.local.get(['tonevault_api_token']);
+    return String(res?.tonevault_api_token || '').trim();
+  } catch (_) {
+    return '';
+  }
+}
+
+async function buildAuthHeaders(extra = {}) {
+  const headers = { Accept: 'application/json', ...extra };
+  const token = await getSavedApiToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
 async function fetchPendingActions(explicitOrigin) {
   const origin = explicitOrigin ? normalizeOrigin(explicitOrigin) : await getSavedOrigin();
   const hasPerm = await chrome.permissions.contains({ origins: [`${origin}/*`] }).catch(() => false);
@@ -70,10 +88,11 @@ async function fetchPendingActions(explicitOrigin) {
   }
 
   try {
+    const headers = await buildAuthHeaders();
     const resp = await fetch(`${origin}/api/facebook-personal/pending-actions`, {
       method: 'GET',
       credentials: 'include',
-      headers: { Accept: 'application/json' },
+      headers,
     });
     const text = await resp.text();
     let data = {};
@@ -86,13 +105,14 @@ async function fetchPendingActions(explicitOrigin) {
         auth_required: true,
         origin,
         actions: cached,
-        error: `ToneVault returned non-JSON (HTTP ${resp.status}). Sign in to ${origin} in this browser first.`,
+        error: `ToneVault returned non-JSON (HTTP ${resp.status}). Sign in to ${origin} or paste a ToneVault API Token in the Sync tab.`,
       };
     }
     if (!resp.ok) {
       const cached = await getCachedActions();
       return {
         ok: false,
+        auth_required: resp.status === 401 || resp.status === 403,
         origin,
         actions: cached,
         error: data.error || `HTTP ${resp.status}`,
@@ -110,12 +130,13 @@ async function resolvePendingAction(actionId, status, explicitOrigin) {
   const origin = explicitOrigin ? normalizeOrigin(explicitOrigin) : await getSavedOrigin();
   const cleanStatus = status === 'dismissed' ? 'dismissed' : 'completed';
   try {
+    const headers = await buildAuthHeaders({ 'Content-Type': 'application/json' });
     const resp = await fetch(
       `${origin}/api/facebook-personal/pending-actions/${encodeURIComponent(actionId)}/resolve`,
       {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers,
         body: JSON.stringify({ status: cleanStatus }),
       }
     );

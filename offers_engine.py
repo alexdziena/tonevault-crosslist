@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from auth import get_active_user_id
 from db import get_connection, log_sync_event, row_to_dict
 from live_sync import _get_live_cred, _is_synthetic_local_id, is_demo_item, push_live_price_to_marketplace
 from marketplace_auth import MarketplaceAuthError, _http_request
@@ -33,6 +34,7 @@ def _clamp(val: float, lo: float, hi: float) -> float:
 
 def refresh_ebay_eligible_offers(db_path: Optional[Path] = None) -> Dict[str, Any]:
     """Query eBay Negotiation API find_eligible_items to discover listings with interested buyers."""
+    uid = get_active_user_id()
     cred = _get_live_cred("ebay", db_path=db_path)
     if not cred:
         return {"refreshed": False, "reason": "ebay_not_authenticated", "eligible_count": 0}
@@ -55,9 +57,11 @@ def refresh_ebay_eligible_offers(db_path: Optional[Path] = None) -> Dict[str, An
                 """
                 UPDATE item_marketplace_listings
                 SET ebay_eligible_buyers = MAX(1, ebay_eligible_buyers)
-                WHERE marketplace_id = 'ebay' AND external_listing_id = ?
+                WHERE marketplace_id = 'ebay'
+                  AND external_listing_id = ?
+                  AND item_id IN (SELECT id FROM items WHERE user_id = ?)
                 """,
-                (lid,),
+                (lid, uid),
             )
             updated += conn.execute("SELECT changes()").fetchone()[0]
         return {"refreshed": True, "eligible_count": len(eligible), "matched_local_listings": updated}
@@ -76,7 +80,11 @@ def update_listing_engagement(
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Update listing engagement / age signals (used for Insights & statistical optimization)."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
+    owner = conn.execute("SELECT id FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
+    if not owner:
+        raise ValueError(f"Item not found: {item_id}")
     lst = conn.execute(
         "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
         (item_id, marketplace_id),
@@ -99,7 +107,7 @@ def update_listing_engagement(
         conn.execute("UPDATE item_marketplace_listings SET last_price_changed_at = ? WHERE id = ?", (ts, lst["id"]))
     if days_listed_override is not None:
         created_ts = now - max(0.0, float(days_listed_override)) * 86400.0
-        conn.execute("UPDATE items SET created_at = ? WHERE id = ?", (created_ts, item_id))
+        conn.execute("UPDATE items SET created_at = ? WHERE id = ? AND user_id = ?", (created_ts, item_id, uid))
 
     return row_to_dict(conn.execute("SELECT * FROM item_marketplace_listings WHERE id = ?", (lst["id"],)).fetchone())
 
@@ -109,6 +117,7 @@ def evaluate_gross_sales_recommendations(
     db_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Compute statistically optimal Price-Drop / Direct-Offer actions maximizing Expected Gross Sales."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
     now = float(now_override if now_override is not None else time.time())
 
@@ -116,16 +125,19 @@ def evaluate_gross_sales_recommendations(
         """
         SELECT l.*, i.sku, i.title, i.category, i.base_price, i.created_at AS item_created_at,
                i.total_quantity, i.reserved_quantity, i.sold_quantity,
-               m.name AS marketplace_name, m.enabled AS mp_enabled
+               m.name AS marketplace_name, COALESCE(um.enabled, 0) AS mp_enabled
         FROM item_marketplace_listings l
         JOIN items i ON i.id = l.item_id
         JOIN marketplaces m ON m.id = l.marketplace_id
-        WHERE m.enabled = 1
+        LEFT JOIN user_marketplaces um ON um.marketplace_id = m.id AND um.user_id = i.user_id
+        WHERE i.user_id = ?
+          AND COALESCE(um.enabled, 0) = 1
           AND l.marketplace_id IN ('reverb', 'ebay')
           AND l.status = 'active'
           AND (i.total_quantity - i.reserved_quantity - i.sold_quantity) >= 1
         ORDER BY i.updated_at DESC
-        """
+        """,
+        (uid,),
     ).fetchall()
 
     recommendations: List[Dict[str, Any]] = []
@@ -302,7 +314,11 @@ def dispatch_offer_or_price_drop(
     if action_type not in ("reverb_price_drop", "reverb_direct_offer", "ebay_send_offer", "ebay_price_drop"):
         raise ValueError(f"Unsupported offer/price-drop action: {action_type}")
 
+    uid = get_active_user_id()
     conn = get_connection(db_path)
+    owner_row = conn.execute("SELECT sku FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
+    if not owner_row:
+        raise ValueError(f"Item not found: {item_id}")
     lst = conn.execute(
         "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
         (item_id, marketplace_id),
@@ -337,8 +353,7 @@ def dispatch_offer_or_price_drop(
     )
 
     now = time.time()
-    item_row = conn.execute("SELECT sku FROM items WHERE id = ?", (item_id,)).fetchone()
-    sku = item_row["sku"] if item_row else ""
+    sku = owner_row["sku"] if owner_row else ""
     ext_id = lst_d.get("external_listing_id", "")
     remote_res: Dict[str, Any] = {}
 
@@ -429,12 +444,13 @@ def dispatch_offer_or_price_drop(
     conn.execute(
         """
         INSERT INTO offer_campaigns (
-            id, item_id, marketplace_id, action_type, old_price, new_price,
+            id, user_id, item_id, marketplace_id, action_type, old_price, new_price,
             discount_pct, expected_gross_lift, status, remote_response_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             camp_id,
+            uid,
             item_id,
             marketplace_id,
             action_type,

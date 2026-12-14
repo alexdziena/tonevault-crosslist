@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
+from auth import get_active_user_id
 from db import get_connection, log_sync_event, row_to_dict
 
 
@@ -13,9 +14,10 @@ class CircularPricingError(ValueError):
 
 
 def resolve_all_marketplace_prices(item_id: str, db_path: Optional[Path] = None) -> Dict[str, float]:
-    """Resolve final prices for all marketplaces on an item, respecting DAG dependencies."""
+    """Resolve final prices for all marketplaces on an item owned by the active user."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    item = conn.execute("SELECT base_price FROM items WHERE id = ?", (item_id,)).fetchone()
+    item = conn.execute("SELECT base_price FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     if not item:
         raise ValueError(f"Item not found: {item_id}")
     base_price = float(item["base_price"])
@@ -71,8 +73,9 @@ def update_marketplace_pricing_rule(
     if pricing_mode not in ("match_base", "fixed", "percent_of_marketplace"):
         raise ValueError(f"Unsupported pricing_mode: {pricing_mode}")
 
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    item_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    item_row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     if not item_row:
         raise ValueError(f"Item not found: {item_id}")
 

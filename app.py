@@ -22,12 +22,32 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+from auth import (
+    AdminRequiredError,
+    AuthRequiredError,
+    DEFAULT_USER_ID,
+    InviteOnlyAccessError,
+    add_invited_email,
+    authenticate_request,
+    create_user_api_token,
+    get_active_user_id,
+    get_public_auth_config,
+    is_supabase_auth_enabled,
+    list_invited_emails,
+    list_registered_users,
+    list_user_api_tokens,
+    remove_invited_email,
+    revoke_user_api_token,
+    update_registered_user,
+    user_scope,
+)
 from db import (
     get_app_settings,
     get_connection,
     init_db,
+    list_active_tenant_user_ids,
     log_sync_event,
     row_to_dict,
     update_app_settings,
@@ -75,6 +95,8 @@ from marketplaces import (
     build_marketplace_listing_url,
     calculate_marketplace_fees,
     get_marketplace_fee_disclosure,
+    get_user_marketplace,
+    get_user_marketplaces,
     poll_marketplaces_for_attribute_changes,
     simulate_external_marketplace_edit,
     sync_item_across_enabled_marketplaces,
@@ -198,10 +220,11 @@ def build_item_photos_zip(
     fetcher: Optional[Callable[[str], Tuple[bytes, str]]] = None,
 ) -> Dict[str, Any]:
     """Bundle up to 10 item photos into a ZIP archive ready to drag-and-drop into Facebook Marketplace."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
     row = conn.execute(
-        "SELECT id, sku, title, image_urls_json FROM items WHERE id = ?",
-        (item_id,),
+        "SELECT id, sku, title, image_urls_json FROM items WHERE id = ? AND user_id = ?",
+        (item_id, uid),
     ).fetchone()
     if not row:
         raise KeyError(f"Item {item_id} not found.")
@@ -281,8 +304,9 @@ def mark_facebook_personal_listing(
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Save or clear a user-pasted live Facebook Marketplace (Personal) listing URL for an item."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     if not row:
         raise KeyError(f"Item {item_id} not found.")
     item = row_to_dict(row)
@@ -493,10 +517,14 @@ def bulk_sync_facebook_personal_listings(
     if len(listings) > 250:
         raise ValueError("Too many listings in a single sync request (max 250).")
 
+    uid = get_active_user_id()
     conn = get_connection(db_path)
     item_rows = [
         row_to_dict(r)
-        for r in conn.execute("SELECT * FROM items WHERE COALESCE(is_demo, 0) = 0 ORDER BY created_at DESC").fetchall()
+        for r in conn.execute(
+            "SELECT * FROM items WHERE user_id = ? AND COALESCE(is_demo, 0) = 0 ORDER BY created_at DESC",
+            (uid,),
+        ).fetchall()
     ]
     items_by_id = {it["id"]: it for it in item_rows}
 
@@ -729,18 +757,25 @@ def _check_cf_access_authorized(headers: Any) -> bool:
     return bool(jwt_assertion and email in allowed_emails)
 
 
-def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Assemble full hydrated state for the Material Design 3 frontend."""
+def build_dashboard_state(
+    db_path: Optional[Path] = None,
+    current_user: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Assemble full hydrated tenant-scoped state for the Material Design 3 frontend."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    mps = [row_to_dict(r) for r in conn.execute("SELECT * FROM marketplaces ORDER BY is_primary DESC, name ASC").fetchall()]
+    mps = get_user_marketplaces(db_path=db_path, user_id=uid)
     for mp in mps:
         mp["config"] = json.loads(mp.pop("config_json") or "{}")
         mp["disclosure"] = get_marketplace_fee_disclosure(mp["id"], db_path=db_path)
-        mp["auth"] = get_auth_status_for_marketplace(mp["id"], db_path=db_path)
+        mp["auth"] = get_auth_status_for_marketplace(mp["id"], db_path=db_path, user_id=uid)
 
-    folders = list_folders(db_path=db_path)
+    folders = list_folders(db_path=db_path, user_id=uid)
     folders_by_id = {f["id"]: f for f in folders}
-    items = [row_to_dict(r) for r in conn.execute("SELECT * FROM items ORDER BY updated_at DESC").fetchall()]
+    items = [
+        row_to_dict(r)
+        for r in conn.execute("SELECT * FROM items WHERE user_id = ? ORDER BY updated_at DESC", (uid,)).fetchall()
+    ]
     mp_by_id = {m["id"]: m for m in mps}
 
     for item in items:
@@ -886,10 +921,13 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
             declared_value=float(item["base_price"]),
         )
 
-    paxos = get_paxos_status(db_path=db_path)
+    paxos = get_paxos_status(db_path=db_path, user_id=uid)
     events = [
         row_to_dict(r)
-        for r in conn.execute("SELECT * FROM sync_events ORDER BY id DESC LIMIT 40").fetchall()
+        for r in conn.execute(
+            "SELECT * FROM sync_events WHERE user_id = ? ORDER BY id DESC LIMIT 40",
+            (uid,),
+        ).fetchall()
     ]
     for ev in events:
         ev["details"] = json.loads(ev.pop("details_json") or "{}")
@@ -905,8 +943,10 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
             FROM orders o
             LEFT JOIN items i ON i.id = o.item_id
             JOIN marketplaces m ON m.id = o.marketplace_id
+            WHERE o.user_id = ?
             ORDER BY o.created_at DESC
-            """
+            """,
+            (uid,),
         ).fetchall()
     ]
     for o in orders:
@@ -921,18 +961,35 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
             FROM offer_campaigns oc
             JOIN items i ON i.id = oc.item_id
             JOIN marketplaces m ON m.id = oc.marketplace_id
+            WHERE oc.user_id = ?
             ORDER BY oc.created_at DESC LIMIT 30
-            """
+            """,
+            (uid,),
         ).fetchall()
     ]
+
+    user_summary = current_user
+    if not user_summary:
+        urow = conn.execute("SELECT id, email, display_name, role FROM users WHERE id = ?", (uid,)).fetchone()
+        if urow:
+            user_summary = row_to_dict(urow)
+        else:
+            user_summary = {"id": uid, "email": "local@tonevault.local", "display_name": "Local Owner", "role": "admin"}
 
     return {
         "server_time": time.time(),
         "cart_grace_period_seconds": CART_GRACE_PERIOD_SECONDS,
-        "settings": get_app_settings(db_path=db_path),
+        "auth": get_public_auth_config(),
+        "current_user": {
+            "id": user_summary.get("id", uid),
+            "email": user_summary.get("email", ""),
+            "display_name": user_summary.get("display_name", ""),
+            "role": user_summary.get("role", "user"),
+        },
+        "settings": get_app_settings(db_path=db_path, user_id=uid),
         "marketplaces": mps,
         "folders": folders,
-        "fb_pending_actions": list_fb_pending_actions(status="pending", db_path=db_path),
+        "fb_pending_actions": list_fb_pending_actions(status="pending", db_path=db_path, user_id=uid),
         "items": items,
         "paxos": paxos,
         "sync_events": events,
@@ -943,9 +1000,10 @@ def build_dashboard_state(db_path: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Insert a new inventory item and sync to any currently enabled marketplaces."""
+    """Insert a new inventory item for the active user and sync to their enabled marketplaces."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    app_cfg = get_app_settings(db_path=db_path)
+    app_cfg = get_app_settings(db_path=db_path, user_id=uid)
     now = time.time()
     item_id = f"item-{uuid.uuid4().hex[:10]}"
     sku = (payload.get("sku") or f"GEAR-{uuid.uuid4().hex[:6].upper()}").strip()
@@ -962,7 +1020,10 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
     raw_folder_id = str(payload.get("folder_id") or "").strip()
     folder_id: Optional[str] = None
     if raw_folder_id:
-        frow = conn.execute("SELECT id FROM inventory_folders WHERE id = ?", (raw_folder_id,)).fetchone()
+        frow = conn.execute(
+            "SELECT id FROM inventory_folders WHERE id = ? AND user_id = ?",
+            (raw_folder_id, uid),
+        ).fetchone()
         if not frow:
             raise ValueError(f"Folder not found: {raw_folder_id}")
         folder_id = raw_folder_id
@@ -970,15 +1031,16 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
     conn.execute(
         """
         INSERT INTO items (
-            id, sku, title, description, brand, model, category, condition,
+            id, user_id, sku, title, description, brand, model, category, condition,
             year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
             base_price, total_quantity, reserved_quantity, sold_quantity,
             attribute_revision, origin_zip, seller_name, seller_email, is_demo, image_urls_json,
             folder_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             item_id,
+            uid,
             sku,
             title,
             payload.get("description") or f"Used {title} in verified working condition.",
@@ -1005,25 +1067,25 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             now,
         ),
     )
-    sync_item_across_enabled_marketplaces(item_id, reason="item_created", db_path=db_path)
-    log_sync_event("item_created", f"Created {sku}: {title}", item_id=item_id, db_path=db_path)
-    return row_to_dict(conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone())
+    sync_item_across_enabled_marketplaces(item_id, reason="item_created", db_path=db_path, user_id=uid)
+    log_sync_event("item_created", f"Created {sku}: {title}", item_id=item_id, db_path=db_path, user_id=uid)
+    return row_to_dict(conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone())
 
 
 def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] = None,
                                materials_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Execute sale via Paxos consensus, optimize shipping, and generate PDFs + email receipt."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
     item_id = payload["item_id"]
     marketplace_id = payload["marketplace_id"]
     reservation_id = payload.get("reservation_id")
 
-    item_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
-    mp_row = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
-    if not item_row or not mp_row:
+    item_row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
+    mp = get_user_marketplace(marketplace_id, db_path=db_path, user_id=uid)
+    if not item_row or not mp:
         raise ValueError("Valid item_id and marketplace_id are required.")
     item = row_to_dict(item_row)
-    mp = row_to_dict(mp_row)
 
     # Atomic Paxos sale commit BEFORE creating order/labels
     commit_sale_consensus(
@@ -1032,6 +1094,7 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
         quantity=1,
         reservation_id=reservation_id,
         db_path=db_path,
+        user_id=uid,
     )
 
     prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
@@ -1080,6 +1143,7 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
 
     order_dict = {
         "id": order_id,
+        "user_id": uid,
         "order_number": order_number,
         "item_id": item_id,
         "marketplace_id": marketplace_id,
@@ -1110,7 +1174,7 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
     conn.execute(
         """
         INSERT INTO orders (
-            id, order_number, item_id, item_title_snapshot, item_sku_snapshot, item_snapshot_json,
+            id, user_id, order_number, item_id, item_title_snapshot, item_sku_snapshot, item_snapshot_json,
             marketplace_id, buyer_name, buyer_email,
             ship_street, ship_city, ship_state, ship_zip,
             sale_price, buyer_shipping_paid, estimated_tax,
@@ -1118,10 +1182,11 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
             shipping_carrier, shipping_service, shipping_provider, shipping_cost,
             shipping_savings_vs_default, tracking_number, net_payout,
             label_pdf_path, insert_pdf_path, receipt_pdf_path, email_eml_path, email_sent, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             order_id,
+            uid,
             order_number,
             item_id,
             item["title"],
@@ -1166,9 +1231,10 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
         marketplace_id=marketplace_id,
         details={"order_number": order_number, "net_payout": net_payout, "email_mode": smtp_res["mode"]},
         db_path=db_path,
+        user_id=uid,
     )
 
-    saved = row_to_dict(conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
+    saved = row_to_dict(conn.execute("SELECT * FROM orders WHERE id = ? AND user_id = ?", (order_id, uid)).fetchone())
     saved["marketplace_fee_breakdown"] = fee_calc
     saved["shipping_comparison"] = ship_opt
     saved["email_status"] = smtp_res
@@ -1176,8 +1242,54 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
     return saved
 
 
+_PUBLIC_GET_EXACT = {
+    "/healthz",
+    "/favicon.ico",
+    "/privacy",
+    "/terms",
+    "/api/auth/config",
+    "/api/webhooks/ebay/account-deletion",
+    "/api/extensions/fb-marketplace-autofill.zip",
+    "/",
+    "/index.html",
+    "/app.js",
+    "/styles.css",
+}
+_PUBLIC_POST_EXACT = {
+    "/api/webhooks/ebay/account-deletion",
+    "/api/webhooks/facebook/data-deletion",
+    "/api/auth/session-cookie",
+    "/api/auth/logout",
+}
+
+
+def _render_legal_page(title: str, body_html: str) -> bytes:
+    doc = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{html.escape(title)} — ToneVault Crosslist</title>
+  <style>
+    body {{ font-family: Inter, system-ui, -apple-system, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #1d2428; background: #f8fafb; }}
+    h1 {{ color: #0f766e; }}
+    a {{ color: #0f766e; }}
+    .card {{ background: #fff; border: 1px solid #d7e0e3; border-radius: 14px; padding: 28px; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>{html.escape(title)}</h1>
+    {body_html}
+    <p style="margin-top:24px"><a href="/">&larr; Back to ToneVault Crosslist</a></p>
+  </div>
+</body>
+</html>"""
+    return doc.encode("utf-8")
+
+
 class CrosslistRequestHandler(BaseHTTPRequestHandler):
-    """REST + static file HTTP handler."""
+    """REST + static file HTTP handler with multi-user Supabase Auth & invite-only allowlist."""
 
     server_version = "ToneVaultCrosslist/1.0"
 
@@ -1185,12 +1297,19 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
         # Suppress noisy access logs during normal operation
         pass
 
-    def _send_json(self, status: int, payload: Any) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        extra_headers: Optional[List[Tuple[str, str]]] = None,
+    ) -> None:
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        for hk, hv in extra_headers or []:
+            self.send_header(hk, hv)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -1211,33 +1330,137 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
-    def _enforce_access_gate(self, path: str) -> bool:
-        if path in ("/healthz", "/api/webhooks/ebay/account-deletion"):
-            return True
-        if not _check_cf_access_authorized(self.headers):
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cloudflare Access authentication required."})
-            return False
-        return True
+    def _is_public_route(self, method: str, path: str) -> bool:
+        if method == "GET":
+            if path in _PUBLIC_GET_EXACT:
+                return True
+            if re.fullmatch(r"/api/oauth/[^/]+/callback", path):
+                return True
+        elif method == "POST":
+            if path in _PUBLIC_POST_EXACT:
+                return True
+        return False
+
+    def _authenticate_or_reject(self, method: str, path: str) -> Optional[Dict[str, Any]]:
+        """Authenticate request via Supabase JWT/API token (when enabled) or legacy CF Access gate."""
+        if not is_supabase_auth_enabled():
+            if path in (
+                "/healthz",
+                "/privacy",
+                "/terms",
+                "/api/auth/config",
+                "/api/webhooks/ebay/account-deletion",
+                "/api/webhooks/facebook/data-deletion",
+            ):
+                return {"id": DEFAULT_USER_ID, "email": "local@tonevault.local", "display_name": "Local Owner", "role": "admin"}
+            if not _check_cf_access_authorized(self.headers):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cloudflare Access authentication required."})
+                return None
+            return {"id": DEFAULT_USER_ID, "email": "local@tonevault.local", "display_name": "Local Owner", "role": "admin"}
+
+        if self._is_public_route(method, path):
+            return {"id": DEFAULT_USER_ID, "email": "", "display_name": "", "role": "public"}
+
+        try:
+            return authenticate_request(self.headers)
+        except AuthRequiredError as exc:
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc), "code": "auth_required"})
+            return None
+        except InviteOnlyAccessError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc), "code": "invite_only"})
+            return None
+
+    def _require_admin(self, user: Dict[str, Any]) -> None:
+        if user.get("role") != "admin":
+            raise AdminRequiredError("Administrator access is required for this action.")
+
+    def _session_cookie_header(self, token: str, clear: bool = False) -> Tuple[str, str]:
+        base_url = _resolve_public_base_url(self.headers)
+        secure_flag = "; Secure" if base_url.startswith("https://") else ""
+        if clear:
+            return ("Set-Cookie", f"tv_access_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{secure_flag}")
+        safe_tok = re.sub(r"[^A-Za-z0-9._-]", "", str(token or ""))
+        return ("Set-Cookie", f"tv_access_token={safe_tok}; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax{secure_flag}")
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
 
-        if not self._enforce_access_gate(path):
+        user = self._authenticate_or_reject("GET", path)
+        if user is None:
             return
+        self._current_user = user
 
+        with user_scope(user["id"]):
+            self._handle_get(path, qs, user)
+
+    def _handle_get(self, path: str, qs: Dict[str, List[str]], user: Dict[str, Any]) -> None:
         try:
             if path == "/healthz":
                 conn = get_connection()
                 conn.execute("SELECT 1").fetchone()
                 return self._send_json(HTTPStatus.OK, {"status": "ok"})
 
+            if path == "/privacy":
+                return self._send_bytes(
+                    HTTPStatus.OK,
+                    "text/html; charset=utf-8",
+                    _render_legal_page(
+                        "Privacy Policy",
+                        "<p>ToneVault Crosslist is a private invite-only multi-marketplace inventory management tool.</p>"
+                        "<p><strong>Data we store:</strong> Your authentication email/ID (via Supabase Auth), your private inventory listings, "
+                        "shipping preferences, and encrypted marketplace API tokens solely to synchronize your own listings across marketplaces you connect.</p>"
+                        "<p><strong>Data deletion:</strong> You may disconnect any marketplace or request full account deletion at any time by contacting the instance administrator.</p>",
+                    ),
+                )
+
+            if path == "/terms":
+                return self._send_bytes(
+                    HTTPStatus.OK,
+                    "text/html; charset=utf-8",
+                    _render_legal_page(
+                        "Terms of Service",
+                        "<p>ToneVault Crosslist is provided to invited beta users on an as-is basis for managing personal inventory across supported marketplaces.</p>"
+                        "<p>You are responsible for compliance with the seller terms and policies of Reverb, eBay, Etsy, Depop, Facebook Marketplace, and any other channel you connect.</p>",
+                    ),
+                )
+
+            if path == "/api/auth/config":
+                return self._send_json(HTTPStatus.OK, get_public_auth_config())
+
+            if path == "/api/auth/me":
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "user": {
+                            "id": user.get("id"),
+                            "email": user.get("email"),
+                            "display_name": user.get("display_name"),
+                            "role": user.get("role"),
+                        },
+                        "auth": get_public_auth_config(),
+                    },
+                )
+
+            if path == "/api/auth/tokens":
+                return self._send_json(HTTPStatus.OK, {"tokens": list_user_api_tokens()})
+
+            if path == "/api/admin/invites":
+                self._require_admin(user)
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "invites": list_invited_emails(),
+                        "users": list_registered_users(),
+                    },
+                )
+
             if path == "/api/webhooks/ebay/account-deletion":
                 challenge_code = qs.get("challenge_code", [""])[0].strip()
                 if not challenge_code:
                     return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing challenge_code parameter."})
-                verification_token = str(get_app_settings().get("ebay_verification_token") or "").strip()
+                verification_token = str(get_app_settings(user_id=DEFAULT_USER_ID).get("ebay_verification_token") or "").strip()
                 if not verification_token:
                     return self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "eBay verification token not configured."})
                 endpoint_url = (
@@ -1256,7 +1479,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, {"challengeResponse": digest})
 
             if path == "/api/state":
-                return self._send_json(HTTPStatus.OK, build_dashboard_state())
+                return self._send_json(HTTPStatus.OK, build_dashboard_state(current_user=user))
 
             if path == "/api/settings":
                 return self._send_json(HTTPStatus.OK, {"settings": get_app_settings()})
@@ -1345,6 +1568,8 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             if m:
                 try:
                     zres = build_item_photos_zip(item_id=m.group(1))
+                except KeyError as exc:
+                    return self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                 except RuntimeError as exc:
                     return self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
                 raw_zip = zres["zip_bytes"]
@@ -1404,13 +1629,21 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/orders/([^/]+)/materials/(label|insert|receipt|email)\.(pdf|html|eml)", path)
             if m:
                 order_id, kind, ext = m.group(1), m.group(2), m.group(3)
+                uid = get_active_user_id()
                 conn = get_connection()
-                ord_row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+                ord_row = conn.execute(
+                    "SELECT * FROM orders WHERE id = ? AND user_id = ?",
+                    (order_id, uid),
+                ).fetchone()
                 if not ord_row:
                     return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Order not found"})
                 order = row_to_dict(ord_row)
                 order["marketplace_fee_breakdown"] = json.loads(order.pop("marketplace_fee_breakdown_json") or "{}")
-                item_row = conn.execute("SELECT * FROM items WHERE id = ?", (order["item_id"],)).fetchone() if order.get("item_id") else None
+                item_row = (
+                    conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (order["item_id"], uid)).fetchone()
+                    if order.get("item_id")
+                    else None
+                )
                 item = row_to_dict(item_row) if item_row else json.loads(order.get("item_snapshot_json") or "{}")
                 if not item:
                     item = {
@@ -1465,6 +1698,12 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             ctype, _ = mimetypes.guess_type(str(target))
             return self._send_bytes(HTTPStatus.OK, ctype or "application/octet-stream", raw_bytes)
 
+        except AdminRequiredError as exc:
+            return self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+        except AuthRequiredError as exc:
+            return self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc)})
+        except InviteOnlyAccessError as exc:
+            return self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc), "code": "invite_only"})
         except ValueError as exc:
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception as exc:
@@ -1474,11 +1713,81 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        if not self._enforce_access_gate(path):
+        user = self._authenticate_or_reject("POST", path)
+        if user is None:
             return
+        self._current_user = user
 
+        with user_scope(user["id"]):
+            self._handle_post(path, user)
+
+    def _handle_post(self, path: str, user: Dict[str, Any]) -> None:
         try:
             body = self._read_json()
+
+            if path == "/api/auth/session-cookie":
+                raw_token = str(body.get("access_token") or "").strip()
+                if not raw_token:
+                    auth_hdr = str(self.headers.get("Authorization") or "").strip()
+                    if auth_hdr.lower().startswith("bearer "):
+                        raw_token = auth_hdr[7:].strip()
+                if is_supabase_auth_enabled():
+                    verified_user = authenticate_request({"Authorization": f"Bearer {raw_token}"})
+                    return self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "user": {
+                                "id": verified_user.get("id"),
+                                "email": verified_user.get("email"),
+                                "display_name": verified_user.get("display_name"),
+                                "role": verified_user.get("role"),
+                            },
+                        },
+                        extra_headers=[self._session_cookie_header(raw_token)],
+                    )
+                return self._send_json(HTTPStatus.OK, {"ok": True, "user": user})
+
+            if path == "/api/auth/logout":
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True},
+                    extra_headers=[self._session_cookie_header("", clear=True)],
+                )
+
+            if path == "/api/auth/tokens":
+                created = create_user_api_token(label=str(body.get("label") or "Chrome Extension"))
+                return self._send_json(
+                    HTTPStatus.CREATED,
+                    {"token": created, "tokens": list_user_api_tokens()},
+                )
+
+            if path == "/api/admin/invites":
+                self._require_admin(user)
+                invite = add_invited_email(
+                    email=str(body.get("email") or ""),
+                    role=str(body.get("role") or "user"),
+                    invited_by=str(user.get("email") or "admin"),
+                    note=str(body.get("note") or ""),
+                )
+                return self._send_json(
+                    HTTPStatus.CREATED,
+                    {"invite": invite, "invites": list_invited_emails(), "users": list_registered_users()},
+                )
+
+            if path == "/api/webhooks/facebook/data-deletion":
+                conf_code = f"tv-fbdel-{uuid.uuid4().hex[:10]}"
+                status_url = f"{_resolve_public_base_url(self.headers)}/privacy?deletion_code={conf_code}"
+                log_sync_event(
+                    "facebook_data_deletion_received",
+                    f"Acknowledged Facebook data deletion callback ({conf_code})",
+                    marketplace_id="facebook",
+                    details={"confirmation_code": conf_code},
+                )
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {"url": status_url, "confirmation_code": conf_code},
+                )
 
             if path == "/api/webhooks/ebay/account-deletion":
                 meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
@@ -1792,6 +2101,12 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
+        except AdminRequiredError as exc:
+            return self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+        except AuthRequiredError as exc:
+            return self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc), "code": "auth_required"})
+        except InviteOnlyAccessError as exc:
+            return self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc), "code": "invite_only"})
         except MarketplaceAuthError as exc:
             return self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc)})
         except PermissionError as exc:
@@ -1805,28 +2120,75 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
-        if not self._enforce_access_gate(parsed.path):
+        user = self._authenticate_or_reject("DELETE", parsed.path)
+        if user is None:
             return
-        m_folder = re.fullmatch(r"/api/folders/([^/]+)", parsed.path)
-        if m_folder:
-            try:
+        self._current_user = user
+        with user_scope(user["id"]):
+            self._handle_delete(parsed.path, user)
+
+    def _handle_delete(self, path: str, user: Dict[str, Any]) -> None:
+        try:
+            m_tok = re.fullmatch(r"/api/auth/tokens/([^/]+)", path)
+            if m_tok:
+                res = revoke_user_api_token(m_tok.group(1))
+                return self._send_json(HTTPStatus.OK, {**res, "tokens": list_user_api_tokens()})
+
+            m_inv = re.fullmatch(r"/api/admin/invites/(.+)", path)
+            if m_inv:
+                self._require_admin(user)
+                target_email = unquote(m_inv.group(1))
+                res = remove_invited_email(target_email, acting_email=str(user.get("email") or ""))
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {**res, "invites": list_invited_emails(), "users": list_registered_users()},
+                )
+
+            m_folder = re.fullmatch(r"/api/folders/([^/]+)", path)
+            if m_folder:
                 res = delete_folder(m_folder.group(1))
-                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
-            except ValueError as exc:
-                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-        m = re.fullmatch(r"/api/marketplaces/([^/]+)/auth", parsed.path)
-        if not m:
-            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
-        clear_marketplace_credentials(m.group(1))
-        return self._send_json(HTTPStatus.OK, {"cleared": True, "state": build_dashboard_state()})
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
+
+            m = re.fullmatch(r"/api/marketplaces/([^/]+)/auth", path)
+            if not m:
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
+            clear_marketplace_credentials(m.group(1))
+            return self._send_json(HTTPStatus.OK, {"cleared": True, "state": build_dashboard_state(current_user=user)})
+        except AdminRequiredError as exc:
+            return self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+        except ValueError as exc:
+            return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
     def do_PATCH(self) -> None:
         parsed = urlparse(self.path)
-        if not self._enforce_access_gate(parsed.path):
+        user = self._authenticate_or_reject("PATCH", parsed.path)
+        if user is None:
             return
-        m_folder = re.fullmatch(r"/api/folders/([^/]+)", parsed.path)
-        if m_folder:
-            try:
+        self._current_user = user
+        with user_scope(user["id"]):
+            self._handle_patch(parsed.path, user)
+
+    def _handle_patch(self, path: str, user: Dict[str, Any]) -> None:
+        try:
+            m_user = re.fullmatch(r"/api/admin/users/([^/]+)", path)
+            if m_user:
+                self._require_admin(user)
+                body = self._read_json()
+                updated_user = update_registered_user(
+                    m_user.group(1),
+                    role=body.get("role"),
+                    is_active=body.get("is_active"),
+                    acting_user_id=str(user.get("id") or ""),
+                )
+                return self._send_json(
+                    HTTPStatus.OK,
+                    {"user": updated_user, "invites": list_invited_emails(), "users": list_registered_users()},
+                )
+
+            m_folder = re.fullmatch(r"/api/folders/([^/]+)", path)
+            if m_folder:
                 body = self._read_json()
                 folder = update_folder(
                     m_folder.group(1),
@@ -1834,13 +2196,11 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     icon=body.get("icon"),
                     color=body.get("color"),
                 )
-                return self._send_json(HTTPStatus.OK, {"folder": folder, "state": build_dashboard_state()})
-            except ValueError as exc:
-                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-        m = re.fullmatch(r"/api/items/([^/]+)", parsed.path)
-        if not m:
-            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
-        try:
+                return self._send_json(HTTPStatus.OK, {"folder": folder, "state": build_dashboard_state(current_user=user)})
+
+            m = re.fullmatch(r"/api/items/([^/]+)", path)
+            if not m:
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
             body = self._read_json()
             item_id = m.group(1)
             updated = update_item_attributes(item_id, body, source="app")
@@ -1848,16 +2208,26 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             live_sync = sync_item_live_channels(item_id) if has_non_folder else {"synced_count": 0, "error_count": 0, "synced": [], "errors": []}
             return self._send_json(
                 HTTPStatus.OK,
-                {"item": updated, "live_sync": live_sync, "state": build_dashboard_state()},
+                {"item": updated, "live_sync": live_sync, "state": build_dashboard_state(current_user=user)},
             )
+        except AdminRequiredError as exc:
+            return self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
         except ValueError as exc:
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
     def do_PUT(self) -> None:
         parsed = urlparse(self.path)
-        if not self._enforce_access_gate(parsed.path):
+        user = self._authenticate_or_reject("PUT", parsed.path)
+        if user is None:
             return
-        if parsed.path == "/api/settings":
+        self._current_user = user
+        with user_scope(user["id"]):
+            self._handle_put(parsed.path, user)
+
+    def _handle_put(self, path: str, user: Dict[str, Any]) -> None:
+        if path == "/api/settings":
             try:
                 body = self._read_json()
                 saved = update_app_settings(
@@ -1871,7 +2241,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     )
                 return self._send_json(
                     HTTPStatus.OK,
-                    {"settings": saved, "etsy_sync": etsy_sync, "state": build_dashboard_state()},
+                    {"settings": saved, "etsy_sync": etsy_sync, "state": build_dashboard_state(current_user=user)},
                 )
             except MarketplaceAuthError as exc:
                 return self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc)})
@@ -1880,7 +2250,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
-        m = re.fullmatch(r"/api/items/([^/]+)/pricing/([^/]+)", parsed.path)
+        m = re.fullmatch(r"/api/items/([^/]+)/pricing/([^/]+)", path)
         if not m:
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
         try:
@@ -1893,13 +2263,13 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 ref_marketplace_id=body.get("ref_marketplace_id"),
                 percent_of_ref=float(body["percent_of_ref"]) if body.get("percent_of_ref") not in (None, "") else None,
             )
-            return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
+            return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
         except (ValueError, CircularPricingError, KeyError) as exc:
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
 
 def start_background_workers(stop_event: threading.Event) -> threading.Thread:
-    """Run periodic 60-min cart lease expiration and marketplace attribute polling."""
+    """Run periodic 60-min cart lease expiration, OAuth refresh, and per-tenant marketplace polling."""
 
     def _loop() -> None:
         tick = 0
@@ -1908,10 +2278,20 @@ def start_background_workers(stop_event: threading.Event) -> threading.Thread:
                 expire_stale_cart_reservations()
                 if tick % 5 == 0:
                     refresh_expiring_oauth_tokens()
-                    poll_marketplaces_for_attribute_changes()
-                    poll_live_marketplace_orders()
+                    for uid in list_active_tenant_user_ids():
+                        with user_scope(uid):
+                            try:
+                                poll_marketplaces_for_attribute_changes(user_id=uid)
+                                poll_live_marketplace_orders()
+                            except Exception:
+                                pass
                 if tick % 10 == 0:
-                    refresh_ebay_eligible_offers()
+                    for uid in list_active_tenant_user_ids():
+                        with user_scope(uid):
+                            try:
+                                refresh_ebay_eligible_offers()
+                            except Exception:
+                                pass
             except Exception:
                 pass
             tick += 1

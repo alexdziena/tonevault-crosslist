@@ -21,6 +21,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from auth import decrypt_secret, encrypt_secret, get_active_user_id, user_scope
 from db import get_connection, log_sync_event, row_to_dict
 
 
@@ -28,8 +29,9 @@ class MarketplaceAuthError(PermissionError):
     """Raised when seller credentials are missing, invalid, or rejected upstream."""
 
 
-# In-memory PKCE/OAuth state store for browser OAuth redirects
+# Fallback in-memory PKCE/OAuth state store (primary storage is the DB oauth_states table)
 _OAUTH_STATES: Dict[str, Dict[str, Any]] = {}
+_OAUTH_STATE_TTL_SECONDS = 1200.0
 
 # Standard OAuth access-token lifetimes for marketplaces requiring periodic refresh
 _DEFAULT_TOKEN_TTL_SECONDS: Dict[str, int] = {
@@ -48,16 +50,26 @@ _EBAY_OAUTH_SCOPES = (
 )
 _DEPOP_OAUTH_SCOPES = "products_read+products_write+orders_read+orders_write+shop_read"
 _REFRESH_LOCKS_GUARD = threading.Lock()
-_REFRESH_LOCKS: Dict[str, threading.Lock] = {}
+_REFRESH_LOCKS: Dict[Tuple[str, str], threading.Lock] = {}
 
 
-def _get_refresh_lock(marketplace_id: str) -> threading.Lock:
+def _get_refresh_lock(marketplace_id: str, user_id: Optional[str] = None) -> threading.Lock:
+    key = (get_active_user_id(user_id), marketplace_id)
     with _REFRESH_LOCKS_GUARD:
-        lock = _REFRESH_LOCKS.get(marketplace_id)
+        lock = _REFRESH_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
-            _REFRESH_LOCKS[marketplace_id] = lock
+            _REFRESH_LOCKS[key] = lock
         return lock
+
+
+def _decrypt_cred_dict(cred: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of a marketplace_credentials row with sensitive tokens decrypted."""
+    out = dict(cred)
+    for field in ("access_token", "refresh_token", "api_secret"):
+        if out.get(field):
+            out[field] = decrypt_secret(out[field])
+    return out
 
 
 AUTH_SPECS: Dict[str, Dict[str, Any]] = {
@@ -374,13 +386,18 @@ def _resolve_store_and_api_urls(
     return store_url, api_url
 
 
-def get_auth_status_for_marketplace(marketplace_id: str, db_path: Optional[Path] = None) -> Dict[str, Any]:
+def get_auth_status_for_marketplace(
+    marketplace_id: str,
+    db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Return masked authentication status + spec for UI display (never leaks full tokens)."""
+    uid = get_active_user_id(user_id)
     spec = AUTH_SPECS.get(marketplace_id, {"supports_live_api": False, "fields": []})
     conn = get_connection(db_path)
     row = conn.execute(
-        "SELECT * FROM marketplace_credentials WHERE marketplace_id = ?",
-        (marketplace_id,),
+        "SELECT * FROM marketplace_credentials WHERE user_id = ? AND marketplace_id = ?",
+        (uid, marketplace_id),
     ).fetchone()
     if not row:
         store_url, api_url = _resolve_store_and_api_urls(marketplace_id, spec, None)
@@ -399,7 +416,7 @@ def get_auth_status_for_marketplace(marketplace_id: str, db_path: Optional[Path]
             "api_portal_url": api_url,
             "spec": spec,
         }
-    cred = row_to_dict(row)
+    cred = _decrypt_cred_dict(row_to_dict(row))
     store_url, api_url = _resolve_store_and_api_urls(marketplace_id, spec, cred)
     return {
         "marketplace_id": marketplace_id,
@@ -418,14 +435,23 @@ def get_auth_status_for_marketplace(marketplace_id: str, db_path: Optional[Path]
     }
 
 
-def clear_marketplace_credentials(marketplace_id: str, db_path: Optional[Path] = None) -> None:
+def clear_marketplace_credentials(
+    marketplace_id: str,
+    db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
+) -> None:
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
-    conn.execute("DELETE FROM marketplace_credentials WHERE marketplace_id = ?", (marketplace_id,))
+    conn.execute(
+        "DELETE FROM marketplace_credentials WHERE user_id = ? AND marketplace_id = ?",
+        (uid, marketplace_id),
+    )
     log_sync_event(
         "marketplace_disconnected_auth",
         f"Cleared saved seller authentication credentials for {marketplace_id}",
         marketplace_id=marketplace_id,
         db_path=db_path,
+        user_id=uid,
     )
 
 
@@ -633,14 +659,15 @@ def save_and_verify_credentials(
     elif refresh_token and marketplace_id in _DEFAULT_TOKEN_TTL_SECONDS:
         token_expires_at = now + _DEFAULT_TOKEN_TTL_SECONDS[marketplace_id]
 
+    uid = get_active_user_id()
     conn = get_connection(db_path)
     conn.execute(
         """
         INSERT INTO marketplace_credentials (
-            marketplace_id, auth_mode, access_token, refresh_token, api_key, api_secret,
+            user_id, marketplace_id, auth_mode, access_token, refresh_token, api_key, api_secret,
             shop_or_user_id, account_label, use_sandbox, verified_at, token_expires_at, raw_profile_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(marketplace_id) DO UPDATE SET
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, marketplace_id) DO UPDATE SET
             auth_mode = excluded.auth_mode,
             access_token = excluded.access_token,
             refresh_token = CASE WHEN excluded.refresh_token != '' THEN excluded.refresh_token ELSE marketplace_credentials.refresh_token END,
@@ -654,12 +681,13 @@ def save_and_verify_credentials(
             raw_profile_json = excluded.raw_profile_json
         """,
         (
+            uid,
             marketplace_id,
             spec["auth_type"],
-            access_token,
-            refresh_token,
+            encrypt_secret(access_token),
+            encrypt_secret(refresh_token),
             api_key,
-            api_secret,
+            encrypt_secret(api_secret),
             shop_or_user_id,
             account_label,
             1 if use_sandbox else 0,
@@ -674,8 +702,9 @@ def save_and_verify_credentials(
         marketplace_id=marketplace_id,
         details={"account_label": account_label, "use_sandbox": use_sandbox, "has_refresh_token": bool(refresh_token)},
         db_path=db_path,
+        user_id=uid,
     )
-    return get_auth_status_for_marketplace(marketplace_id, db_path=db_path)
+    return get_auth_status_for_marketplace(marketplace_id, db_path=db_path, user_id=uid)
 
 
 def _normalize_etsy_api_key(api_key: str, api_secret: str = "") -> Tuple[str, str, str]:
@@ -698,8 +727,11 @@ def build_oauth_authorize_url(
     client_secret: str,
     redirect_uri: str,
     use_sandbox: bool = False,
+    db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> str:
     """Create an OAuth 2.0 (+ PKCE where supported) authorization URL for browser sign-in."""
+    uid = get_active_user_id(user_id)
     state_tok = secrets.token_urlsafe(24)
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -716,15 +748,32 @@ def build_oauth_authorize_url(
         stored_client_id = full_key
         stored_client_secret = secret
 
-    _OAUTH_STATES[state_tok] = {
+    now = time.time()
+    sess_payload = {
+        "user_id": uid,
         "marketplace_id": marketplace_id,
         "client_id": stored_client_id,
         "client_secret": stored_client_secret,
         "redirect_uri": redirect_uri,
         "verifier": verifier,
         "use_sandbox": use_sandbox,
-        "created_at": time.time(),
+        "created_at": now,
     }
+    _OAUTH_STATES[state_tok] = sess_payload
+    try:
+        conn = get_connection(db_path)
+        conn.execute("DELETE FROM oauth_states WHERE expires_at < ?", (now,))
+        db_payload = dict(sess_payload)
+        db_payload["client_secret"] = encrypt_secret(stored_client_secret)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO oauth_states (state_token, user_id, marketplace_id, payload_json, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (state_tok, uid, marketplace_id, json.dumps(db_payload), now, now + _OAUTH_STATE_TTL_SECONDS),
+        )
+    except Exception:
+        pass
 
     if marketplace_id == "reverb":
         host = "sandbox.reverb.com" if use_sandbox else "reverb.com"
@@ -792,12 +841,41 @@ def build_oauth_authorize_url(
     raise ValueError(f"OAuth2 redirect flow is not configured for {marketplace_id}")
 
 
-def exchange_oauth_code(state_tok: str, code: str, db_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Exchange OAuth authorization code for a live access token and verify identity."""
+def _pop_oauth_state(state_tok: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    now = time.time()
     sess = _OAUTH_STATES.pop(state_tok, None)
+    try:
+        conn = get_connection(db_path)
+        row = conn.execute("SELECT * FROM oauth_states WHERE state_token = ?", (state_tok,)).fetchone()
+        conn.execute("DELETE FROM oauth_states WHERE state_token = ? OR expires_at < ?", (state_tok, now))
+        if row:
+            if float(row["expires_at"]) < now:
+                return None
+            payload = json.loads(row["payload_json"] or "{}")
+            payload["user_id"] = row["user_id"]
+            payload["marketplace_id"] = row["marketplace_id"]
+            if payload.get("client_secret"):
+                payload["client_secret"] = decrypt_secret(payload["client_secret"])
+            return payload
+    except Exception:
+        pass
+    if sess and (now - float(sess.get("created_at") or now)) <= _OAUTH_STATE_TTL_SECONDS:
+        return sess
+    return None
+
+
+def exchange_oauth_code(state_tok: str, code: str, db_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Exchange OAuth authorization code for a live access token and verify identity under originating user_id."""
+    sess = _pop_oauth_state(state_tok, db_path=db_path)
     if not sess:
         raise MarketplaceAuthError("Invalid or expired OAuth state token.")
 
+    sess_uid = str(sess.get("user_id") or get_active_user_id())
+    with user_scope(sess_uid):
+        return _exchange_oauth_code_scoped(sess, code, db_path=db_path)
+
+
+def _exchange_oauth_code_scoped(sess: Dict[str, Any], code: str, db_path: Optional[Path] = None) -> Dict[str, Any]:
     mp_id = sess["marketplace_id"]
     use_sandbox = bool(sess["use_sandbox"])
     client_id = sess["client_id"]
@@ -935,18 +1013,20 @@ def refresh_marketplace_token(
     db_path: Optional[Path] = None,
     force: bool = False,
     lead_seconds: float = 300.0,
+    user_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Proactively refresh expiring OAuth access tokens (Etsy, eBay, Reverb) with per-channel locking."""
-    lock = _get_refresh_lock(marketplace_id)
+    """Proactively refresh expiring OAuth access tokens (Etsy, eBay, Reverb, Depop) with per-user+channel locking."""
+    uid = get_active_user_id(user_id)
+    lock = _get_refresh_lock(marketplace_id, user_id=uid)
     with lock:
         conn = get_connection(db_path)
         row = conn.execute(
-            "SELECT * FROM marketplace_credentials WHERE marketplace_id = ?",
-            (marketplace_id,),
+            "SELECT * FROM marketplace_credentials WHERE user_id = ? AND marketplace_id = ?",
+            (uid, marketplace_id),
         ).fetchone()
         if not row:
             return None
-        cred = row_to_dict(row)
+        cred = _decrypt_cred_dict(row_to_dict(row))
         refresh_tok = (cred.get("refresh_token") or "").strip()
         if not refresh_tok:
             return cred
@@ -1092,9 +1172,9 @@ def refresh_marketplace_token(
             """
             UPDATE marketplace_credentials
             SET access_token = ?, refresh_token = ?, verified_at = ?, token_expires_at = ?
-            WHERE marketplace_id = ?
+            WHERE user_id = ? AND marketplace_id = ?
             """,
-            (new_access, new_refresh, refreshed_now, new_expires_at, marketplace_id),
+            (encrypt_secret(new_access), encrypt_secret(new_refresh), refreshed_now, new_expires_at, uid, marketplace_id),
         )
         log_sync_event(
             "oauth_token_refreshed",
@@ -1103,6 +1183,7 @@ def refresh_marketplace_token(
             marketplace_id=marketplace_id,
             details={"expires_in": int(new_expires_in) if new_expires_in else None, "rotated_refresh": new_refresh != refresh_tok},
             db_path=db_path,
+            user_id=uid,
         )
         cred["access_token"] = new_access
         cred["refresh_token"] = new_refresh
@@ -1115,29 +1196,32 @@ def refresh_expiring_oauth_tokens(
     db_path: Optional[Path] = None,
     lead_seconds: float = 300.0,
 ) -> Dict[str, Any]:
-    """Scan all authenticated channels with refresh_tokens and proactively renew expiring tokens."""
+    """Scan all authenticated channels across all users with refresh_tokens and proactively renew expiring tokens."""
     conn = get_connection(db_path)
     rows = conn.execute(
-        "SELECT marketplace_id, verified_at, token_expires_at FROM marketplace_credentials WHERE refresh_token != ''"
+        "SELECT user_id, marketplace_id, verified_at, token_expires_at FROM marketplace_credentials WHERE refresh_token != ''"
     ).fetchall()
     refreshed: List[str] = []
     errors: List[Dict[str, str]] = []
     for row in rows:
+        uid = row["user_id"]
         mp_id = row["marketplace_id"]
         old_verified = row["verified_at"]
-        try:
-            updated = refresh_marketplace_token(mp_id, db_path=db_path, force=False, lead_seconds=lead_seconds)
-            if updated and updated.get("verified_at") != old_verified:
-                refreshed.append(mp_id)
-        except Exception as exc:
-            err_msg = str(exc)
-            errors.append({"marketplace_id": mp_id, "error": err_msg})
-            log_sync_event(
-                "oauth_token_refresh_error",
-                f"Failed to auto-refresh OAuth token for {mp_id}: {err_msg}",
-                marketplace_id=mp_id,
-                db_path=db_path,
-            )
+        with user_scope(uid):
+            try:
+                updated = refresh_marketplace_token(mp_id, db_path=db_path, force=False, lead_seconds=lead_seconds, user_id=uid)
+                if updated and updated.get("verified_at") != old_verified:
+                    refreshed.append(mp_id)
+            except Exception as exc:
+                err_msg = str(exc)
+                errors.append({"user_id": uid, "marketplace_id": mp_id, "error": err_msg})
+                log_sync_event(
+                    "oauth_token_refresh_error",
+                    f"Failed to auto-refresh OAuth token for {mp_id}: {err_msg}",
+                    marketplace_id=mp_id,
+                    db_path=db_path,
+                    user_id=uid,
+                )
     return {"refreshed": refreshed, "errors": errors}
 
 

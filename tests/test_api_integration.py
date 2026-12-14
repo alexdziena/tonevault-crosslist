@@ -1179,6 +1179,166 @@ def test_fb_pending_actions_api_and_extension_v12_zip(
     assert api_client.get(f"{live_server_url}/api/facebook-personal/pending-actions").json()["count"] == 0
 
 
+def test_supabase_multi_user_auth_invite_only_idor_and_api_tokens_api(live_server_url: str, api_client, monkeypatch) -> None:
+    """Verify full HTTP multi-user Supabase Auth lifecycle: public routes, 401 unauth, 403 invite-only, admin invite CRUD, User A vs User B IDOR prevention, session cookies, and API tokens."""
+    import time
+    import jwt as pyjwt
+
+    secret = "api-integration-hs256-secret-32bytes!"
+    monkeypatch.setenv("SUPABASE_URL", "https://api-test.supabase.co")
+    monkeypatch.setenv("SUPABASE_ANON_KEY", "anon-api-test-key")
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", secret)
+    monkeypatch.setenv("ADMIN_EMAILS", "owner@tonevault.test")
+
+    def _make_jwt(sub: str, email: str, name: str = "User") -> str:
+        return pyjwt.encode(
+            {
+                "sub": sub,
+                "email": email,
+                "aud": "authenticated",
+                "iss": "https://api-test.supabase.co/auth/v1",
+                "exp": int(time.time() + 3600),
+                "user_metadata": {"full_name": name},
+            },
+            secret,
+            algorithm="HS256",
+        )
+
+    # 1. Public routes remain accessible without auth
+    assert api_client.get(f"{live_server_url}/healthz").status_code == 200
+    assert api_client.get(f"{live_server_url}/privacy").status_code == 200
+    assert api_client.get(f"{live_server_url}/terms").status_code == 200
+    cfg = api_client.get(f"{live_server_url}/api/auth/config").json()
+    assert cfg["enabled"] is True
+    assert cfg["provider"] == "supabase"
+    fb_del = api_client.post(f"{live_server_url}/api/webhooks/facebook/data-deletion", json={})
+    assert fb_del.status_code == 200 and fb_del.json()["confirmation_code"].startswith("tv-fbdel-")
+
+    # 2. Protected routes reject unauthenticated requests (401) and non-invited users (403 invite_only)
+    r_unauth = api_client.get(f"{live_server_url}/api/state")
+    assert r_unauth.status_code == 401
+    assert r_unauth.json()["code"] == "auth_required"
+
+    stranger_tok = _make_jwt("sub-stranger", "uninvited@example.com")
+    r_stranger = api_client.get(
+        f"{live_server_url}/api/state",
+        headers={"Authorization": f"Bearer {stranger_tok}"},
+    )
+    assert r_stranger.status_code == 403
+    assert r_stranger.json()["code"] == "invite_only"
+
+    # 3. Admin signs in, creates an item, folder, and order, and invites a friend
+    admin_tok = _make_jwt("sub-owner-1", "owner@tonevault.test", "Owner Admin")
+    h_admin = {"Authorization": f"Bearer {admin_tok}"}
+
+    r_me = api_client.get(f"{live_server_url}/api/auth/me", headers=h_admin)
+    assert r_me.status_code == 200
+    assert r_me.json()["user"]["role"] == "admin"
+
+    assert api_client.post(
+        f"{live_server_url}/api/marketplaces/reverb/toggle",
+        headers=h_admin,
+        json={"enabled": True, "accepted_fee_disclosure": True},
+    ).status_code == 200
+
+    r_folder = api_client.post(f"{live_server_url}/api/folders", headers=h_admin, json={"name": "Owner Vault"})
+    assert r_folder.status_code == 201
+    admin_folder_id = r_folder.json()["folder"]["id"]
+
+    r_item = api_client.post(
+        f"{live_server_url}/api/items",
+        headers=h_admin,
+        json={"sku": "OWNER-ONLY-01", "title": "Owner Secret Guitar", "base_price": 1200.0, "folder_id": admin_folder_id},
+    )
+    assert r_item.status_code == 201
+    admin_item_id = r_item.json()["item"]["id"]
+
+    r_order = api_client.post(
+        f"{live_server_url}/api/orders",
+        headers=h_admin,
+        json={"item_id": admin_item_id, "marketplace_id": "reverb", "buyer_name": "Secret Buyer"},
+    )
+    assert r_order.status_code == 201
+    admin_order_id = r_order.json()["order"]["id"]
+
+    r_inv = api_client.post(
+        f"{live_server_url}/api/admin/invites",
+        headers=h_admin,
+        json={"email": "friend@band.test", "role": "user", "note": "Bassist"},
+    )
+    assert r_inv.status_code == 201
+    assert any(i["email"] == "friend@band.test" for i in r_inv.json()["invites"])
+
+    # 4. Invited Friend signs in -> sees empty isolated inventory, blocked from Admin APIs & Admin resources (IDOR!)
+    friend_tok = _make_jwt("sub-friend-2", "friend@band.test", "Band Friend")
+    h_friend = {"Authorization": f"Bearer {friend_tok}"}
+
+    r_fstate = api_client.get(f"{live_server_url}/api/state", headers=h_friend)
+    assert r_fstate.status_code == 200
+    assert r_fstate.json()["items"] == []
+    assert r_fstate.json()["orders"] == []
+    assert r_fstate.json()["current_user"]["role"] == "user"
+
+    # Non-admin blocked from admin endpoints (403)
+    assert api_client.get(f"{live_server_url}/api/admin/invites", headers=h_friend).status_code == 403
+    assert api_client.post(
+        f"{live_server_url}/api/admin/invites",
+        headers=h_friend,
+        json={"email": "hacker@bad.test"},
+    ).status_code == 403
+
+    # Strict IDOR prevention: Friend cannot PATCH/DELETE/download Admin's item, folder, photos, or order PDF
+    assert api_client.patch(
+        f"{live_server_url}/api/items/{admin_item_id}",
+        headers=h_friend,
+        json={"title": "Pwned"},
+    ).status_code == 400
+    assert api_client.delete(f"{live_server_url}/api/folders/{admin_folder_id}", headers=h_friend).status_code == 400
+    assert api_client.get(f"{live_server_url}/api/items/{admin_item_id}/photos.zip", headers=h_friend).status_code == 404
+    assert api_client.get(
+        f"{live_server_url}/api/orders/{admin_order_id}/materials/label.pdf",
+        headers=h_friend,
+    ).status_code == 404
+
+    # 5. Session cookie endpoint enables cookie-based PDF downloads for Admin's own order
+    r_cookie = api_client.post(
+        f"{live_server_url}/api/auth/session-cookie",
+        json={"access_token": admin_tok},
+    )
+    assert r_cookie.status_code == 200
+    assert "tv_access_token=" in r_cookie.headers.get("Set-Cookie", "")
+    r_pdf = api_client.get(
+        f"{live_server_url}/api/orders/{admin_order_id}/materials/label.pdf",
+        headers={"Cookie": f"tv_access_token={admin_tok}"},
+    )
+    assert r_pdf.status_code == 200
+    assert r_pdf.content.startswith(b"%PDF")
+
+    # 6. Friend creates & revokes a personal API token (Chrome Extension multi-user auth)
+    r_tok = api_client.post(
+        f"{live_server_url}/api/auth/tokens",
+        headers=h_friend,
+        json={"label": "Friend Chrome Ext"},
+    )
+    assert r_tok.status_code == 201
+    pat = r_tok.json()["token"]["token"]
+    tok_id = r_tok.json()["token"]["id"]
+    assert pat.startswith("tv_pat_")
+
+    r_pat_ok = api_client.get(
+        f"{live_server_url}/api/facebook-personal/pending-actions",
+        headers={"Authorization": f"Bearer {pat}"},
+    )
+    assert r_pat_ok.status_code == 200
+
+    assert api_client.delete(f"{live_server_url}/api/auth/tokens/{tok_id}", headers=h_friend).status_code == 200
+    assert api_client.get(
+        f"{live_server_url}/api/facebook-personal/pending-actions",
+        headers={"Authorization": f"Bearer {pat}"},
+    ).status_code == 401
+
+
+
 
 
 

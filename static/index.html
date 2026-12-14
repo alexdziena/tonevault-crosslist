@@ -29,7 +29,97 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <!-- Multi-User Supabase Auth Gate (shown only when SUPABASE_URL is configured and session is missing/blocked) -->
+  <div id="auth-screen" class="auth-screen" hidden>
+    <div class="auth-card">
+      <div class="auth-brand-row">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="material-symbols-rounded" aria-hidden="true">music_note</span>
+        </div>
+        <div>
+          <div class="eyebrow">TONEVAULT &bull; PRIVATE MULTI-USER BETA</div>
+          <h1 class="auth-title">Sign in to ToneVault</h1>
+        </div>
+      </div>
+
+      <div id="auth-alert" class="auth-alert" hidden role="alert"></div>
+
+      <!-- Primary Login / Sign-Up View -->
+      <div id="auth-main-view">
+        <div class="auth-oauth-stack" id="auth-oauth-buttons">
+          <button type="button" id="btn-auth-google" class="auth-provider-btn auth-google-btn">
+            <span class="material-symbols-rounded" aria-hidden="true">account_circle</span>
+            Continue with Google
+          </button>
+          <button type="button" id="btn-auth-facebook" class="auth-provider-btn auth-facebook-btn">
+            <span class="material-symbols-rounded" aria-hidden="true">public</span>
+            Continue with Facebook
+          </button>
+          <button type="button" id="btn-auth-passkey" class="auth-provider-btn auth-passkey-btn">
+            <span class="material-symbols-rounded" aria-hidden="true">passkey</span>
+            Sign in with Passkey
+          </button>
+        </div>
+
+        <div class="auth-divider"><span>or continue with email</span></div>
+
+        <form id="auth-email-form" class="auth-form">
+          <label class="auth-field">
+            <span>Email address</span>
+            <input type="email" id="auth-email-input" class="inline-input" autocomplete="username webauthn" placeholder="you@example.com" required />
+          </label>
+          <label class="auth-field" id="auth-password-wrap">
+            <span>Password</span>
+            <input type="password" id="auth-password-input" class="inline-input" autocomplete="current-password" placeholder="Enter your password" minlength="8" />
+          </label>
+          <div class="auth-form-actions">
+            <md-filled-button type="submit" id="btn-auth-submit" style="width:100%;">
+              <span id="auth-submit-label">Sign In</span>
+            </md-filled-button>
+          </div>
+          <div class="auth-mode-links">
+            <button type="button" id="btn-auth-toggle-mode" class="auth-link-btn">Need an account? Sign Up</button>
+            <button type="button" id="btn-auth-forgot" class="auth-link-btn">Forgot password?</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- TOTP 2FA Verification Challenge View -->
+      <div id="auth-mfa-view" hidden>
+        <p class="auth-mfa-note">
+          Two-factor authentication is enabled on your account. Enter the 6-digit code from your authenticator app.
+        </p>
+        <form id="auth-mfa-form" class="auth-form">
+          <label class="auth-field">
+            <span>6-Digit Authenticator Code</span>
+            <input type="text" id="auth-mfa-code" class="inline-input mono" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="123456" required />
+          </label>
+          <md-filled-button type="submit" id="btn-auth-mfa-verify" style="width:100%;">Verify &amp; Continue</md-filled-button>
+          <button type="button" id="btn-auth-mfa-signout" class="auth-link-btn" style="margin-top:8px;">Cancel &amp; Sign Out</button>
+        </form>
+      </div>
+
+      <!-- Invite-Only Blocked View -->
+      <div id="auth-blocked-view" hidden>
+        <div class="auth-blocked-box">
+          <span class="material-symbols-rounded" aria-hidden="true" style="font-size:32px;color:var(--md-sys-color-error);">lock</span>
+          <h2 style="margin:6px 0 4px;font-size:18px;">Invite-Only Private Beta</h2>
+          <p id="auth-blocked-msg" style="margin:0;font-size:13px;color:var(--md-sys-color-on-surface-variant);">
+            Your email is not on the ToneVault invite allowlist yet. Ask the administrator to invite your email address.
+          </p>
+        </div>
+        <md-outlined-button type="button" id="btn-auth-blocked-signout" style="width:100%;margin-top:12px;">
+          Sign Out &amp; Try Another Account
+        </md-outlined-button>
+      </div>
+
+      <div class="auth-footer">
+        Invite-only private beta &bull; <a href="/privacy" target="_blank" rel="noopener">Privacy</a> &bull; <a href="/terms" target="_blank" rel="noopener">Terms</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="app-shell" id="app-shell">
     <!-- Navigation Rail -->
     <aside class="nav-rail" aria-label="Primary navigation">
       <div class="brand-mark" title="ToneVault Crosslist" aria-hidden="true">
@@ -83,6 +173,18 @@
           <div class="status-pill" id="quorum-pill">
             <span class="dot"></span>
             <span id="quorum-pill-text">Paxos 3/3 Quorum Active</span>
+          </div>
+          <div class="user-account-bar" id="user-account-bar" hidden>
+            <span class="user-account-email" id="user-account-email"></span>
+            <span class="user-role-pill" id="user-role-pill" hidden>Admin</span>
+            <button type="button" class="user-action-btn" id="btn-open-security" title="2FA &amp; Passkey Security">
+              <span class="material-symbols-rounded" aria-hidden="true">verified_user</span>
+              Security
+            </button>
+            <button type="button" class="user-action-btn" id="btn-sign-out" title="Sign Out">
+              <span class="material-symbols-rounded" aria-hidden="true">logout</span>
+              Sign Out
+            </button>
           </div>
           <md-filled-tonal-button id="btn-run-poller">
             <md-icon slot="icon">sync</md-icon>
@@ -431,6 +533,15 @@
         <md-icon slot="icon">folder_delete</md-icon>
         Delete Folder
       </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Account Security Dialog (2FA TOTP & Passkeys) -->
+  <md-dialog id="security-dialog" class="wide-dialog">
+    <div slot="headline">Account Security — 2FA &amp; Passkeys</div>
+    <div slot="content" id="security-dialog-body" class="dialog-scroll"></div>
+    <div slot="actions">
+      <md-text-button id="btn-security-close">Close</md-text-button>
     </div>
   </md-dialog>
 

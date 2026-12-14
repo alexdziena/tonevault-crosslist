@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from auth import get_active_user_id
 from db import get_connection, log_sync_event, row_to_dict
 
 
@@ -489,6 +490,69 @@ def calculate_marketplace_fees(
     }
 
 
+def get_user_marketplaces(
+    db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
+    enabled_only: bool = False,
+) -> List[Dict[str, Any]]:
+    """Return marketplace catalog merged with per-user enabled, disclosure, payout, and polling state."""
+    uid = get_active_user_id(user_id)
+    conn = get_connection(db_path)
+    sql = """
+        SELECT
+            m.id, m.name, m.domain, m.is_primary,
+            COALESCE(um.enabled, 0) AS enabled,
+            COALESCE(um.fee_disclosure_accepted, 0) AS fee_disclosure_accepted,
+            m.supports_shipping, m.supports_local_pickup,
+            m.listing_fee_flat, m.commission_pct, m.payment_processing_pct,
+            m.payment_processing_flat, m.per_order_fee, m.commission_cap,
+            m.fee_on_shipping, m.fee_on_tax,
+            COALESCE(um.payout_mode, m.payout_mode) AS payout_mode,
+            m.cart_feasibility, m.cart_feasibility_note,
+            um.last_polled_at AS last_polled_at,
+            m.config_json
+        FROM marketplaces m
+        LEFT JOIN user_marketplaces um
+            ON um.marketplace_id = m.id AND um.user_id = ?
+    """
+    if enabled_only:
+        sql += " WHERE COALESCE(um.enabled, 0) = 1"
+    sql += " ORDER BY m.is_primary DESC, m.name ASC"
+    return [row_to_dict(r) for r in conn.execute(sql, (uid,)).fetchall()]
+
+
+def get_user_marketplace(
+    marketplace_id: str,
+    db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return a single marketplace row merged with per-user enabled/disclosure/payout state."""
+    uid = get_active_user_id(user_id)
+    conn = get_connection(db_path)
+    row = conn.execute(
+        """
+        SELECT
+            m.id, m.name, m.domain, m.is_primary,
+            COALESCE(um.enabled, 0) AS enabled,
+            COALESCE(um.fee_disclosure_accepted, 0) AS fee_disclosure_accepted,
+            m.supports_shipping, m.supports_local_pickup,
+            m.listing_fee_flat, m.commission_pct, m.payment_processing_pct,
+            m.payment_processing_flat, m.per_order_fee, m.commission_cap,
+            m.fee_on_shipping, m.fee_on_tax,
+            COALESCE(um.payout_mode, m.payout_mode) AS payout_mode,
+            m.cart_feasibility, m.cart_feasibility_note,
+            um.last_polled_at AS last_polled_at,
+            m.config_json
+        FROM marketplaces m
+        LEFT JOIN user_marketplaces um
+            ON um.marketplace_id = m.id AND um.user_id = ?
+        WHERE m.id = ?
+        """,
+        (uid, marketplace_id),
+    ).fetchone()
+    return row_to_dict(row) if row else None
+
+
 def get_marketplace_fee_disclosure(
     marketplace_id: str,
     sample_price: float = 500.0,
@@ -497,11 +561,9 @@ def get_marketplace_fee_disclosure(
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Build complete pre-enablement commission + hidden fee disclosure payload."""
-    conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
-    if not row:
+    mp = get_user_marketplace(marketplace_id, db_path=db_path)
+    if not mp:
         raise ValueError(f"Unknown marketplace: {marketplace_id}")
-    mp = row_to_dict(row)
     cash_calc = calculate_marketplace_fees(
         mp,
         item_price=sample_price,
@@ -744,12 +806,14 @@ def sync_item_across_enabled_marketplaces(
     fencing_token: Optional[int] = None,
     reason: str = "sync",
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Recompute prices & available inventory and propagate to all enabled marketplaces."""
+    """Recompute prices & available inventory and propagate to all enabled marketplaces for the item's owner."""
     from pricing import resolve_all_marketplace_prices
 
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
-    item_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    item_row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     if not item_row:
         return []
     item = row_to_dict(item_row)
@@ -758,14 +822,14 @@ def sync_item_across_enabled_marketplaces(
     if fencing_token is None:
         cur = conn.execute(
             """
-            INSERT INTO paxos_log (ballot, operation, item_id, payload_json, quorum_votes, status, created_at)
-            VALUES (0, ?, ?, ?, 3, 'sync_token', ?)
+            INSERT INTO paxos_log (user_id, ballot, operation, item_id, payload_json, quorum_votes, status, created_at)
+            VALUES (?, 0, ?, ?, ?, 3, 'sync_token', ?)
             """,
-            (f"SYNC:{reason}", item_id, json.dumps({"reason": reason}), time.time()),
+            (uid, f"SYNC:{reason}", item_id, json.dumps({"reason": reason}), time.time()),
         )
         fencing_token = int(cur.lastrowid)
 
-    enabled_mps = conn.execute("SELECT id, name FROM marketplaces WHERE enabled = 1").fetchall()
+    enabled_mps = get_user_marketplaces(db_path=db_path, user_id=uid, enabled_only=True)
     prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
     results = []
     for mp in enabled_mps:
@@ -822,6 +886,7 @@ def sync_item_across_enabled_marketplaces(
         fencing_token=fencing_token,
         details={"available_qty": available_qty, "reason": reason, "channels": [r["marketplace_id"] for r in results]},
         db_path=db_path,
+        user_id=uid,
     )
     return results
 
@@ -832,49 +897,63 @@ def toggle_marketplace(
     accepted_fee_disclosure: bool = False,
     payout_mode: Optional[str] = None,
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Enable or disable a marketplace; enabling requires explicit fee disclosure acknowledgment."""
+    """Enable or disable a marketplace for the active user; enabling requires explicit fee disclosure acknowledgment."""
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
-    if not row:
+    mp = get_user_marketplace(marketplace_id, db_path=db_path, user_id=uid)
+    if not mp:
         raise ValueError(f"Unknown marketplace: {marketplace_id}")
 
-    if enabled and not accepted_fee_disclosure and not row["fee_disclosure_accepted"]:
+    if enabled and not accepted_fee_disclosure and not mp["fee_disclosure_accepted"]:
         raise PermissionError(
             "Fee disclosure must be reviewed and acknowledged before enabling this marketplace."
         )
 
-    new_payout = payout_mode or row["payout_mode"]
+    new_payout = payout_mode or mp["payout_mode"]
     conn.execute(
         """
-        UPDATE marketplaces
-        SET enabled = ?,
-            fee_disclosure_accepted = CASE WHEN ? = 1 THEN 1 ELSE fee_disclosure_accepted END,
-            payout_mode = ?
-        WHERE id = ?
+        INSERT INTO user_marketplaces (user_id, marketplace_id, enabled, fee_disclosure_accepted, payout_mode)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, marketplace_id) DO UPDATE SET
+            enabled = excluded.enabled,
+            fee_disclosure_accepted = CASE WHEN excluded.fee_disclosure_accepted = 1 THEN 1 ELSE user_marketplaces.fee_disclosure_accepted END,
+            payout_mode = excluded.payout_mode
         """,
-        (1 if enabled else 0, 1 if accepted_fee_disclosure else 0, new_payout, marketplace_id),
+        (uid, marketplace_id, 1 if enabled else 0, 1 if accepted_fee_disclosure else 0, new_payout),
     )
 
-    items = conn.execute("SELECT id FROM items").fetchall()
+    items = conn.execute("SELECT id FROM items WHERE user_id = ?", (uid,)).fetchall()
     if enabled:
         for item_row in items:
-            sync_item_across_enabled_marketplaces(item_row["id"], reason=f"enabled_{marketplace_id}", db_path=db_path)
+            sync_item_across_enabled_marketplaces(
+                item_row["id"],
+                reason=f"enabled_{marketplace_id}",
+                db_path=db_path,
+                user_id=uid,
+            )
     else:
         conn.execute(
-            "UPDATE item_marketplace_listings SET status = 'channel_disabled', synced_quantity = 0 WHERE marketplace_id = ?",
-            (marketplace_id,),
+            """
+            UPDATE item_marketplace_listings
+            SET status = 'channel_disabled', synced_quantity = 0
+            WHERE marketplace_id = ?
+              AND item_id IN (SELECT id FROM items WHERE user_id = ?)
+            """,
+            (marketplace_id, uid),
         )
 
     log_sync_event(
         "marketplace_toggle",
-        f"{'Enabled' if enabled else 'Disabled'} {row['name']} (payout={new_payout})",
+        f"{'Enabled' if enabled else 'Disabled'} {mp['name']} (payout={new_payout})",
         marketplace_id=marketplace_id,
         details={"enabled": enabled, "payout_mode": new_payout},
         db_path=db_path,
+        user_id=uid,
     )
-    updated = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
-    return row_to_dict(updated)
+    updated = get_user_marketplace(marketplace_id, db_path=db_path, user_id=uid)
+    return updated or mp
 
 
 SYNCABLE_ATTRIBUTES = (
@@ -904,10 +983,12 @@ def update_item_attributes(
     updates: Dict[str, Any],
     source: str = "app",
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Update canonical item attributes and propagate changes across all listed marketplaces."""
+    """Update canonical item attributes for the active user and propagate changes across all listed marketplaces."""
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     if not row:
         raise ValueError(f"Item not found: {item_id}")
     item = row_to_dict(row)
@@ -922,7 +1003,10 @@ def update_item_attributes(
     if has_folder_update:
         raw_fid = str(updates.get("folder_id") or "").strip()
         if raw_fid:
-            frow = conn.execute("SELECT id FROM inventory_folders WHERE id = ?", (raw_fid,)).fetchone()
+            frow = conn.execute(
+                "SELECT id FROM inventory_folders WHERE id = ? AND user_id = ?",
+                (raw_fid, uid),
+            ).fetchone()
             if not frow:
                 raise ValueError(f"Folder not found: {raw_fid}")
             folder_val = raw_fid
@@ -947,8 +1031,8 @@ def update_item_attributes(
         if has_folder_update:
             set_clauses.append("folder_id = ?")
             values.append(folder_val)
-        values.append(item_id)
-        conn.execute(f"UPDATE items SET {', '.join(set_clauses)} WHERE id = ?", values)
+        values.extend([item_id, uid])
+        conn.execute(f"UPDATE items SET {', '.join(set_clauses)} WHERE id = ? AND user_id = ?", values)
 
         log_sync_event(
             "attribute_update",
@@ -957,12 +1041,16 @@ def update_item_attributes(
             marketplace_id=None if source == "app" else source,
             details={"source": source, "fields": filtered, "revision": new_rev},
             db_path=db_path,
+            user_id=uid,
         )
 
-        sync_item_across_enabled_marketplaces(item_id, reason=f"attr_update_{source}", db_path=db_path)
+        sync_item_across_enabled_marketplaces(item_id, reason=f"attr_update_{source}", db_path=db_path, user_id=uid)
     elif has_folder_update:
-        conn.execute("UPDATE items SET folder_id = ?, updated_at = ? WHERE id = ?", (folder_val, now, item_id))
-    updated_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+        conn.execute(
+            "UPDATE items SET folder_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            (folder_val, now, item_id, uid),
+        )
+    updated_row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     return row_to_dict(updated_row)
 
 
@@ -971,9 +1059,14 @@ def simulate_external_marketplace_edit(
     marketplace_id: str,
     updates: Dict[str, Any],
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Simulate an external edit made directly on a marketplace so the poller picks it up."""
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
+    owner_row = conn.execute("SELECT id FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
+    if not owner_row:
+        raise ValueError(f"Item not found: {item_id}")
     listing = conn.execute(
         "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
         (item_id, marketplace_id),
@@ -999,30 +1092,43 @@ def simulate_external_marketplace_edit(
         marketplace_id=marketplace_id,
         details={"updates": updates},
         db_path=db_path,
+        user_id=uid,
     )
     return {"queued": True, "snapshot": snapshot}
 
 
-def poll_marketplaces_for_attribute_changes(db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Poll enabled marketplaces for external attribute changes and propagate them globally."""
+def poll_marketplaces_for_attribute_changes(
+    db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Poll enabled marketplaces for the active user for external attribute changes and propagate them globally."""
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
     now = time.time()
-    enabled_mps = conn.execute("SELECT * FROM marketplaces WHERE enabled = 1").fetchall()
+    enabled_mps = get_user_marketplaces(db_path=db_path, user_id=uid, enabled_only=True)
     detected: List[Dict[str, Any]] = []
 
     for mp in enabled_mps:
         mp_id = mp["id"]
-        conn.execute("UPDATE marketplaces SET last_polled_at = ? WHERE id = ?", (now, mp_id))
+        conn.execute(
+            "UPDATE user_marketplaces SET last_polled_at = ? WHERE user_id = ? AND marketplace_id = ?",
+            (now, uid, mp_id),
+        )
         listings = conn.execute(
-            "SELECT * FROM item_marketplace_listings WHERE marketplace_id = ? AND status != 'channel_disabled'",
-            (mp_id,),
+            """
+            SELECT l.*
+            FROM item_marketplace_listings l
+            JOIN items i ON i.id = l.item_id
+            WHERE i.user_id = ? AND l.marketplace_id = ? AND l.status != 'channel_disabled'
+            """,
+            (uid, mp_id),
         ).fetchall()
         for lst in listings:
             snapshot = json.loads(lst["remote_snapshot_json"] or "{}")
             if not snapshot.get("_external_dirty"):
                 continue
 
-            item_row = conn.execute("SELECT * FROM items WHERE id = ?", (lst["item_id"],)).fetchone()
+            item_row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (lst["item_id"], uid)).fetchone()
             if not item_row:
                 continue
             item = row_to_dict(item_row)
@@ -1037,7 +1143,7 @@ def poll_marketplaces_for_attribute_changes(db_path: Optional[Path] = None) -> L
                 (json.dumps(snapshot), lst["id"]),
             )
             if diffs:
-                update_item_attributes(item["id"], diffs, source=mp_id, db_path=db_path)
+                update_item_attributes(item["id"], diffs, source=mp_id, db_path=db_path, user_id=uid)
                 detected.append(
                     {
                         "item_id": item["id"],

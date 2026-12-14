@@ -18,7 +18,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 echo "==> Installing base packages & unattended security upgrades"
 apt-get update -y
-apt-get install -y --no-install-recommends ca-certificates curl git gnupg python3 unattended-upgrades
+apt-get install -y --no-install-recommends ca-certificates curl git gnupg python3 python3-cryptography python3-jwt unattended-upgrades
 
 echo "==> Installing cloudflared from Cloudflare's official apt repository"
 install -d -m 0755 /usr/share/keyrings
@@ -52,18 +52,21 @@ if [[ ! -f "$CONF_DIR/env" ]]; then
   cp "$APP_DIR/deploy/gcp-e2-micro/env.example" "$CONF_DIR/env"
   chown tonevault:tonevault "$CONF_DIR/env"
   chmod 600 "$CONF_DIR/env"
-  echo "==> Created $CONF_DIR/env from template (edit PUBLIC_BASE_URL & REQUIRE_CF_ACCESS_EMAIL!)"
+  echo "==> Created $CONF_DIR/env from template (edit PUBLIC_BASE_URL & SUPABASE_URL/ADMIN_EMAILS!)"
 else
   echo "==> Preserving existing $CONF_DIR/env"
 fi
 
-echo "==> Installing systemd service & daily SQLite backup timer"
+echo "==> Installing systemd service, daily SQLite backup timer & Supabase keep-alive timer"
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault.service" /etc/systemd/system/tonevault.service
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.service" /etc/systemd/system/tonevault-backup.service
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.timer" /etc/systemd/system/tonevault-backup.timer
+cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-supabase-ping.service" /etc/systemd/system/tonevault-supabase-ping.service
+cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-supabase-ping.timer" /etc/systemd/system/tonevault-supabase-ping.timer
 systemctl daemon-reload
 systemctl enable --now tonevault.service
 systemctl enable --now tonevault-backup.timer
+systemctl enable --now tonevault-supabase-ping.timer
 
 echo "==> Verifying local health endpoint"
 for _ in $(seq 1 15); do

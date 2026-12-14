@@ -74,6 +74,17 @@ const state = {
   inventoryBanner: null,
   bulkPublishActivate: false,
   offerBannerDismissed: false,
+  authConfig: { enabled: false, provider: 'local' },
+  supabaseClient: null,
+  accessToken: '',
+  authMode: 'signin',
+  mfaFactorId: null,
+  adminInvites: [],
+  adminUsers: [],
+  adminLoaded: false,
+  apiTokens: [],
+  apiTokensLoaded: false,
+  newlyCreatedToken: null,
 };
 
 const TAB_TITLES = {
@@ -264,13 +275,26 @@ function formatLiveSyncSummary(liveSync) {
 }
 
 async function api(url, options = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  if (state.accessToken && !headers.Authorization) {
+    headers.Authorization = `Bearer ${state.accessToken}`;
+  }
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    credentials: 'same-origin',
     ...options,
+    headers,
   });
   const json = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(json.error || `HTTP ${res.status}`);
+    const err = new Error(json.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = json.code || '';
+    if (res.status === 401 && state.authConfig?.enabled) {
+      showAuthScreen('main', json.error || 'Please sign in to continue.');
+    } else if (res.status === 403 && json.code === 'invite_only' && state.authConfig?.enabled) {
+      showAuthScreen('blocked', json.error || 'Your email is not on the invite-only beta allowlist.');
+    }
+    throw err;
   }
   return json;
 }
@@ -278,6 +302,22 @@ async function api(url, options = {}) {
 async function refreshState() {
   state.data = await api('/api/state');
   renderAll();
+}
+
+function renderUserAccountBar() {
+  const bar = document.getElementById('user-account-bar');
+  if (!bar) return;
+  const authEnabled = Boolean(state.data?.auth?.enabled || state.authConfig?.enabled);
+  const cu = state.data?.current_user;
+  if (!authEnabled || !cu || !cu.email) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const emailEl = document.getElementById('user-account-email');
+  const roleEl = document.getElementById('user-role-pill');
+  if (emailEl) emailEl.textContent = cu.email;
+  if (roleEl) roleEl.hidden = cu.role !== 'admin';
 }
 
 function switchTab(tab, { updateHash = true } = {}) {
@@ -303,6 +343,7 @@ function switchTab(tab, { updateHash = true } = {}) {
 
 function renderAll() {
   if (!state.data) return;
+  renderUserAccountBar();
   renderKPIs();
   renderOfferPromptBanner();
   if (state.activeTab === 'marketplaces') renderMarketplaces();
@@ -4604,6 +4645,82 @@ function renderSettings() {
         </table>
       </div>
     </div>
+
+    ${state.data?.current_user?.role === 'admin' ? `
+    <div class="m3-card" id="admin-invites-card" style="margin-top:16px;">
+      <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <h3 style="margin:0;">Invite-Only Private Beta Access (Admin)</h3>
+          <p style="margin:4px 0 0;font-size:13px;color:var(--md-sys-color-on-surface-variant);">
+            Only invited emails can sign in when Supabase Auth is active. Each user gets their own isolated inventory, folders, marketplace credentials, and orders.
+          </p>
+        </div>
+        <span class="chip">${state.data?.auth?.enabled ? 'Supabase Auth Active' : 'Local Mode (Pre-Configure Invites)'}</span>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:14px;">
+        <label style="flex:2;min-width:200px;display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;">
+          <span>Friend / Bandmate Email</span>
+          <input type="email" id="invite-email-input" class="inline-input" placeholder="bandmate@example.com" />
+        </label>
+        <label style="min-width:120px;display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;">
+          <span>Role</span>
+          <select id="invite-role-select" class="inline-select">
+            <option value="user">Beta User</option>
+            <option value="admin">Admin</option>
+          </select>
+        </label>
+        <label style="flex:1;min-width:160px;display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;">
+          <span>Note (Optional)</span>
+          <input type="text" id="invite-note-input" class="inline-input" placeholder="Guitarist / friend" maxlength="140" />
+        </label>
+        <md-filled-button id="btn-add-invite" type="button">
+          <md-icon slot="icon">person_add</md-icon>
+          Add Invite
+        </md-filled-button>
+      </div>
+
+      <div id="admin-invites-list" style="margin-top:14px;">
+        <span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Loading invite allowlist…</span>
+      </div>
+    </div>
+    ` : ''}
+
+    <div class="m3-card" id="api-tokens-card" style="margin-top:16px;">
+      <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <h3 style="margin:0;">Chrome Extension API Tokens</h3>
+          <p style="margin:4px 0 0;font-size:13px;color:var(--md-sys-color-on-surface-variant);">
+            Generate a personal API token (<code>tv_pat_...</code>) to connect the Facebook Marketplace Chrome extension directly to your isolated ToneVault account.
+          </p>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:12px;">
+        <label style="flex:1;min-width:200px;display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;">
+          <span>Token Label</span>
+          <input type="text" id="api-token-label-input" class="inline-input" placeholder="MacBook Chrome Extension" value="Chrome Extension" maxlength="60" />
+        </label>
+        <md-filled-tonal-button id="btn-create-api-token" type="button">
+          <md-icon slot="icon">key</md-icon>
+          Generate Token
+        </md-filled-tonal-button>
+      </div>
+
+      ${state.newlyCreatedToken ? `
+        <div class="token-reveal-box" id="new-api-token-banner">
+          <div style="font-weight:700;margin-bottom:4px;">Copy this API token now — it will not be shown again:</div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <code class="mono" style="word-break:break-all;flex:1;">${esc(state.newlyCreatedToken.token)}</code>
+            <md-outlined-button id="btn-copy-new-api-token" type="button">Copy Token</md-outlined-button>
+          </div>
+        </div>
+      ` : ''}
+
+      <div id="api-tokens-list" style="margin-top:12px;">
+        <span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Loading API tokens…</span>
+      </div>
+    </div>
   `;
 
   const refreshProfilesBtn = document.getElementById('btn-refresh-etsy-profiles');
@@ -4623,6 +4740,224 @@ function renderSettings() {
   });
   document.getElementById('btn-copy-ebay-token')?.addEventListener('click', () => {
     copyText(document.getElementById('set-ebay-verify-token')?.value || '', 'eBay Verification Token');
+  });
+  document.getElementById('btn-copy-new-api-token')?.addEventListener('click', () => {
+    copyText(state.newlyCreatedToken?.token || '', 'API Token');
+  });
+
+  // Wire Invite-Only Beta Admin Card
+  const renderAdminInvitesContent = () => {
+    const host = document.getElementById('admin-invites-list');
+    if (!host) return;
+    const invites = state.adminInvites || [];
+    const users = state.adminUsers || [];
+    const invRows = invites.length
+      ? invites
+          .map(
+            (inv) => `
+          <tr>
+            <td><strong>${esc(inv.email)}</strong></td>
+            <td><span class="chip">${esc(inv.role)}</span></td>
+            <td>${esc(inv.note || '—')}</td>
+            <td style="text-align:right;">
+              <button type="button" class="user-action-btn btn-revoke-invite" data-email="${esc(inv.email)}">Revoke</button>
+            </td>
+          </tr>`
+          )
+          .join('')
+      : '<tr><td colspan="4" style="color:var(--md-sys-color-on-surface-variant);">No invited emails yet. Add emails above or set <code>ADMIN_EMAILS</code> on the server.</td></tr>';
+
+    const userRows = users.length
+      ? `
+      <h4 style="margin:16px 0 8px;font-size:13px;">Registered Beta Accounts (${users.length})</h4>
+      <div class="channel-table-wrap">
+        <table class="m3-table">
+          <thead><tr><th>Email</th><th>Role</th><th>Inventory</th><th>Status</th><th style="text-align:right;">Action</th></tr></thead>
+          <tbody>
+            ${users
+              .map(
+                (u) => `
+              <tr>
+                <td><strong>${esc(u.email)}</strong></td>
+                <td><span class="chip">${esc(u.role)}</span></td>
+                <td>${Number(u.item_count || 0)} SKU(s) &bull; ${Number(u.order_count || 0)} order(s)</td>
+                <td>${u.is_active ? '<span class="status-badge active">Active</span>' : '<span class="status-badge ended">Disabled</span>'}</td>
+                <td style="text-align:right;">
+                  <button type="button" class="user-action-btn btn-toggle-user-active" data-uid="${esc(u.id)}" data-active="${u.is_active ? '1' : '0'}">
+                    ${u.is_active ? 'Disable' : 'Re-enable'}
+                  </button>
+                </td>
+              </tr>`
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>`
+      : '';
+
+    host.innerHTML = `
+      <div class="channel-table-wrap">
+        <table class="m3-table">
+          <thead><tr><th>Invited Email</th><th>Role</th><th>Note</th><th style="text-align:right;">Action</th></tr></thead>
+          <tbody>${invRows}</tbody>
+        </table>
+      </div>
+      ${userRows}
+    `;
+
+    host.querySelectorAll('.btn-revoke-invite').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const em = btn.dataset.email;
+        try {
+          const res = await api(`/api/admin/invites/${encodeURIComponent(em)}`, { method: 'DELETE' });
+          state.adminInvites = res.invites || [];
+          state.adminUsers = res.users || [];
+          renderAdminInvitesContent();
+          showSnackbar(`Revoked invite for ${em}.`);
+        } catch (err) {
+          showSnackbar(err.message, true);
+        }
+      });
+    });
+
+    host.querySelectorAll('.btn-toggle-user-active').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const uid = btn.dataset.uid;
+        const currentlyActive = btn.dataset.active === '1';
+        try {
+          const res = await api(`/api/admin/users/${encodeURIComponent(uid)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ is_active: !currentlyActive }),
+          });
+          state.adminInvites = res.invites || [];
+          state.adminUsers = res.users || [];
+          renderAdminInvitesContent();
+          showSnackbar(`Updated account status.`);
+        } catch (err) {
+          showSnackbar(err.message, true);
+        }
+      });
+    });
+  };
+
+  if (state.data?.current_user?.role === 'admin') {
+    if (!state.adminLoaded) {
+      api('/api/admin/invites')
+        .then((res) => {
+          state.adminInvites = res.invites || [];
+          state.adminUsers = res.users || [];
+          state.adminLoaded = true;
+          renderAdminInvitesContent();
+        })
+        .catch(() => {});
+    } else {
+      renderAdminInvitesContent();
+    }
+
+    document.getElementById('btn-add-invite')?.addEventListener('click', async () => {
+      const emailInput = document.getElementById('invite-email-input');
+      const roleSelect = document.getElementById('invite-role-select');
+      const noteInput = document.getElementById('invite-note-input');
+      const email = (emailInput?.value || '').trim();
+      if (!email) {
+        showSnackbar('Enter an email address to invite.', true);
+        return;
+      }
+      try {
+        const res = await api('/api/admin/invites', {
+          method: 'POST',
+          body: JSON.stringify({
+            email,
+            role: roleSelect?.value || 'user',
+            note: noteInput?.value || '',
+          }),
+        });
+        state.adminInvites = res.invites || [];
+        state.adminUsers = res.users || [];
+        state.adminLoaded = true;
+        if (emailInput) emailInput.value = '';
+        if (noteInput) noteInput.value = '';
+        renderAdminInvitesContent();
+        showSnackbar(`Invited ${email} to ToneVault private beta.`);
+      } catch (err) {
+        showSnackbar(err.message, true);
+      }
+    });
+  }
+
+  // Wire Chrome Extension API Tokens Card
+  const renderApiTokensContent = () => {
+    const host = document.getElementById('api-tokens-list');
+    if (!host) return;
+    const tokens = state.apiTokens || [];
+    if (!tokens.length) {
+      host.innerHTML = '<div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">No API tokens created yet.</div>';
+      return;
+    }
+    host.innerHTML = `
+      <div class="channel-table-wrap">
+        <table class="m3-table">
+          <thead><tr><th>Label</th><th>Prefix</th><th>Last Used</th><th style="text-align:right;">Action</th></tr></thead>
+          <tbody>
+            ${tokens
+              .map(
+                (t) => `
+              <tr>
+                <td><strong>${esc(t.label)}</strong></td>
+                <td class="mono">${esc(t.token_prefix)}…</td>
+                <td>${t.last_used_at ? new Date(t.last_used_at * 1000).toLocaleString() : 'Never'}</td>
+                <td style="text-align:right;">
+                  <button type="button" class="user-action-btn btn-revoke-api-token" data-tid="${esc(t.id)}">Revoke</button>
+                </td>
+              </tr>`
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+    host.querySelectorAll('.btn-revoke-api-token').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const tid = btn.dataset.tid;
+        try {
+          const res = await api(`/api/auth/tokens/${encodeURIComponent(tid)}`, { method: 'DELETE' });
+          state.apiTokens = res.tokens || [];
+          renderApiTokensContent();
+          showSnackbar('API token revoked.');
+        } catch (err) {
+          showSnackbar(err.message, true);
+        }
+      });
+    });
+  };
+
+  if (!state.apiTokensLoaded) {
+    api('/api/auth/tokens')
+      .then((res) => {
+        state.apiTokens = res.tokens || [];
+        state.apiTokensLoaded = true;
+        renderApiTokensContent();
+      })
+      .catch(() => {});
+  } else {
+    renderApiTokensContent();
+  }
+
+  document.getElementById('btn-create-api-token')?.addEventListener('click', async () => {
+    const label = (document.getElementById('api-token-label-input')?.value || 'Chrome Extension').trim();
+    try {
+      const res = await api('/api/auth/tokens', {
+        method: 'POST',
+        body: JSON.stringify({ label }),
+      });
+      state.newlyCreatedToken = res.token;
+      state.apiTokens = res.tokens || [];
+      state.apiTokensLoaded = true;
+      renderSettings();
+      showSnackbar('Created new Chrome Extension API token.');
+    } catch (err) {
+      showSnackbar(err.message, true);
+    }
   });
 
   const collectPayload = (syncEtsy) => ({
@@ -4690,6 +5025,457 @@ function renderSettings() {
   }
 }
 
+/* --- Multi-User Supabase Auth Screen & Security (2FA / Passkeys) --- */
+
+function setAuthAlert(message = '', isInfo = false) {
+  const el = document.getElementById('auth-alert');
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    el.textContent = '';
+    el.classList.remove('info');
+    return;
+  }
+  el.textContent = message;
+  el.classList.toggle('info', isInfo);
+  el.hidden = false;
+}
+
+function showAuthScreen(view = 'main', message = '', isInfo = false) {
+  const screen = document.getElementById('auth-screen');
+  const shell = document.getElementById('app-shell');
+  if (screen) screen.hidden = false;
+  if (shell) shell.style.display = 'none';
+  const mainView = document.getElementById('auth-main-view');
+  const mfaView = document.getElementById('auth-mfa-view');
+  const blockedView = document.getElementById('auth-blocked-view');
+  if (mainView) mainView.hidden = view !== 'main';
+  if (mfaView) mfaView.hidden = view !== 'mfa';
+  if (blockedView) blockedView.hidden = view !== 'blocked';
+  if (view === 'blocked' && message) {
+    const bm = document.getElementById('auth-blocked-msg');
+    if (bm) bm.textContent = message;
+    setAuthAlert('');
+  } else {
+    setAuthAlert(message, isInfo);
+  }
+}
+
+function hideAuthScreen() {
+  const screen = document.getElementById('auth-screen');
+  const shell = document.getElementById('app-shell');
+  if (screen) screen.hidden = true;
+  if (shell) shell.style.display = '';
+  setAuthAlert('');
+}
+
+async function syncServerSessionCookie(accessToken) {
+  if (!accessToken) return;
+  await fetch('/api/auth/session-cookie', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify({ access_token: accessToken }),
+  }).catch(() => {});
+}
+
+async function handleSignOut() {
+  try {
+    if (state.supabaseClient) {
+      await state.supabaseClient.auth.signOut();
+    }
+  } catch (_) {}
+  state.accessToken = '';
+  state.data = null;
+  state.adminLoaded = false;
+  state.apiTokensLoaded = false;
+  await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+  if (state.authConfig?.enabled) {
+    showAuthScreen('main', 'You have been signed out.', true);
+  }
+}
+
+async function activateSupabaseSession(session) {
+  if (!session?.access_token) {
+    state.accessToken = '';
+    showAuthScreen('main');
+    return;
+  }
+  // Enforce TOTP 2FA challenge if user has verified MFA factor at AAL2
+  try {
+    const { data: aalData } = await state.supabaseClient.auth.mfa.getAuthenticatorAssuranceLevel();
+    if (aalData?.nextLevel === 'aal2' && aalData?.currentLevel !== 'aal2') {
+      const { data: factors } = await state.supabaseClient.auth.mfa.listFactors();
+      const totpFactor = (factors?.totp || []).find((f) => f.status === 'verified');
+      if (totpFactor) {
+        state.mfaFactorId = totpFactor.id;
+        showAuthScreen('mfa');
+        return;
+      }
+    }
+  } catch (_) {}
+
+  state.accessToken = session.access_token;
+  await syncServerSessionCookie(session.access_token);
+  try {
+    await refreshState();
+    hideAuthScreen();
+  } catch (err) {
+    if (err.status === 403 && err.code === 'invite_only') {
+      showAuthScreen('blocked', err.message);
+    } else if (err.status === 401) {
+      showAuthScreen('main', err.message);
+    } else {
+      showAuthScreen('main', err.message || 'Sign-in failed.');
+    }
+  }
+}
+
+async function openSecurityDialog() {
+  const dlg = document.getElementById('security-dialog');
+  const body = document.getElementById('security-dialog-body');
+  if (!dlg || !body || !state.supabaseClient) return;
+
+  body.innerHTML = '<div style="padding:12px;">Loading your 2FA &amp; Passkey settings…</div>';
+  dlg.show();
+
+  const renderSecurityBody = async () => {
+    const { data: factors, error } = await state.supabaseClient.auth.mfa.listFactors();
+    if (error) {
+      body.innerHTML = `<div class="auth-alert">${esc(error.message)}</div>`;
+      return;
+    }
+    const totpList = (factors?.totp || []).filter((f) => f.status === 'verified');
+    const passkeys = (factors?.webauthn || []).filter((f) => f.status === 'verified');
+
+    body.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:16px;">
+        <div class="m3-card" style="padding:14px;">
+          <h4 style="margin:0 0 6px;">Two-Factor Authentication (Authenticator App / TOTP)</h4>
+          <p style="margin:0 0 10px;font-size:12px;color:var(--md-sys-color-on-surface-variant);">
+            Protect your account with Google Authenticator, 1Password, or Apple Passwords.
+          </p>
+          ${totpList.length ? totpList.map((f) => `
+            <div class="row-between" style="padding:8px 10px;border:1px solid var(--md-sys-color-outline-variant);border-radius:10px;margin-bottom:8px;">
+              <div><strong>${esc(f.friendly_name || 'Authenticator App')}</strong> <span class="status-badge active">Active</span></div>
+              <button type="button" class="user-action-btn btn-unenroll-factor" data-fid="${esc(f.id)}">Remove 2FA</button>
+            </div>
+          `).join('') : '<div style="font-size:12px;margin-bottom:8px;">No authenticator app enrolled yet.</div>'}
+          <md-filled-tonal-button id="btn-enroll-totp" type="button">
+            <md-icon slot="icon">qr_code_2</md-icon>
+            Set Up Authenticator App (2FA)
+          </md-filled-tonal-button>
+          <div id="totp-enroll-area"></div>
+        </div>
+
+        <div class="m3-card" style="padding:14px;">
+          <h4 style="margin:0 0 6px;">Passkeys (Face ID / Touch ID / Security Key)</h4>
+          <p style="margin:0 0 10px;font-size:12px;color:var(--md-sys-color-on-surface-variant);">
+            Sign in passwordlessly using your device's built-in biometric passkey.
+          </p>
+          ${passkeys.length ? passkeys.map((f) => `
+            <div class="row-between" style="padding:8px 10px;border:1px solid var(--md-sys-color-outline-variant);border-radius:10px;margin-bottom:8px;">
+              <div><strong>${esc(f.friendly_name || 'Device Passkey')}</strong> <span class="status-badge active">Active</span></div>
+              <button type="button" class="user-action-btn btn-unenroll-factor" data-fid="${esc(f.id)}">Remove</button>
+            </div>
+          `).join('') : '<div style="font-size:12px;margin-bottom:8px;">No passkeys enrolled yet.</div>'}
+          <md-outlined-button id="btn-enroll-passkey" type="button">
+            <md-icon slot="icon">passkey</md-icon>
+            Add Passkey on This Device
+          </md-outlined-button>
+        </div>
+      </div>
+    `;
+
+    body.querySelectorAll('.btn-unenroll-factor').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const { error: uErr } = await state.supabaseClient.auth.mfa.unenroll({ factorId: btn.dataset.fid });
+        if (uErr) {
+          showSnackbar(uErr.message, true);
+        } else {
+          showSnackbar('Removed security factor.');
+          await renderSecurityBody();
+        }
+      });
+    });
+
+    body.querySelector('#btn-enroll-totp')?.addEventListener('click', async () => {
+      const area = body.querySelector('#totp-enroll-area');
+      const { data: enrollData, error: eErr } = await state.supabaseClient.auth.mfa.enroll({
+        factorType: 'totp',
+        friendlyName: 'ToneVault Authenticator',
+      });
+      if (eErr) {
+        showSnackbar(eErr.message, true);
+        return;
+      }
+      area.innerHTML = `
+        <div class="security-qr-wrap">
+          <img src="${enrollData.totp.qr_code}" alt="Scan 2FA QR code" />
+          <div style="flex:1;min-width:190px;">
+            <div style="font-size:12px;font-weight:600;margin-bottom:4px;">1. Scan with your authenticator app</div>
+            <div style="font-size:11px;color:var(--md-sys-color-on-surface-variant);margin-bottom:8px;">Or enter secret manually: <code class="mono">${esc(enrollData.totp.secret)}</code></div>
+            <div style="font-size:12px;font-weight:600;margin-bottom:4px;">2. Enter the 6-digit code to activate</div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input type="text" id="totp-verify-code" class="inline-input mono" maxlength="6" placeholder="123456" style="width:120px;" />
+              <md-filled-button id="btn-confirm-totp" type="button">Verify</md-filled-button>
+            </div>
+          </div>
+        </div>
+      `;
+      area.querySelector('#btn-confirm-totp')?.addEventListener('click', async () => {
+        const code = (area.querySelector('#totp-verify-code')?.value || '').trim();
+        const { data: chal, error: cErr } = await state.supabaseClient.auth.mfa.challenge({ factorId: enrollData.id });
+        if (cErr) {
+          showSnackbar(cErr.message, true);
+          return;
+        }
+        const { error: vErr } = await state.supabaseClient.auth.mfa.verify({
+          factorId: enrollData.id,
+          challengeId: chal.id,
+          code,
+        });
+        if (vErr) {
+          showSnackbar(vErr.message, true);
+          return;
+        }
+        showSnackbar('Two-factor authentication (2FA) is now enabled!');
+        await renderSecurityBody();
+      });
+    });
+
+    body.querySelector('#btn-enroll-passkey')?.addEventListener('click', async () => {
+      try {
+        if (typeof state.supabaseClient.auth.webauthn?.register === 'function') {
+          const { error: pErr } = await state.supabaseClient.auth.webauthn.register({
+            friendlyName: `${navigator.platform || 'Device'} Passkey`,
+          });
+          if (pErr) throw pErr;
+          showSnackbar('Passkey added to your ToneVault account!');
+          await renderSecurityBody();
+          return;
+        }
+        const { error: mErr } = await state.supabaseClient.auth.mfa.enroll({
+          factorType: 'webauthn',
+          friendlyName: `${navigator.platform || 'Device'} Passkey`,
+        });
+        if (mErr) throw mErr;
+        showSnackbar('Passkey enrolled!');
+        await renderSecurityBody();
+      } catch (err) {
+        showSnackbar(
+          `Passkey enrollment requires enabling WebAuthn/Passkeys in Supabase Dashboard → Authentication → Settings (${err.message}).`,
+          true
+        );
+      }
+    });
+  };
+
+  await renderSecurityBody();
+}
+
+function wireAuthUiHandlers() {
+  document.getElementById('btn-sign-out')?.addEventListener('click', () => handleSignOut());
+  document.getElementById('btn-auth-blocked-signout')?.addEventListener('click', () => handleSignOut());
+  document.getElementById('btn-auth-mfa-signout')?.addEventListener('click', () => handleSignOut());
+  document.getElementById('btn-open-security')?.addEventListener('click', () => openSecurityDialog());
+  document.getElementById('btn-security-close')?.addEventListener('click', () => {
+    document.getElementById('security-dialog')?.close();
+  });
+
+  const updateAuthFormMode = () => {
+    const lbl = document.getElementById('auth-submit-label');
+    const toggleBtn = document.getElementById('btn-auth-toggle-mode');
+    const pwWrap = document.getElementById('auth-password-wrap');
+    const pwInput = document.getElementById('auth-password-input');
+    if (state.authMode === 'signup') {
+      if (lbl) lbl.textContent = 'Create Beta Account';
+      if (toggleBtn) toggleBtn.textContent = 'Already have an account? Sign In';
+      if (pwWrap) pwWrap.hidden = false;
+      if (pwInput) pwInput.required = true;
+    } else if (state.authMode === 'reset') {
+      if (lbl) lbl.textContent = 'Send Password Reset Email';
+      if (toggleBtn) toggleBtn.textContent = 'Back to Sign In';
+      if (pwWrap) pwWrap.hidden = true;
+      if (pwInput) pwInput.required = false;
+    } else {
+      if (lbl) lbl.textContent = 'Sign In';
+      if (toggleBtn) toggleBtn.textContent = 'Need an account? Sign Up';
+      if (pwWrap) pwWrap.hidden = false;
+      if (pwInput) pwInput.required = true;
+    }
+  };
+
+  document.getElementById('btn-auth-toggle-mode')?.addEventListener('click', () => {
+    state.authMode = state.authMode === 'signin' ? 'signup' : 'signin';
+    setAuthAlert('');
+    updateAuthFormMode();
+  });
+
+  document.getElementById('btn-auth-forgot')?.addEventListener('click', () => {
+    state.authMode = 'reset';
+    setAuthAlert('');
+    updateAuthFormMode();
+  });
+
+  document.getElementById('btn-auth-google')?.addEventListener('click', async () => {
+    if (!state.supabaseClient) return;
+    setAuthAlert('');
+    const { error } = await state.supabaseClient.auth.signInWithOAuth({
+      provider: 'google',
+      options: { redirectTo: window.location.origin },
+    });
+    if (error) setAuthAlert(error.message);
+  });
+
+  document.getElementById('btn-auth-facebook')?.addEventListener('click', async () => {
+    if (!state.supabaseClient) return;
+    setAuthAlert('');
+    const { error } = await state.supabaseClient.auth.signInWithOAuth({
+      provider: 'facebook',
+      options: { redirectTo: window.location.origin, scopes: 'email,public_profile' },
+    });
+    if (error) setAuthAlert(error.message);
+  });
+
+  document.getElementById('btn-auth-passkey')?.addEventListener('click', async () => {
+    if (!state.supabaseClient) return;
+    setAuthAlert('');
+    try {
+      if (typeof state.supabaseClient.auth.signInWithWebAuthn === 'function') {
+        const { data, error } = await state.supabaseClient.auth.signInWithWebAuthn();
+        if (error) throw error;
+        if (data?.session) await activateSupabaseSession(data.session);
+        return;
+      }
+      if (typeof state.supabaseClient.auth.webauthn?.authenticate === 'function') {
+        const { data, error } = await state.supabaseClient.auth.webauthn.authenticate();
+        if (error) throw error;
+        if (data?.session) await activateSupabaseSession(data.session);
+        return;
+      }
+      throw new Error('Passkeys are not enabled on this Supabase project yet. Sign in with Google, Facebook, or Email first, then add a Passkey under Security.');
+    } catch (err) {
+      setAuthAlert(err.message || 'Passkey sign-in failed.');
+    }
+  });
+
+  document.getElementById('auth-email-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (!state.supabaseClient) return;
+    setAuthAlert('');
+    const email = (document.getElementById('auth-email-input')?.value || '').trim();
+    const password = document.getElementById('auth-password-input')?.value || '';
+    try {
+      if (state.authMode === 'reset') {
+        const { error } = await state.supabaseClient.auth.resetPasswordForEmail(email, {
+          redirectTo: window.location.origin,
+        });
+        if (error) throw error;
+        setAuthAlert('Password reset link sent! Check your email inbox.', true);
+        return;
+      }
+      if (state.authMode === 'signup') {
+        const { data, error } = await state.supabaseClient.auth.signUp({
+          email,
+          password,
+          options: { emailRedirectTo: window.location.origin },
+        });
+        if (error) throw error;
+        if (data?.session) {
+          await activateSupabaseSession(data.session);
+        } else {
+          setAuthAlert('Check your email to confirm your account, then sign in.', true);
+        }
+        return;
+      }
+      const { data, error } = await state.supabaseClient.auth.signInWithPassword({ email, password });
+      if (error) throw error;
+      if (data?.session) {
+        await activateSupabaseSession(data.session);
+      }
+    } catch (err) {
+      setAuthAlert(err.message || 'Authentication failed.');
+    }
+  });
+
+  document.getElementById('auth-mfa-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (!state.supabaseClient || !state.mfaFactorId) return;
+    setAuthAlert('');
+    const code = (document.getElementById('auth-mfa-code')?.value || '').trim();
+    try {
+      const { data: chal, error: cErr } = await state.supabaseClient.auth.mfa.challenge({
+        factorId: state.mfaFactorId,
+      });
+      if (cErr) throw cErr;
+      const { error: vErr } = await state.supabaseClient.auth.mfa.verify({
+        factorId: state.mfaFactorId,
+        challengeId: chal.id,
+        code,
+      });
+      if (vErr) throw vErr;
+      const { data: sData } = await state.supabaseClient.auth.getSession();
+      if (sData?.session) {
+        await activateSupabaseSession(sData.session);
+      }
+    } catch (err) {
+      setAuthAlert(err.message || 'Invalid 2FA code.');
+    }
+  });
+}
+
+async function bootstrapAuthAndApp() {
+  wireAuthUiHandlers();
+  try {
+    const cfgResp = await fetch('/api/auth/config', { credentials: 'same-origin' });
+    state.authConfig = (await cfgResp.json().catch(() => ({}))) || { enabled: false };
+  } catch (_) {
+    state.authConfig = { enabled: false };
+  }
+
+  if (!state.authConfig.enabled) {
+    hideAuthScreen();
+    await refreshState().catch((err) => showSnackbar(err.message, true));
+    return;
+  }
+
+  // Hide unavailable social providers if customized via SUPABASE_SOCIAL_PROVIDERS
+  const providers = new Set(state.authConfig.social_providers || ['google', 'facebook']);
+  const gBtn = document.getElementById('btn-auth-google');
+  const fBtn = document.getElementById('btn-auth-facebook');
+  const pBtn = document.getElementById('btn-auth-passkey');
+  if (gBtn) gBtn.hidden = !providers.has('google');
+  if (fBtn) fBtn.hidden = !providers.has('facebook');
+  if (pBtn) pBtn.hidden = state.authConfig.passkeys_enabled === false;
+
+  try {
+    const { createClient } = await import('https://esm.sh/@supabase/supabase-js@2');
+    state.supabaseClient = createClient(state.authConfig.supabase_url, state.authConfig.supabase_anon_key, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+    });
+
+    state.supabaseClient.auth.onAuthStateChange(async (event, session) => {
+      if (event === 'TOKEN_REFRESHED' && session?.access_token) {
+        state.accessToken = session.access_token;
+        await syncServerSessionCookie(session.access_token);
+      } else if (event === 'SIGNED_OUT') {
+        state.accessToken = '';
+        showAuthScreen('main');
+      }
+    });
+
+    const { data } = await state.supabaseClient.auth.getSession();
+    if (data?.session) {
+      await activateSupabaseSession(data.session);
+    } else {
+      showAuthScreen('main');
+    }
+  } catch (err) {
+    showAuthScreen('main', `Could not initialize Supabase Auth SDK: ${err.message}`);
+  }
+}
+
 // Live 1-second timer for 60-minute cart reservation countdowns
 setInterval(() => {
   if (!state.data) return;
@@ -4712,4 +5498,4 @@ window.addEventListener('hashchange', () => {
 
 applyTheme(getInitialTheme(), false);
 switchTab(getInitialTab(), { updateHash: true });
-refreshState().catch((err) => showSnackbar(err.message, true));
+bootstrapAuthAndApp();

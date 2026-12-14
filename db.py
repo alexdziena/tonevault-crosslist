@@ -11,7 +11,9 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+
+from auth import DEFAULT_USER_ID, get_active_user_id, user_scope
 
 DEFAULT_DB_PATH = Path(os.environ.get("CROSSLIST_DB_PATH") or (Path(__file__).resolve().parent / "gear_crosslist.db"))
 
@@ -75,18 +77,68 @@ def init_db(db_path: Optional[Path] = None) -> None:
             config_json TEXT NOT NULL DEFAULT '{}'
         );
 
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            display_name TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin', 'user')),
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            last_login_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS invited_emails (
+            email TEXT PRIMARY KEY COLLATE NOCASE,
+            role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin', 'user')),
+            invited_by TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS user_api_tokens (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT 'Chrome Extension',
+            token_prefix TEXT NOT NULL DEFAULT '',
+            token_hash TEXT NOT NULL UNIQUE,
+            created_at REAL NOT NULL,
+            last_used_at REAL
+        );
+
+        CREATE TABLE IF NOT EXISTS oauth_states (
+            state_token TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            marketplace_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            expires_at REAL NOT NULL,
+            created_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS user_marketplaces (
+            user_id TEXT NOT NULL,
+            marketplace_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            fee_disclosure_accepted INTEGER NOT NULL DEFAULT 0,
+            payout_mode TEXT NOT NULL DEFAULT 'cash',
+            last_polled_at REAL,
+            PRIMARY KEY (user_id, marketplace_id)
+        );
+
         CREATE TABLE IF NOT EXISTS inventory_folders (
             id TEXT PRIMARY KEY,
-            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
+            name TEXT NOT NULL COLLATE NOCASE,
             icon TEXT NOT NULL DEFAULT 'folder',
             color TEXT NOT NULL DEFAULT '#0f766e',
             sort_order INTEGER NOT NULL DEFAULT 0,
-            created_at REAL NOT NULL
+            created_at REAL NOT NULL,
+            UNIQUE(user_id, name COLLATE NOCASE)
         );
 
         CREATE TABLE IF NOT EXISTS items (
             id TEXT PRIMARY KEY,
-            sku TEXT NOT NULL UNIQUE,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
+            sku TEXT NOT NULL,
             title TEXT NOT NULL,
             description TEXT NOT NULL,
             brand TEXT NOT NULL,
@@ -112,7 +164,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
             image_urls_json TEXT NOT NULL DEFAULT '[]',
             folder_id TEXT REFERENCES inventory_folders(id) ON DELETE SET NULL,
             created_at REAL NOT NULL,
-            updated_at REAL NOT NULL
+            updated_at REAL NOT NULL,
+            UNIQUE(user_id, sku)
         );
 
         CREATE TABLE IF NOT EXISTS item_marketplace_listings (
@@ -145,6 +198,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
 
         CREATE TABLE IF NOT EXISTS cart_reservations (
             id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
             item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
             marketplace_id TEXT NOT NULL REFERENCES marketplaces(id),
             buyer_session TEXT NOT NULL,
@@ -165,6 +219,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
 
         CREATE TABLE IF NOT EXISTS paxos_log (
             log_index INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
             ballot INTEGER NOT NULL,
             operation TEXT NOT NULL,
             item_id TEXT NOT NULL,
@@ -176,6 +231,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
 
         CREATE TABLE IF NOT EXISTS sync_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
             event_type TEXT NOT NULL,
             item_id TEXT,
             marketplace_id TEXT,
@@ -187,6 +243,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
 
         CREATE TABLE IF NOT EXISTS orders (
             id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
             order_number TEXT NOT NULL UNIQUE,
             item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
             item_title_snapshot TEXT NOT NULL DEFAULT '',
@@ -220,7 +277,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
         );
 
         CREATE TABLE IF NOT EXISTS marketplace_credentials (
-            marketplace_id TEXT PRIMARY KEY REFERENCES marketplaces(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
+            marketplace_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,
             auth_mode TEXT NOT NULL DEFAULT 'token',
             access_token TEXT NOT NULL DEFAULT '',
             refresh_token TEXT NOT NULL DEFAULT '',
@@ -231,11 +289,13 @@ def init_db(db_path: Optional[Path] = None) -> None:
             use_sandbox INTEGER NOT NULL DEFAULT 0,
             verified_at REAL,
             token_expires_at REAL,
-            raw_profile_json TEXT NOT NULL DEFAULT '{}'
+            raw_profile_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (user_id, marketplace_id)
         );
 
         CREATE TABLE IF NOT EXISTS external_orders_processed (
             id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
             marketplace_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,
             external_order_id TEXT NOT NULL,
             order_state TEXT NOT NULL,
@@ -244,11 +304,12 @@ def init_db(db_path: Optional[Path] = None) -> None:
             local_order_id TEXT,
             raw_order_json TEXT NOT NULL DEFAULT '{}',
             processed_at REAL NOT NULL,
-            UNIQUE(marketplace_id, external_order_id)
+            UNIQUE(user_id, marketplace_id, external_order_id)
         );
 
         CREATE TABLE IF NOT EXISTS offer_campaigns (
             id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
             item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
             marketplace_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,
             action_type TEXT NOT NULL, -- reverb_price_drop | reverb_direct_offer | ebay_send_offer | ebay_price_drop
@@ -262,7 +323,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
         );
 
         CREATE TABLE IF NOT EXISTS app_settings (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
+            user_id TEXT PRIMARY KEY DEFAULT 'default-owner',
             origin_zip TEXT NOT NULL DEFAULT '37203',
             origin_country_iso TEXT NOT NULL DEFAULT 'US',
             seller_name TEXT NOT NULL DEFAULT 'ToneVault Used Gear',
@@ -285,6 +346,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
 
         CREATE TABLE IF NOT EXISTS fb_pending_actions (
             id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
             item_id TEXT,
             sku TEXT NOT NULL,
             item_title TEXT NOT NULL,
@@ -299,15 +361,256 @@ def init_db(db_path: Optional[Path] = None) -> None:
         """
     )
 
-    conn.execute("INSERT OR IGNORE INTO app_settings (id, updated_at) VALUES (1, ?)", (time.time(),))
-    settings_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(app_settings)").fetchall()}
-    if "etsy_shipping_profile_id" not in settings_cols:
-        conn.execute("ALTER TABLE app_settings ADD COLUMN etsy_shipping_profile_id TEXT NOT NULL DEFAULT '';")
-    if "ebay_verification_token" not in settings_cols:
-        conn.execute("ALTER TABLE app_settings ADD COLUMN ebay_verification_token TEXT NOT NULL DEFAULT '';")
-    if "folders_initialized" not in settings_cols:
-        conn.execute("ALTER TABLE app_settings ADD COLUMN folders_initialized INTEGER NOT NULL DEFAULT 0;")
-    tok_row = conn.execute("SELECT ebay_verification_token FROM app_settings WHERE id = 1").fetchone()
+    # --- Non-destructive Legacy Single-User -> Multi-Tenant Migrations ---
+    def _table_cols(tname: str) -> Dict[str, Any]:
+        return {r["name"]: r for r in conn.execute(f"PRAGMA table_info({tname})").fetchall()}
+
+    # 1. Migrate legacy app_settings (id=1 -> user_id PK)
+    settings_cols = _table_cols("app_settings")
+    if "user_id" not in settings_cols:
+        if "etsy_shipping_profile_id" not in settings_cols:
+            conn.execute("ALTER TABLE app_settings ADD COLUMN etsy_shipping_profile_id TEXT NOT NULL DEFAULT '';")
+        if "ebay_verification_token" not in settings_cols:
+            conn.execute("ALTER TABLE app_settings ADD COLUMN ebay_verification_token TEXT NOT NULL DEFAULT '';")
+        if "folders_initialized" not in settings_cols:
+            conn.execute("ALTER TABLE app_settings ADD COLUMN folders_initialized INTEGER NOT NULL DEFAULT 0;")
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.executescript(
+            """
+            ALTER TABLE app_settings RENAME TO app_settings_legacy;
+            CREATE TABLE app_settings (
+                user_id TEXT PRIMARY KEY DEFAULT 'default-owner',
+                origin_zip TEXT NOT NULL DEFAULT '37203',
+                origin_country_iso TEXT NOT NULL DEFAULT 'US',
+                seller_name TEXT NOT NULL DEFAULT 'ToneVault Used Gear',
+                seller_email TEXT NOT NULL DEFAULT 'orders@tonevaultgear.local',
+                default_shipping_profile_title TEXT NOT NULL DEFAULT 'ToneVault Standard US Shipping',
+                default_shipping_primary_cost REAL NOT NULL DEFAULT 25.0,
+                default_shipping_secondary_cost REAL NOT NULL DEFAULT 10.0,
+                min_processing_days INTEGER NOT NULL DEFAULT 1,
+                max_processing_days INTEGER NOT NULL DEFAULT 3,
+                min_delivery_days INTEGER NOT NULL DEFAULT 3,
+                max_delivery_days INTEGER NOT NULL DEFAULT 7,
+                accepts_returns INTEGER NOT NULL DEFAULT 1,
+                accepts_exchanges INTEGER NOT NULL DEFAULT 0,
+                return_deadline_days INTEGER NOT NULL DEFAULT 14,
+                etsy_shipping_profile_id TEXT NOT NULL DEFAULT '',
+                ebay_verification_token TEXT NOT NULL DEFAULT '',
+                folders_initialized INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0
+            );
+            INSERT OR REPLACE INTO app_settings (
+                user_id, origin_zip, origin_country_iso, seller_name, seller_email,
+                default_shipping_profile_title, default_shipping_primary_cost,
+                default_shipping_secondary_cost, min_processing_days, max_processing_days,
+                min_delivery_days, max_delivery_days, accepts_returns, accepts_exchanges,
+                return_deadline_days, etsy_shipping_profile_id, ebay_verification_token,
+                folders_initialized, updated_at
+            )
+            SELECT
+                'default-owner', origin_zip, origin_country_iso, seller_name, seller_email,
+                default_shipping_profile_title, default_shipping_primary_cost,
+                default_shipping_secondary_cost, min_processing_days, max_processing_days,
+                min_delivery_days, max_delivery_days, accepts_returns, accepts_exchanges,
+                return_deadline_days, etsy_shipping_profile_id, ebay_verification_token,
+                folders_initialized, updated_at
+            FROM app_settings_legacy;
+            DROP TABLE app_settings_legacy;
+            """
+        )
+        conn.execute("PRAGMA foreign_keys=ON;")
+
+    # 2. Migrate legacy inventory_folders (global UNIQUE(name) -> UNIQUE(user_id, name))
+    folder_cols = _table_cols("inventory_folders")
+    if "user_id" not in folder_cols:
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.executescript(
+            """
+            ALTER TABLE inventory_folders RENAME TO inventory_folders_legacy;
+            CREATE TABLE inventory_folders (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL DEFAULT 'default-owner',
+                name TEXT NOT NULL COLLATE NOCASE,
+                icon TEXT NOT NULL DEFAULT 'folder',
+                color TEXT NOT NULL DEFAULT '#0f766e',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                UNIQUE(user_id, name COLLATE NOCASE)
+            );
+            INSERT INTO inventory_folders (id, user_id, name, icon, color, sort_order, created_at)
+            SELECT id, 'default-owner', name, icon, color, sort_order, created_at
+            FROM inventory_folders_legacy;
+            DROP TABLE inventory_folders_legacy;
+            """
+        )
+        conn.execute("PRAGMA foreign_keys=ON;")
+
+    # 3. Migrate legacy items (global UNIQUE(sku) -> UNIQUE(user_id, sku) + user_id/is_demo/image_urls_json/folder_id)
+    item_cols = _table_cols("items")
+    if "is_demo" not in item_cols:
+        conn.execute("ALTER TABLE items ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;")
+    if "image_urls_json" not in item_cols:
+        conn.execute("ALTER TABLE items ADD COLUMN image_urls_json TEXT NOT NULL DEFAULT '[]';")
+    if "folder_id" not in item_cols:
+        conn.execute("ALTER TABLE items ADD COLUMN folder_id TEXT;")
+    if "user_id" not in item_cols:
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.executescript(
+            """
+            ALTER TABLE items RENAME TO items_legacy;
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL DEFAULT 'default-owner',
+                sku TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                brand TEXT NOT NULL,
+                model TEXT NOT NULL,
+                category TEXT NOT NULL,
+                condition TEXT NOT NULL,
+                year TEXT NOT NULL DEFAULT '',
+                finish_color TEXT NOT NULL DEFAULT '',
+                serial_number TEXT NOT NULL DEFAULT '',
+                weight_lbs REAL NOT NULL DEFAULT 10.0,
+                length_in REAL NOT NULL DEFAULT 44.0,
+                width_in REAL NOT NULL DEFAULT 17.0,
+                height_in REAL NOT NULL DEFAULT 6.0,
+                base_price REAL NOT NULL,
+                total_quantity INTEGER NOT NULL CHECK(total_quantity >= 0),
+                reserved_quantity INTEGER NOT NULL DEFAULT 0 CHECK(reserved_quantity >= 0),
+                sold_quantity INTEGER NOT NULL DEFAULT 0 CHECK(sold_quantity >= 0),
+                attribute_revision INTEGER NOT NULL DEFAULT 1,
+                origin_zip TEXT NOT NULL DEFAULT '37203',
+                seller_name TEXT NOT NULL DEFAULT 'ToneVault Used Gear',
+                seller_email TEXT NOT NULL DEFAULT 'orders@tonevaultgear.local',
+                is_demo INTEGER NOT NULL DEFAULT 0,
+                image_urls_json TEXT NOT NULL DEFAULT '[]',
+                folder_id TEXT REFERENCES inventory_folders(id) ON DELETE SET NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(user_id, sku)
+            );
+            INSERT INTO items (
+                id, user_id, sku, title, description, brand, model, category, condition,
+                year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
+                base_price, total_quantity, reserved_quantity, sold_quantity,
+                attribute_revision, origin_zip, seller_name, seller_email, is_demo,
+                image_urls_json, folder_id, created_at, updated_at
+            )
+            SELECT
+                id, 'default-owner', sku, title, description, brand, model, category, condition,
+                year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
+                base_price, total_quantity, reserved_quantity, sold_quantity,
+                attribute_revision, origin_zip, seller_name, seller_email, is_demo,
+                image_urls_json, folder_id, created_at, updated_at
+            FROM items_legacy;
+            DROP TABLE items_legacy;
+            """
+        )
+        conn.execute("PRAGMA foreign_keys=ON;")
+
+    # 4. Migrate legacy marketplace_credentials (PK marketplace_id -> PK (user_id, marketplace_id))
+    cred_cols = _table_cols("marketplace_credentials")
+    if "token_expires_at" not in cred_cols:
+        conn.execute("ALTER TABLE marketplace_credentials ADD COLUMN token_expires_at REAL;")
+    if "user_id" not in cred_cols:
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.executescript(
+            """
+            ALTER TABLE marketplace_credentials RENAME TO marketplace_credentials_legacy;
+            CREATE TABLE marketplace_credentials (
+                user_id TEXT NOT NULL DEFAULT 'default-owner',
+                marketplace_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,
+                auth_mode TEXT NOT NULL DEFAULT 'token',
+                access_token TEXT NOT NULL DEFAULT '',
+                refresh_token TEXT NOT NULL DEFAULT '',
+                api_key TEXT NOT NULL DEFAULT '',
+                api_secret TEXT NOT NULL DEFAULT '',
+                shop_or_user_id TEXT NOT NULL DEFAULT '',
+                account_label TEXT NOT NULL DEFAULT '',
+                use_sandbox INTEGER NOT NULL DEFAULT 0,
+                verified_at REAL,
+                token_expires_at REAL,
+                raw_profile_json TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (user_id, marketplace_id)
+            );
+            INSERT INTO marketplace_credentials (
+                user_id, marketplace_id, auth_mode, access_token, refresh_token,
+                api_key, api_secret, shop_or_user_id, account_label, use_sandbox,
+                verified_at, token_expires_at, raw_profile_json
+            )
+            SELECT
+                'default-owner', marketplace_id, auth_mode, access_token, refresh_token,
+                api_key, api_secret, shop_or_user_id, account_label, use_sandbox,
+                verified_at, token_expires_at, raw_profile_json
+            FROM marketplace_credentials_legacy;
+            DROP TABLE marketplace_credentials_legacy;
+            """
+        )
+        conn.execute("PRAGMA foreign_keys=ON;")
+
+    # 5. Migrate legacy external_orders_processed (UNIQUE(mp, ext) -> UNIQUE(user_id, mp, ext))
+    ext_ord_cols = _table_cols("external_orders_processed")
+    if "user_id" not in ext_ord_cols:
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.executescript(
+            """
+            ALTER TABLE external_orders_processed RENAME TO external_orders_processed_legacy;
+            CREATE TABLE external_orders_processed (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL DEFAULT 'default-owner',
+                marketplace_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,
+                external_order_id TEXT NOT NULL,
+                order_state TEXT NOT NULL,
+                item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
+                reservation_id TEXT,
+                local_order_id TEXT,
+                raw_order_json TEXT NOT NULL DEFAULT '{}',
+                processed_at REAL NOT NULL,
+                UNIQUE(user_id, marketplace_id, external_order_id)
+            );
+            INSERT INTO external_orders_processed (
+                id, user_id, marketplace_id, external_order_id, order_state,
+                item_id, reservation_id, local_order_id, raw_order_json, processed_at
+            )
+            SELECT
+                id, 'default-owner', marketplace_id, external_order_id, order_state,
+                item_id, reservation_id, local_order_id, raw_order_json, processed_at
+            FROM external_orders_processed_legacy;
+            DROP TABLE external_orders_processed_legacy;
+            """
+        )
+        conn.execute("PRAGMA foreign_keys=ON;")
+
+    # 6. Add user_id column to remaining tenant tables
+    for tname in ("cart_reservations", "paxos_log", "sync_events", "orders", "offer_campaigns", "fb_pending_actions"):
+        if "user_id" not in _table_cols(tname):
+            conn.execute(f"ALTER TABLE {tname} ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default-owner';")
+
+    # Tenant indexes for fast isolated lookups
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_items_user_id ON items(user_id);
+        CREATE INDEX IF NOT EXISTS idx_folders_user_id ON inventory_folders(user_id);
+        CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
+        CREATE INDEX IF NOT EXISTS idx_sync_events_user_id ON sync_events(user_id);
+        CREATE INDEX IF NOT EXISTS idx_cart_res_user_id ON cart_reservations(user_id);
+        CREATE INDEX IF NOT EXISTS idx_paxos_log_user_id ON paxos_log(user_id);
+        CREATE INDEX IF NOT EXISTS idx_offer_campaigns_user_id ON offer_campaigns(user_id);
+        CREATE INDEX IF NOT EXISTS idx_fb_pending_user_id ON fb_pending_actions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user_id ON user_api_tokens(user_id);
+        """
+    )
+
+    # Ensure default-owner app_settings row & verification token exist
+    conn.execute(
+        "INSERT OR IGNORE INTO app_settings (user_id, updated_at) VALUES (?, ?)",
+        (DEFAULT_USER_ID, time.time()),
+    )
+    tok_row = conn.execute(
+        "SELECT ebay_verification_token FROM app_settings WHERE user_id = ?",
+        (DEFAULT_USER_ID,),
+    ).fetchone()
     if not tok_row or not str(tok_row["ebay_verification_token"] or "").strip():
         env_tok = os.environ.get("EBAY_VERIFICATION_TOKEN", "").strip()
         initial_tok = (
@@ -315,16 +618,11 @@ def init_db(db_path: Optional[Path] = None) -> None:
             if re.fullmatch(r"[A-Za-z0-9_-]{32,80}", env_tok)
             else secrets.token_urlsafe(36)
         )
-        conn.execute("UPDATE app_settings SET ebay_verification_token = ? WHERE id = 1", (initial_tok,))
+        conn.execute(
+            "UPDATE app_settings SET ebay_verification_token = ? WHERE user_id = ?",
+            (initial_tok, DEFAULT_USER_ID),
+        )
 
-    # Migrate legacy items columns & tag pre-existing built-in demo seed items
-    item_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(items)").fetchall()}
-    if "is_demo" not in item_cols:
-        conn.execute("ALTER TABLE items ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;")
-    if "image_urls_json" not in item_cols:
-        conn.execute("ALTER TABLE items ADD COLUMN image_urls_json TEXT NOT NULL DEFAULT '[]';")
-    if "folder_id" not in item_cols:
-        conn.execute("ALTER TABLE items ADD COLUMN folder_id TEXT;")
     for demo_id in ("item-fender-strat-62", "item-strymon-bigsky", "item-princeton-reverb", "item-prophet-rev2"):
         row = conn.execute("SELECT title, is_demo FROM items WHERE id = ?", (demo_id,)).fetchone()
         if row:
@@ -335,11 +633,6 @@ def init_db(db_path: Optional[Path] = None) -> None:
                     "UPDATE items SET is_demo = 1, title = ? WHERE id = ?",
                     (new_title, demo_id),
                 )
-
-    # Migrate legacy marketplace_credentials columns
-    cred_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(marketplace_credentials)").fetchall()}
-    if "token_expires_at" not in cred_cols:
-        conn.execute("ALTER TABLE marketplace_credentials ADD COLUMN token_expires_at REAL;")
 
     # Migrate legacy item_marketplace_listings table columns
     lst_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(item_marketplace_listings)").fetchall()}
@@ -386,6 +679,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             ALTER TABLE orders RENAME TO orders_legacy;
             CREATE TABLE orders (
                 id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL DEFAULT 'default-owner',
                 order_number TEXT NOT NULL UNIQUE,
                 item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
                 item_title_snapshot TEXT NOT NULL DEFAULT '',
@@ -418,7 +712,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 created_at REAL NOT NULL
             );
             INSERT INTO orders (
-                id, order_number, item_id, item_title_snapshot, item_sku_snapshot, item_snapshot_json,
+                id, user_id, order_number, item_id, item_title_snapshot, item_sku_snapshot, item_snapshot_json,
                 marketplace_id, buyer_name, buyer_email, ship_street, ship_city, ship_state, ship_zip,
                 sale_price, buyer_shipping_paid, estimated_tax, marketplace_fee_total, marketplace_fee_breakdown_json,
                 shipping_carrier, shipping_service, shipping_provider, shipping_cost, shipping_savings_vs_default,
@@ -426,7 +720,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 email_sent, created_at
             )
             SELECT
-                o.id, o.order_number, o.item_id,
+                o.id, 'default-owner', o.order_number, o.item_id,
                 COALESCE(i.title, ''), COALESCE(i.sku, ''), '{}',
                 o.marketplace_id, o.buyer_name, o.buyer_email, o.ship_street, o.ship_city, o.ship_state, o.ship_zip,
                 o.sale_price, o.buyer_shipping_paid, o.estimated_tax, o.marketplace_fee_total, o.marketplace_fee_breakdown_json,
@@ -495,7 +789,19 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 (mp["name"], mp["domain"], mp["cart_feasibility_note"]),
             )
 
-    # Seed sample musical gear if items table is empty
+    # Backfill per-user marketplace state for default-owner from existing global marketplaces table (non-destructive)
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO user_marketplaces (
+            user_id, marketplace_id, enabled, fee_disclosure_accepted, payout_mode, last_polled_at
+        )
+        SELECT ?, id, enabled, fee_disclosure_accepted, payout_mode, last_polled_at
+        FROM marketplaces
+        """,
+        (DEFAULT_USER_ID,),
+    )
+
+    # Seed sample musical gear if items table is completely empty
     count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
     if count == 0:
         sample_items = [
@@ -598,14 +904,15 @@ def init_db(db_path: Optional[Path] = None) -> None:
             conn.execute(
                 """
                 INSERT INTO items (
-                    id, sku, title, description, brand, model, category, condition,
+                    id, user_id, sku, title, description, brand, model, category, condition,
                     year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
                     base_price, total_quantity, reserved_quantity, sold_quantity,
                     attribute_revision, is_demo, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)
                 """,
                 (
                     item["id"],
+                    DEFAULT_USER_ID,
                     item["sku"],
                     item["title"],
                     item["description"],
@@ -630,31 +937,113 @@ def init_db(db_path: Optional[Path] = None) -> None:
 
         conn.execute(
             """
-            INSERT INTO sync_events (event_type, summary, details_json, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO sync_events (user_id, event_type, summary, details_json, created_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
             (
+                DEFAULT_USER_ID,
                 "system_init",
-                "Initialized ToneVault Gear Crosslister with 3-Acceptor Paxos Inventory Quorum & 9 Marketplaces",
+                "Initialized ToneVault Gear Crosslister with 3-Acceptor Paxos Inventory Quorum & 11 Marketplaces",
                 json.dumps({"acceptors": 3, "quorum": 2}),
                 now,
             ),
         )
 
-    # One-time starter folder initialization: place pre-existing musical gear into "Musical Gear"
-    f_init_row = conn.execute("SELECT folders_initialized FROM app_settings WHERE id = 1").fetchone()
+    # One-time starter folder initialization for default-owner: place pre-existing musical gear into "Musical Gear"
+    f_init_row = conn.execute(
+        "SELECT folders_initialized FROM app_settings WHERE user_id = ?",
+        (DEFAULT_USER_ID,),
+    ).fetchone()
     if not f_init_row or not int(f_init_row["folders_initialized"] or 0):
         conn.execute(
             """
-            INSERT OR IGNORE INTO inventory_folders (id, name, icon, color, sort_order, created_at)
-            VALUES ('folder-musical-gear', 'Musical Gear', 'music_note', '#0f766e', 0, ?)
+            INSERT OR IGNORE INTO inventory_folders (id, user_id, name, icon, color, sort_order, created_at)
+            VALUES ('folder-musical-gear', ?, 'Musical Gear', 'music_note', '#0f766e', 0, ?)
             """,
-            (now,),
+            (DEFAULT_USER_ID, now),
         )
         conn.execute(
-            "UPDATE items SET folder_id = 'folder-musical-gear' WHERE folder_id IS NULL OR folder_id = ''"
+            "UPDATE items SET folder_id = 'folder-musical-gear' WHERE user_id = ? AND (folder_id IS NULL OR folder_id = '')",
+            (DEFAULT_USER_ID,),
         )
-        conn.execute("UPDATE app_settings SET folders_initialized = 1 WHERE id = 1")
+        conn.execute(
+            "UPDATE app_settings SET folders_initialized = 1 WHERE user_id = ?",
+            (DEFAULT_USER_ID,),
+        )
+
+
+def provision_user_workspace(
+    user_id: str,
+    seller_name: str = "ToneVault Seller",
+    seller_email: str = "orders@tonevaultgear.local",
+    db_path: Optional[Path] = None,
+) -> None:
+    """Create initial isolated workspace settings, disabled marketplaces, and starter folder for a new user."""
+    conn = get_connection(db_path)
+    now = time.time()
+    clean_uid = str(user_id or "").strip()
+    if not clean_uid:
+        raise ValueError("user_id is required to provision a workspace.")
+
+    # 1. Per-user app_settings with unique eBay verification token
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO app_settings (
+            user_id, seller_name, seller_email, ebay_verification_token, folders_initialized, updated_at
+        ) VALUES (?, ?, ?, ?, 1, ?)
+        """,
+        (clean_uid, seller_name or "ToneVault Seller", seller_email or "orders@tonevaultgear.local", secrets.token_urlsafe(36), now),
+    )
+
+    # 2. Seed all catalog marketplaces as disabled for the new user
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO user_marketplaces (
+            user_id, marketplace_id, enabled, fee_disclosure_accepted, payout_mode, last_polled_at
+        )
+        SELECT ?, id, 0, 0, payout_mode, NULL
+        FROM marketplaces
+        """,
+        (clean_uid,),
+    )
+
+    # 3. Create starter "Musical Gear" folder if user has no folders yet
+    existing_f = conn.execute(
+        "SELECT COUNT(*) FROM inventory_folders WHERE user_id = ?",
+        (clean_uid,),
+    ).fetchone()[0]
+    if existing_f == 0:
+        folder_id = f"folder-{secrets.token_hex(5)}"
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO inventory_folders (id, user_id, name, icon, color, sort_order, created_at)
+            VALUES (?, ?, 'Musical Gear', 'music_note', '#0f766e', 0, ?)
+            """,
+            (folder_id, clean_uid, now),
+        )
+
+
+def list_active_tenant_user_ids(db_path: Optional[Path] = None) -> List[str]:
+    """Return all active user_ids that have workspaces/credentials for background sync jobs."""
+    conn = get_connection(db_path)
+    uids: List[str] = []
+    seen = set()
+    # Active registered users first
+    for r in conn.execute("SELECT id FROM users WHERE is_active = 1 ORDER BY created_at ASC").fetchall():
+        uid = str(r["id"])
+        if uid not in seen:
+            seen.add(uid)
+            uids.append(uid)
+    # Include default-owner if it still owns credentials, enabled marketplaces, or active items
+    for tbl in ("marketplace_credentials", "items", "cart_reservations"):
+        row = conn.execute(f"SELECT 1 FROM {tbl} WHERE user_id = ? LIMIT 1", (DEFAULT_USER_ID,)).fetchone()
+        if row and DEFAULT_USER_ID not in seen:
+            seen.add(DEFAULT_USER_ID)
+            uids.append(DEFAULT_USER_ID)
+            break
+    if not uids:
+        uids.append(DEFAULT_USER_ID)
+    return uids
 
 
 def log_sync_event(
@@ -665,15 +1054,18 @@ def log_sync_event(
     fencing_token: Optional[int] = None,
     details: Optional[Dict[str, Any]] = None,
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> None:
-    """Record an auditable sync, consensus, or polling event."""
+    """Record an auditable sync, consensus, or polling event scoped to the active tenant."""
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
     conn.execute(
         """
-        INSERT INTO sync_events (event_type, item_id, marketplace_id, fencing_token, summary, details_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO sync_events (user_id, event_type, item_id, marketplace_id, fencing_token, summary, details_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
+            uid,
             event_type,
             item_id,
             marketplace_id,
@@ -688,15 +1080,20 @@ def log_sync_event(
 VALID_RETURN_DEADLINES = (7, 14, 21, 30, 45, 60, 90)
 
 
-def get_app_settings(db_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Return global store, shipping origin, default rates, and return policy settings."""
+def get_app_settings(db_path: Optional[Path] = None, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Return per-user store, shipping origin, default rates, and return policy settings."""
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
+    row = conn.execute("SELECT * FROM app_settings WHERE user_id = ?", (uid,)).fetchone()
     if not row:
-        conn.execute("INSERT OR IGNORE INTO app_settings (id, updated_at) VALUES (1, ?)", (time.time(),))
-        row = conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
+        conn.execute(
+            "INSERT OR IGNORE INTO app_settings (user_id, ebay_verification_token, updated_at) VALUES (?, ?, ?)",
+            (uid, secrets.token_urlsafe(36), time.time()),
+        )
+        row = conn.execute("SELECT * FROM app_settings WHERE user_id = ?", (uid,)).fetchone()
     d = dict(row)
     d.pop("id", None)
+    d.pop("user_id", None)
     d["accepts_returns"] = bool(d.get("accepts_returns"))
     d["accepts_exchanges"] = bool(d.get("accepts_exchanges"))
     d["default_shipping_primary_cost"] = round(float(d.get("default_shipping_primary_cost") or 0.0), 2)
@@ -715,7 +1112,10 @@ def get_app_settings(db_path: Optional[Path] = None) -> Dict[str, Any]:
             if re.fullmatch(r"[A-Za-z0-9_-]{32,80}", env_ebay_tok)
             else secrets.token_urlsafe(36)
         )
-        conn.execute("UPDATE app_settings SET ebay_verification_token = ? WHERE id = 1", (stored_ebay_tok,))
+        conn.execute(
+            "UPDATE app_settings SET ebay_verification_token = ? WHERE user_id = ?",
+            (stored_ebay_tok, uid),
+        )
     d["ebay_verification_token"] = (
         env_ebay_tok if re.fullmatch(r"[A-Za-z0-9_-]{32,80}", env_ebay_tok) else stored_ebay_tok
     )
@@ -726,9 +1126,11 @@ def update_app_settings(
     updates: Dict[str, Any],
     apply_to_existing_items: bool = False,
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Validate and save global shipping/policy settings; optionally update origin ZIP & seller fields on all existing items."""
-    cur = get_app_settings(db_path=db_path)
+    """Validate and save per-user shipping/policy settings; optionally update origin ZIP & seller fields on user's items."""
+    uid = get_active_user_id(user_id)
+    cur = get_app_settings(db_path=db_path, user_id=uid)
 
     raw_zip = str(updates.get("origin_zip", cur["origin_zip"])).strip()
     clean_zip = "".join(ch for ch in raw_zip if ch.isdigit())[:5]
@@ -786,7 +1188,7 @@ def update_app_settings(
             min_delivery_days = ?, max_delivery_days = ?, accepts_returns = ?,
             accepts_exchanges = ?, return_deadline_days = ?, etsy_shipping_profile_id = ?,
             ebay_verification_token = ?, updated_at = ?
-        WHERE id = 1
+        WHERE user_id = ?
         """,
         (
             clean_zip,
@@ -806,14 +1208,15 @@ def update_app_settings(
             raw_etsy_sp,
             final_ebay_tok,
             now,
+            uid,
         ),
     )
 
     updated_items = 0
     if apply_to_existing_items:
         cur_res = conn.execute(
-            "UPDATE items SET origin_zip = ?, seller_name = ?, seller_email = ?, updated_at = ?",
-            (clean_zip, seller_name, seller_email, now),
+            "UPDATE items SET origin_zip = ?, seller_name = ?, seller_email = ?, updated_at = ? WHERE user_id = ?",
+            (clean_zip, seller_name, seller_email, now, uid),
         )
         updated_items = cur_res.rowcount
 
@@ -824,8 +1227,9 @@ def update_app_settings(
         + (f"; updated {updated_items} existing item(s)." if apply_to_existing_items else "."),
         details={"origin_zip": clean_zip, "updated_items": updated_items},
         db_path=db_path,
+        user_id=uid,
     )
-    saved = get_app_settings(db_path=db_path)
+    saved = get_app_settings(db_path=db_path, user_id=uid)
     saved["updated_existing_items"] = updated_items
     return saved
 

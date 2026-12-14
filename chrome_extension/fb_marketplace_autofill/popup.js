@@ -44,11 +44,33 @@ function normalizeToneVaultOrigin(raw) {
 
 async function loadSavedOrigin() {
   const input = document.getElementById('tv-origin-input');
+  const tokInput = document.getElementById('tv-api-token-input');
   try {
-    const res = await chrome.storage.local.get(['tonevault_origin']);
+    const res = await chrome.storage.local.get(['tonevault_origin', 'tonevault_api_token']);
     const saved = normalizeToneVaultOrigin(res?.tonevault_origin);
     if (saved && input) input.value = saved;
+    if (tokInput && typeof res?.tonevault_api_token === 'string') {
+      tokInput.value = res.tonevault_api_token;
+    }
   } catch (_) {}
+}
+
+async function saveApiToken(token) {
+  const clean = String(token || '').trim();
+  try {
+    await chrome.storage.local.set({ tonevault_api_token: clean });
+  } catch (_) {}
+}
+
+async function getSavedApiToken() {
+  const tokInput = document.getElementById('tv-api-token-input');
+  if (tokInput && tokInput.value.trim()) return tokInput.value.trim();
+  try {
+    const res = await chrome.storage.local.get(['tonevault_api_token']);
+    return String(res?.tonevault_api_token || '').trim();
+  } catch (_) {
+    return '';
+  }
 }
 
 async function saveOrigin(origin) {
@@ -341,10 +363,15 @@ async function syncDirectlyToToneVault() {
   syncBtn.textContent = 'Syncing to ToneVault...';
 
   try {
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+    const apiTok = await getSavedApiToken();
+    if (apiTok) {
+      headers.Authorization = `Bearer ${apiTok}`;
+    }
     const resp = await fetch(`${origin}/api/facebook-personal/bulk-sync-links`, {
       method: 'POST',
       credentials: 'include',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers,
       body: JSON.stringify({ listings: toSync, dry_run: false }),
     });
 
@@ -352,7 +379,7 @@ async function syncDirectlyToToneVault() {
     if (resp.status === 401 || resp.status === 403 || !contentType.includes('application/json')) {
       setStatus(
         'warn',
-        `ToneVault session login required at <strong>${esc(origin)}</strong> (Cloudflare Access). Open ToneVault in a tab to sign in, then retry — or click <strong>Copy Sync JSON</strong> and paste inside ToneVault.`
+        `ToneVault login required at <strong>${esc(origin)}</strong>. Sign in to ToneVault or paste a <strong>ToneVault API Token</strong> (from Settings &rarr; Chrome Extension API Tokens) above, then retry.`
       );
       return;
     }
@@ -655,6 +682,9 @@ document.getElementById('btn-pending-open-selling').addEventListener('click', ()
 });
 document.getElementById('tv-origin-input').addEventListener('change', (e) => {
   saveOrigin(e.target.value);
+});
+document.getElementById('tv-api-token-input')?.addEventListener('change', (e) => {
+  saveApiToken(e.target.value);
 });
 
 // Initialize popup smartly based on active tab URL & pending actions

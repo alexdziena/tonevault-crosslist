@@ -157,11 +157,22 @@ def _category_care_tips(category: str) -> str:
     )
 
 
+def _safe_user_subdir(user_id: str) -> str:
+    import re
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(user_id or "default-owner"))[:80] or "default-owner"
+
+
 def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], marketplace_name: str,
                              base_dir: Optional[Path] = None) -> Dict[str, str]:
     """Generate label.pdf, insert.pdf, receipt.pdf, and receipt.eml for a completed order."""
+    from auth import DEFAULT_USER_ID, get_active_user_id
+
     root = base_dir or MATERIALS_DIR
-    order_dir = root / order["order_number"]
+    uid = get_active_user_id(order.get("user_id"))
+    if uid and uid != DEFAULT_USER_ID:
+        order_dir = root / _safe_user_subdir(uid) / order["order_number"]
+    else:
+        order_dir = root / order["order_number"]
     order_dir.mkdir(parents=True, exist_ok=True)
 
     date_str = dt.datetime.fromtimestamp(order["created_at"]).strftime("%Y-%m-%d %H:%M")

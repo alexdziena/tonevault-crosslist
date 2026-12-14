@@ -1,0 +1,14 @@
+[Unit]
+Description=ToneVault Supabase Free-Tier Keep-Alive Ping
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=tonevault
+Group=tonevault
+ExecStart=/opt/tonevault/deploy/gcp-e2-micro/supabase-keepalive.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

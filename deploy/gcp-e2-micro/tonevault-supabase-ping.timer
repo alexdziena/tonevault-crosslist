@@ -1,0 +1,10 @@
+[Unit]
+Description=Run ToneVault Supabase Keep-Alive Ping every 3 days
+
+[Timer]
+OnCalendar=*-*-1,4,7,10,13,16,19,22,25,28 06:15:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

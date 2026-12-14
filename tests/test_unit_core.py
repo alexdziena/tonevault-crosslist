@@ -3008,6 +3008,179 @@ def test_fb_pending_actions_delete_vs_mark_sold_on_sellout_and_demo_gate(isolate
     assert len(list_fb_pending_actions(status="pending", db_path=db_path)) == 1
 
 
+def test_multi_user_tenant_isolation_encryption_jwt_invites_and_legacy_claim(isolated_env, monkeypatch) -> None:
+    """Verify Fernet encryption, HS256/ES256 JWT verification, invite-only blocking, legacy data claim, strict tenant isolation, and revocable API tokens."""
+    import jwt as pyjwt
+    from cryptography.fernet import Fernet
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    import auth as auth_mod
+    from app import build_dashboard_state, create_item_record, create_order_and_materials
+    from auth import (
+        AuthRequiredError,
+        InviteOnlyAccessError,
+        add_invited_email,
+        authenticate_api_token,
+        create_user_api_token,
+        decrypt_secret,
+        encrypt_secret,
+        ensure_invited_user,
+        revoke_user_api_token,
+        user_scope,
+        verify_supabase_jwt,
+    )
+    from db import get_app_settings, update_app_settings
+    from inventory_ops import create_folder, delete_folder, delete_inventory, list_folders
+    from marketplace_auth import get_auth_status_for_marketplace, save_and_verify_credentials
+    from marketplaces import toggle_marketplace, update_item_attributes
+
+    db_path, materials_dir = isolated_env
+
+    # 1. Fernet at-rest encryption + transparent legacy plaintext compatibility
+    fkey = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("TONEVAULT_ENCRYPTION_KEY", fkey)
+    ct = encrypt_secret("super-secret-oauth-token")
+    assert ct.startswith("enc:v1:")
+    assert "super-secret" not in ct
+    assert decrypt_secret(ct) == "super-secret-oauth-token"
+    assert decrypt_secret("legacy-plaintext-token") == "legacy-plaintext-token"
+
+    # 2. HS256 & ES256 JWKS Supabase JWT verification
+    monkeypatch.setenv("SUPABASE_URL", "https://demo-proj.supabase.co")
+    monkeypatch.setenv("SUPABASE_ANON_KEY", "anon-key-test")
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", "unit-test-hs256-secret-key-32bytes!")
+    monkeypatch.setenv("ADMIN_EMAILS", "admin@tonevault.test")
+
+    now = time.time()
+    hs_tok = pyjwt.encode(
+        {
+            "sub": "user-admin-uuid",
+            "email": "admin@tonevault.test",
+            "aud": "authenticated",
+            "iss": "https://demo-proj.supabase.co/auth/v1",
+            "exp": int(now + 3600),
+            "user_metadata": {"full_name": "Alex Owner"},
+        },
+        "unit-test-hs256-secret-key-32bytes!",
+        algorithm="HS256",
+    )
+    claims = verify_supabase_jwt(hs_tok)
+    assert claims["sub"] == "user-admin-uuid"
+    assert claims["email"] == "admin@tonevault.test"
+    assert claims["display_name"] == "Alex Owner"
+
+    # ES256 JWKS verification (modern Supabase Asymmetric Signing Keys)
+    ec_priv = ec.generate_private_key(ec.SECP256R1())
+    ec_pub = ec_priv.public_key()
+    monkeypatch.setattr(auth_mod, "_fetch_supabase_jwks", lambda force_refresh=False: {"kid-es1": (ec_pub, "ES256")})
+    es_tok = pyjwt.encode(
+        {
+            "sub": "user-bandmate-uuid",
+            "email": "bandmate@tonevault.test",
+            "aud": "authenticated",
+            "iss": "https://demo-proj.supabase.co/auth/v1",
+            "exp": int(now + 3600),
+        },
+        ec_priv,
+        algorithm="ES256",
+        headers={"kid": "kid-es1"},
+    )
+    es_claims = verify_supabase_jwt(es_tok)
+    assert es_claims["sub"] == "user-bandmate-uuid"
+
+    with pytest.raises(AuthRequiredError):
+        verify_supabase_jwt("not.a.valid.jwt")
+
+    # 3. Seed legacy default-owner real item + encrypted marketplace credential BEFORE first admin login
+    toggle_marketplace("reverb", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    legacy_item = create_item_record(
+        {"sku": "LEGACY-AMP-01", "title": "1966 Fender Deluxe Reverb", "base_price": 2400.0, "total_quantity": 1},
+        db_path=db_path,
+    )
+    import marketplace_auth as ma_mod
+
+    monkeypatch.setattr(
+        ma_mod,
+        "_http_request",
+        lambda *a, **kw: (200, json.dumps({"shop": {"id": 42, "name": "OwnerShop"}, "email": "admin@tonevault.test"})),
+    )
+    save_and_verify_credentials("reverb", {"access_token": "live-reverb-secret-xyz"}, db_path=db_path)
+    conn = get_connection(db_path)
+    raw_db_tok = conn.execute(
+        "SELECT access_token FROM marketplace_credentials WHERE marketplace_id = 'reverb'"
+    ).fetchone()["access_token"]
+    assert raw_db_tok.startswith("enc:v1:")
+    assert "live-reverb-secret-xyz" not in raw_db_tok
+
+    # 4. Uninvited user is blocked (InviteOnlyAccessError)
+    with pytest.raises(InviteOnlyAccessError):
+        ensure_invited_user(
+            {"sub": "stranger-uuid", "email": "stranger@example.com"},
+            db_path=db_path,
+            materials_dir=materials_dir,
+        )
+
+    # 5. First Admin login claims legacy default-owner items & credentials atomically
+    admin_user = ensure_invited_user(claims, db_path=db_path, materials_dir=materials_dir)
+    assert admin_user["role"] == "admin"
+    with user_scope(admin_user["id"]):
+        st_admin = build_dashboard_state(db_path=db_path, current_user=admin_user)
+        assert any(i["sku"] == "LEGACY-AMP-01" for i in st_admin["items"])
+        assert get_auth_status_for_marketplace("reverb", db_path=db_path)["authenticated"] is True
+        admin_folder = create_folder("Studio Outboard", db_path=db_path)
+        admin_order = create_order_and_materials(
+            {"item_id": legacy_item["id"], "marketplace_id": "reverb", "buyer_name": "Buyer A"},
+            db_path=db_path,
+            materials_dir=materials_dir,
+        )
+        assert admin_order["user_id"] == admin_user["id"]
+
+    # 6. Invite Bandmate -> gets isolated workspace, zero visibility into Admin data, can reuse same SKU
+    add_invited_email("bandmate@tonevault.test", role="user", invited_by="admin@tonevault.test", db_path=db_path)
+    bandmate = ensure_invited_user(es_claims, db_path=db_path, materials_dir=materials_dir)
+    assert bandmate["role"] == "user"
+
+    with user_scope(bandmate["id"]):
+        st_b = build_dashboard_state(db_path=db_path, current_user=bandmate)
+        assert st_b["items"] == []
+        assert st_b["orders"] == []
+        assert len(list_folders(db_path=db_path)) == 1  # Starter "Musical Gear" folder
+        assert get_auth_status_for_marketplace("reverb", db_path=db_path)["authenticated"] is False
+
+        # Bandmate can create an item with the exact same SKU as Admin without collision
+        b_item = create_item_record(
+            {"sku": "LEGACY-AMP-01", "title": "Bandmate Boss DS-1", "base_price": 55.0, "total_quantity": 1},
+            db_path=db_path,
+        )
+        assert b_item["user_id"] == bandmate["id"]
+        update_app_settings({"origin_zip": "90210"}, db_path=db_path)
+        assert get_app_settings(db_path=db_path)["origin_zip"] == "90210"
+
+        # Cross-tenant mutation attempts fail cleanly
+        with pytest.raises(ValueError):
+            update_item_attributes(legacy_item["id"], {"title": "Hacked"}, db_path=db_path)
+        with pytest.raises(ValueError):
+            delete_folder(admin_folder["id"], db_path=db_path)
+        with pytest.raises(ValueError):
+            delete_inventory(scope="sku", sku="GTR-FEND-1998-SB", db_path=db_path)
+
+        # Revocable API tokens work & isolate cleanly
+        tok = create_user_api_token("Bandmate Ext", db_path=db_path)
+        assert tok["token"].startswith("tv_pat_")
+        authed = authenticate_api_token(tok["token"], db_path=db_path)
+        assert authed["id"] == bandmate["id"]
+        revoke_user_api_token(tok["id"], db_path=db_path)
+        with pytest.raises(AuthRequiredError):
+            authenticate_api_token(tok["token"], db_path=db_path)
+
+    # Admin's origin_zip & items were completely untouched by Bandmate
+    with user_scope(admin_user["id"]):
+        assert get_app_settings(db_path=db_path)["origin_zip"] != "90210"
+        st_admin_2 = build_dashboard_state(db_path=db_path, current_user=admin_user)
+        assert not any(i["title"] == "Bandmate Boss DS-1" for i in st_admin_2["items"])
+
+
+
 
 
 

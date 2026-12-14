@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from auth import get_active_user_id
 from category_matcher import match_channel_category
 from db import get_connection, log_sync_event, row_to_dict
 from marketplace_auth import (
@@ -23,7 +24,12 @@ from marketplace_auth import (
     parse_seller_export_text,
 )
 from live_sync import delist_item_remote_channels
-from marketplaces import build_marketplace_listing_url, sync_item_across_enabled_marketplaces, update_item_attributes
+from marketplaces import (
+    build_marketplace_listing_url,
+    get_user_marketplace,
+    sync_item_across_enabled_marketplaces,
+    update_item_attributes,
+)
 from pricing import resolve_all_marketplace_prices
 from shipping_optimizer import compare_shipping_options, compute_boxed_dimensions
 
@@ -145,8 +151,9 @@ def preview_marketplace_import(
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Authenticate as the seller, fetch their live for-sale listings, and check for duplicates."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    mp_row = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
+    mp_row = get_user_marketplace(marketplace_id, db_path=db_path, user_id=uid)
     if not mp_row:
         raise ValueError(f"Unknown marketplace: {marketplace_id}")
     if not mp_row["enabled"]:
@@ -154,7 +161,7 @@ def preview_marketplace_import(
             f"{mp_row['name']} is not connected/enabled. Enable it on the Channels tab first."
         )
 
-    auth_status = get_auth_status_for_marketplace(marketplace_id, db_path=db_path)
+    auth_status = get_auth_status_for_marketplace(marketplace_id, db_path=db_path, user_id=uid)
     source_mode = "live_authenticated_api"
 
     if custom_listings is not None:
@@ -176,8 +183,22 @@ def preview_marketplace_import(
             )
         raw_feed = fetch_my_for_sale_listings(marketplace_id, db_path=db_path)
 
-    local_items = [row_to_dict(r) for r in conn.execute("SELECT * FROM items").fetchall()]
-    links = [row_to_dict(r) for r in conn.execute("SELECT * FROM item_marketplace_listings").fetchall()]
+    local_items = [
+        row_to_dict(r)
+        for r in conn.execute("SELECT * FROM items WHERE user_id = ?", (uid,)).fetchall()
+    ]
+    links = [
+        row_to_dict(r)
+        for r in conn.execute(
+            """
+            SELECT l.*
+            FROM item_marketplace_listings l
+            JOIN items i ON i.id = l.item_id
+            WHERE i.user_id = ?
+            """,
+            (uid,),
+        ).fetchall()
+    ]
     existing_links = {(l["item_id"], l["marketplace_id"]): l for l in links}
     ext_id_index = {l["external_listing_id"]: l["item_id"] for l in links if l.get("external_listing_id")}
 
@@ -230,8 +251,9 @@ def commit_marketplace_import(
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Commit user-verified marketplace import decisions (import_as_new / merge_link / skip)."""
+    uid = get_active_user_id()
     conn = get_connection(db_path)
-    mp_row = conn.execute("SELECT * FROM marketplaces WHERE id = ?", (marketplace_id,)).fetchone()
+    mp_row = get_user_marketplace(marketplace_id, db_path=db_path, user_id=uid)
     if not mp_row or not mp_row["enabled"]:
         raise PermissionError(f"Marketplace {marketplace_id} must be connected/enabled before importing.")
 
@@ -250,11 +272,14 @@ def commit_marketplace_import(
         cand_images = [str(u).strip() for u in (cand.get("image_urls") or []) if str(u).strip()]
         if action == "merge_link":
             target_id = dec.get("target_item_id")
-            target = conn.execute("SELECT * FROM items WHERE id = ?", (target_id,)).fetchone()
+            target = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (target_id, uid)).fetchone()
             if not target:
                 raise ValueError(f"Cannot merge/link: local item {target_id} not found.")
             if cand_images and not json.loads(target["image_urls_json"] or "[]"):
-                conn.execute("UPDATE items SET image_urls_json = ? WHERE id = ?", (json.dumps(cand_images[:10]), target_id))
+                conn.execute(
+                    "UPDATE items SET image_urls_json = ? WHERE id = ? AND user_id = ?",
+                    (json.dumps(cand_images[:10]), target_id, uid),
+                )
             existing_lst = conn.execute(
                 "SELECT id FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
                 (target_id, marketplace_id),
@@ -283,28 +308,29 @@ def commit_marketplace_import(
 
         if action == "import_as_new":
             sku = str(cand.get("sku") or f"IMP-{uuid.uuid4().hex[:6].upper()}").strip()
-            # Ensure SKU uniqueness if user overrides a duplicate check intentionally
-            if conn.execute("SELECT 1 FROM items WHERE sku = ?", (sku,)).fetchone():
+            # Ensure per-user SKU uniqueness if user overrides a duplicate check intentionally
+            if conn.execute("SELECT 1 FROM items WHERE user_id = ? AND sku = ?", (uid, sku)).fetchone():
                 sku = f"{sku}-{uuid.uuid4().hex[:4].upper()}"
 
             from db import get_app_settings
 
-            app_cfg = get_app_settings(db_path=db_path)
+            app_cfg = get_app_settings(db_path=db_path, user_id=uid)
             item_id = f"item-{uuid.uuid4().hex[:10]}"
             price = max(0.01, float(cand.get("price") or 100.0))
             qty = max(1, int(cand.get("quantity") or 1))
             conn.execute(
                 """
                 INSERT INTO items (
-                    id, sku, title, description, brand, model, category, condition,
+                    id, user_id, sku, title, description, brand, model, category, condition,
                     year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
                     base_price, total_quantity, reserved_quantity, sold_quantity,
                     attribute_revision, origin_zip, seller_name, seller_email, image_urls_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item_id,
+                    uid,
                     sku,
                     cand.get("title") or "Imported Gear Item",
                     cand.get("description") or f"Imported from {mp_row['name']}",
@@ -362,6 +388,7 @@ def commit_marketplace_import(
         marketplace_id=marketplace_id,
         details={"imported": imported, "merged": merged, "skipped": skipped},
         db_path=db_path,
+        user_id=uid,
     )
     return {"marketplace_id": marketplace_id, "imported": imported, "merged": merged, "skipped": skipped}
 
@@ -438,12 +465,16 @@ def delete_inventory(
     if scope not in ("sku", "skus", "category", "all"):
         raise ValueError(f"Invalid deletion scope: {scope}")
 
+    uid = get_active_user_id()
     conn = get_connection(db_path)
 
     if scope == "sku":
         if not sku:
             raise ValueError("sku is required when scope='sku'.")
-        rows = conn.execute("SELECT * FROM items WHERE LOWER(sku) = LOWER(?)", (sku.strip(),)).fetchall()
+        rows = conn.execute(
+            "SELECT * FROM items WHERE user_id = ? AND LOWER(sku) = LOWER(?)",
+            (uid, sku.strip()),
+        ).fetchall()
         if not rows:
             raise ValueError(f"SKU not found: {sku}")
     elif scope == "skus":
@@ -458,8 +489,8 @@ def delete_inventory(
                 )
         placeholders = ",".join("?" for _ in clean_skus)
         rows = conn.execute(
-            f"SELECT * FROM items WHERE LOWER(sku) IN ({placeholders})",
-            [s.lower() for s in clean_skus],
+            f"SELECT * FROM items WHERE user_id = ? AND LOWER(sku) IN ({placeholders})",
+            [uid, *[s.lower() for s in clean_skus]],
         ).fetchall()
         if not rows:
             raise ValueError("None of the selected SKUs were found.")
@@ -471,7 +502,10 @@ def delete_inventory(
             raise PermissionError(
                 f"Double-confirmation required: check acknowledgment and type exact phrase '{expected_phrase}'."
             )
-        rows = conn.execute("SELECT * FROM items WHERE category = ?", (category.strip(),)).fetchall()
+        rows = conn.execute(
+            "SELECT * FROM items WHERE user_id = ? AND category = ?",
+            (uid, category.strip()),
+        ).fetchall()
         if not rows:
             raise ValueError(f"No inventory found in category: {category}")
     else:  # scope == "all"
@@ -480,7 +514,7 @@ def delete_inventory(
             raise PermissionError(
                 f"Double-confirmation required: check acknowledgment and type exact phrase '{expected_phrase}'."
             )
-        rows = conn.execute("SELECT * FROM items").fetchall()
+        rows = conn.execute("SELECT * FROM items WHERE user_id = ?", (uid,)).fetchall()
         if not rows:
             raise ValueError("Inventory is already empty.")
 
@@ -540,18 +574,18 @@ def delete_inventory(
                     item_sku_snapshot = CASE WHEN item_sku_snapshot = '' THEN ? ELSE item_sku_snapshot END,
                     item_snapshot_json = CASE WHEN item_snapshot_json = '{}' THEN ? ELSE item_snapshot_json END,
                     item_id = NULL
-                WHERE item_id = ?
+                WHERE item_id = ? AND user_id = ?
                 """,
-                (item["title"], item["sku"], json.dumps(item), item["id"]),
+                (item["title"], item["sku"], json.dumps(item), item["id"], uid),
             )
             conn.execute(
                 """
-                INSERT INTO paxos_log (ballot, operation, item_id, payload_json, quorum_votes, status, created_at)
-                VALUES (0, 'DELETE_INVENTORY', ?, ?, 3, 'committed', ?)
+                INSERT INTO paxos_log (user_id, ballot, operation, item_id, payload_json, quorum_votes, status, created_at)
+                VALUES (?, 0, 'DELETE_INVENTORY', ?, ?, 3, 'committed', ?)
                 """,
-                (item["id"], json.dumps({"scope": scope, "sku": item["sku"], "delist_remote": bool(delist_remote)}), now),
+                (uid, item["id"], json.dumps({"scope": scope, "sku": item["sku"], "delist_remote": bool(delist_remote)}), now),
             )
-            conn.execute("DELETE FROM items WHERE id = ?", (item["id"],))
+            conn.execute("DELETE FROM items WHERE id = ? AND user_id = ?", (item["id"], uid))
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -866,6 +900,7 @@ def export_marketplace_listings(
     if fmt_clean not in ("csv", "json"):
         raise ValueError("Export format must be 'csv' or 'json'.")
 
+    uid = get_active_user_id()
     spec = EXPORT_CHANNEL_SPECS[mp_id]
     conn = get_connection(db_path)
     clean_ids = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
@@ -874,12 +909,15 @@ def export_marketplace_listings(
         rows = [
             row_to_dict(r)
             for r in conn.execute(
-                f"SELECT * FROM items WHERE id IN ({placeholders}) ORDER BY created_at DESC",
-                tuple(clean_ids),
+                f"SELECT * FROM items WHERE user_id = ? AND id IN ({placeholders}) ORDER BY created_at DESC",
+                (uid, *clean_ids),
             ).fetchall()
         ]
     else:
-        rows = [row_to_dict(r) for r in conn.execute("SELECT * FROM items ORDER BY created_at DESC").fetchall()]
+        rows = [
+            row_to_dict(r)
+            for r in conn.execute("SELECT * FROM items WHERE user_id = ? ORDER BY created_at DESC", (uid,)).fetchall()
+        ]
 
     eligible: List[Dict[str, Any]] = []
     for item in rows:
@@ -1168,17 +1206,20 @@ def _sanitize_folder_color(color: Optional[str]) -> str:
     return cleaned.lower() if _HEX_COLOR_RE.fullmatch(cleaned) else "#0f766e"
 
 
-def list_folders(db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """List all inventory folders with live item counts."""
+def list_folders(db_path: Optional[Path] = None, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """List all inventory folders for the active user with live item counts."""
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
     rows = conn.execute(
         """
         SELECT f.*, COUNT(i.id) AS item_count
         FROM inventory_folders f
-        LEFT JOIN items i ON i.folder_id = f.id
+        LEFT JOIN items i ON i.folder_id = f.id AND i.user_id = f.user_id
+        WHERE f.user_id = ?
         GROUP BY f.id
         ORDER BY f.sort_order ASC, f.name COLLATE NOCASE ASC
-        """
+        """,
+        (uid,),
     ).fetchall()
     return [row_to_dict(r) for r in rows]
 
@@ -1188,8 +1229,10 @@ def create_folder(
     icon: str = "folder",
     color: str = "#0f766e",
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a new inventory folder (e.g., Musical Gear, Video Games, Fitness Equipment)."""
+    uid = get_active_user_id(user_id)
     clean_name = re.sub(r"\s+", " ", str(name or "")).strip()
     if not clean_name:
         raise ValueError("Folder name is required.")
@@ -1198,15 +1241,18 @@ def create_folder(
 
     conn = get_connection(db_path)
     existing = conn.execute(
-        "SELECT id FROM inventory_folders WHERE LOWER(name) = LOWER(?)",
-        (clean_name,),
+        "SELECT id FROM inventory_folders WHERE user_id = ? AND LOWER(name) = LOWER(?)",
+        (uid, clean_name),
     ).fetchone()
     if existing:
         raise ValueError(f"A folder named '{clean_name}' already exists.")
 
     slug = re.sub(r"[^a-z0-9]+", "-", clean_name.lower()).strip("-")[:28] or "folder"
     folder_id = f"folder-{slug}-{uuid.uuid4().hex[:6]}"
-    max_order_row = conn.execute("SELECT COALESCE(MAX(sort_order), -1) AS mx FROM inventory_folders").fetchone()
+    max_order_row = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), -1) AS mx FROM inventory_folders WHERE user_id = ?",
+        (uid,),
+    ).fetchone()
     next_order = int(max_order_row["mx"]) + 1 if max_order_row else 0
     clean_icon = _sanitize_folder_icon(icon)
     clean_color = _sanitize_folder_color(color)
@@ -1214,26 +1260,27 @@ def create_folder(
 
     conn.execute(
         """
-        INSERT INTO inventory_folders (id, name, icon, color, sort_order, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO inventory_folders (id, user_id, name, icon, color, sort_order, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        (folder_id, clean_name, clean_icon, clean_color, next_order, now),
+        (folder_id, uid, clean_name, clean_icon, clean_color, next_order, now),
     )
     log_sync_event(
         "folder_created",
         f"Created inventory folder '{clean_name}'",
         details={"folder_id": folder_id, "name": clean_name, "icon": clean_icon, "color": clean_color},
         db_path=db_path,
+        user_id=uid,
     )
     row = conn.execute(
         """
         SELECT f.*, COUNT(i.id) AS item_count
         FROM inventory_folders f
-        LEFT JOIN items i ON i.folder_id = f.id
-        WHERE f.id = ?
+        LEFT JOIN items i ON i.folder_id = f.id AND i.user_id = f.user_id
+        WHERE f.id = ? AND f.user_id = ?
         GROUP BY f.id
         """,
-        (folder_id,),
+        (folder_id, uid),
     ).fetchone()
     return row_to_dict(row)
 
@@ -1244,10 +1291,15 @@ def update_folder(
     icon: Optional[str] = None,
     color: Optional[str] = None,
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Rename or restyle an existing inventory folder."""
+    """Rename or restyle an existing inventory folder owned by the active user."""
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM inventory_folders WHERE id = ?", (folder_id,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM inventory_folders WHERE id = ? AND user_id = ?",
+        (folder_id, uid),
+    ).fetchone()
     if not row:
         raise ValueError(f"Folder not found: {folder_id}")
 
@@ -1260,8 +1312,8 @@ def update_folder(
         if len(clean_name) > 60:
             raise ValueError("Folder name must be 60 characters or fewer.")
         dup = conn.execute(
-            "SELECT id FROM inventory_folders WHERE LOWER(name) = LOWER(?) AND id != ?",
-            (clean_name, folder_id),
+            "SELECT id FROM inventory_folders WHERE user_id = ? AND LOWER(name) = LOWER(?) AND id != ?",
+            (uid, clean_name, folder_id),
         ).fetchone()
         if dup:
             raise ValueError(f"A folder named '{clean_name}' already exists.")
@@ -1271,32 +1323,41 @@ def update_folder(
     new_color = _sanitize_folder_color(color) if color is not None else cur["color"]
 
     conn.execute(
-        "UPDATE inventory_folders SET name = ?, icon = ?, color = ? WHERE id = ?",
-        (new_name, new_icon, new_color, folder_id),
+        "UPDATE inventory_folders SET name = ?, icon = ?, color = ? WHERE id = ? AND user_id = ?",
+        (new_name, new_icon, new_color, folder_id, uid),
     )
     log_sync_event(
         "folder_updated",
         f"Updated inventory folder '{new_name}'",
         details={"folder_id": folder_id, "name": new_name, "icon": new_icon, "color": new_color},
         db_path=db_path,
+        user_id=uid,
     )
     updated = conn.execute(
         """
         SELECT f.*, COUNT(i.id) AS item_count
         FROM inventory_folders f
-        LEFT JOIN items i ON i.folder_id = f.id
-        WHERE f.id = ?
+        LEFT JOIN items i ON i.folder_id = f.id AND i.user_id = f.user_id
+        WHERE f.id = ? AND f.user_id = ?
         GROUP BY f.id
         """,
-        (folder_id,),
+        (folder_id, uid),
     ).fetchone()
     return row_to_dict(updated)
 
 
-def delete_folder(folder_id: str, db_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Delete an inventory folder and move its items safely to Unfiled (never deletes items)."""
+def delete_folder(
+    folder_id: str,
+    db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Delete an inventory folder owned by the active user and move its items safely to Unfiled."""
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM inventory_folders WHERE id = ?", (folder_id,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM inventory_folders WHERE id = ? AND user_id = ?",
+        (folder_id, uid),
+    ).fetchone()
     if not row:
         raise ValueError(f"Folder not found: {folder_id}")
     folder_name = str(row["name"])
@@ -1304,11 +1365,17 @@ def delete_folder(folder_id: str, db_path: Optional[Path] = None) -> Dict[str, A
     conn.execute("BEGIN IMMEDIATE")
     try:
         unfiled_count = conn.execute(
-            "SELECT COUNT(*) FROM items WHERE folder_id = ?",
-            (folder_id,),
+            "SELECT COUNT(*) FROM items WHERE user_id = ? AND folder_id = ?",
+            (uid, folder_id),
         ).fetchone()[0]
-        conn.execute("UPDATE items SET folder_id = NULL WHERE folder_id = ?", (folder_id,))
-        conn.execute("DELETE FROM inventory_folders WHERE id = ?", (folder_id,))
+        conn.execute(
+            "UPDATE items SET folder_id = NULL WHERE user_id = ? AND folder_id = ?",
+            (uid, folder_id),
+        )
+        conn.execute(
+            "DELETE FROM inventory_folders WHERE id = ? AND user_id = ?",
+            (folder_id, uid),
+        )
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -1319,6 +1386,7 @@ def delete_folder(folder_id: str, db_path: Optional[Path] = None) -> Dict[str, A
         f"Deleted folder '{folder_name}' ({unfiled_count} item(s) moved to Unfiled)",
         details={"folder_id": folder_id, "name": folder_name, "unfiled_count": unfiled_count},
         db_path=db_path,
+        user_id=uid,
     )
     return {
         "deleted": True,
@@ -1332,8 +1400,10 @@ def move_items_to_folder(
     item_ids: List[str],
     folder_id: Optional[str] = None,
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Move one or more inventory items into a folder (or None/empty string for Unfiled)."""
+    """Move one or more inventory items owned by the active user into a folder (or Unfiled)."""
+    uid = get_active_user_id(user_id)
     clean_ids = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
     if not clean_ids:
         raise ValueError("Select at least one SKU to move.")
@@ -1342,15 +1412,18 @@ def move_items_to_folder(
     target_id = str(folder_id or "").strip() or None
     target_name = "Unfiled"
     if target_id is not None:
-        frow = conn.execute("SELECT id, name FROM inventory_folders WHERE id = ?", (target_id,)).fetchone()
+        frow = conn.execute(
+            "SELECT id, name FROM inventory_folders WHERE id = ? AND user_id = ?",
+            (target_id, uid),
+        ).fetchone()
         if not frow:
             raise ValueError(f"Folder not found: {target_id}")
         target_name = str(frow["name"])
 
     placeholders = ",".join("?" for _ in clean_ids)
     existing_rows = conn.execute(
-        f"SELECT id, sku FROM items WHERE id IN ({placeholders})",
-        clean_ids,
+        f"SELECT id, sku FROM items WHERE user_id = ? AND id IN ({placeholders})",
+        [uid, *clean_ids],
     ).fetchall()
     if not existing_rows:
         raise ValueError("None of the specified items were found.")
@@ -1360,14 +1433,15 @@ def move_items_to_folder(
     now = time.time()
     p2 = ",".join("?" for _ in found_ids)
     conn.execute(
-        f"UPDATE items SET folder_id = ?, updated_at = ? WHERE id IN ({p2})",
-        [target_id, now, *found_ids],
+        f"UPDATE items SET folder_id = ?, updated_at = ? WHERE user_id = ? AND id IN ({p2})",
+        [target_id, now, uid, *found_ids],
     )
     log_sync_event(
         "items_moved_folder",
         f"Moved {len(found_ids)} item(s) to folder '{target_name}'",
         details={"folder_id": target_id, "folder_name": target_name, "item_ids": found_ids, "skus": found_skus},
         db_path=db_path,
+        user_id=uid,
     )
     return {
         "moved_count": len(found_ids),
@@ -1403,8 +1477,9 @@ def queue_facebook_personal_action(
     item_id: Optional[str] = None,
     is_demo: bool = False,
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Queue a pending Facebook Marketplace Personal action ('delete' or 'mark_sold') for the Chrome extension."""
+    """Queue a pending Facebook Marketplace Personal action ('delete' or 'mark_sold') for the active user."""
     if is_demo:
         return None
     clean_action = str(action or "").strip().lower()
@@ -1415,11 +1490,12 @@ def queue_facebook_personal_action(
     if not clean_fb_id:
         return None
 
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
     now = time.time()
     existing = conn.execute(
-        "SELECT * FROM fb_pending_actions WHERE fb_item_id = ? AND status = 'pending'",
-        (clean_fb_id,),
+        "SELECT * FROM fb_pending_actions WHERE user_id = ? AND fb_item_id = ? AND status = 'pending'",
+        (uid, clean_fb_id),
     ).fetchone()
     if existing:
         # Upgrade mark_sold -> delete if item was later deleted; never downgrade delete -> mark_sold
@@ -1430,20 +1506,22 @@ def queue_facebook_personal_action(
             """
             UPDATE fb_pending_actions
             SET action = ?, reason = ?, sku = ?, item_title = ?, listing_url = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
-            (final_action, final_reason, sku or ex_dict["sku"], item_title or ex_dict["item_title"], canonical_url, ex_dict["id"]),
+            (final_action, final_reason, sku or ex_dict["sku"], item_title or ex_dict["item_title"], canonical_url, ex_dict["id"], uid),
         )
-        return row_to_dict(conn.execute("SELECT * FROM fb_pending_actions WHERE id = ?", (ex_dict["id"],)).fetchone())
+        return row_to_dict(
+            conn.execute("SELECT * FROM fb_pending_actions WHERE id = ? AND user_id = ?", (ex_dict["id"], uid)).fetchone()
+        )
 
     action_id = f"fbact-{uuid.uuid4().hex[:10]}"
     conn.execute(
         """
         INSERT INTO fb_pending_actions (
-            id, item_id, sku, item_title, fb_item_id, listing_url, action, reason, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            id, user_id, item_id, sku, item_title, fb_item_id, listing_url, action, reason, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
         """,
-        (action_id, item_id, sku, item_title, clean_fb_id, canonical_url, clean_action, reason, now),
+        (action_id, uid, item_id, sku, item_title, clean_fb_id, canonical_url, clean_action, reason, now),
     )
     log_sync_event(
         "fb_pending_action_queued",
@@ -1452,22 +1530,30 @@ def queue_facebook_personal_action(
         marketplace_id="facebook_personal",
         details={"action_id": action_id, "fb_item_id": clean_fb_id, "action": clean_action, "reason": reason},
         db_path=db_path,
+        user_id=uid,
     )
-    return row_to_dict(conn.execute("SELECT * FROM fb_pending_actions WHERE id = ?", (action_id,)).fetchone())
+    return row_to_dict(
+        conn.execute("SELECT * FROM fb_pending_actions WHERE id = ? AND user_id = ?", (action_id, uid)).fetchone()
+    )
 
 
 def list_fb_pending_actions(
     status: str = "pending",
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """List pending (or all) Facebook Marketplace Personal extension actions."""
+    """List pending (or all) Facebook Marketplace Personal extension actions for the active user."""
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
     if status == "all":
-        rows = conn.execute("SELECT * FROM fb_pending_actions ORDER BY created_at DESC").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM fb_pending_actions WHERE user_id = ? ORDER BY created_at DESC",
+            (uid,),
+        ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM fb_pending_actions WHERE status = ? ORDER BY created_at ASC",
-            (status,),
+            "SELECT * FROM fb_pending_actions WHERE user_id = ? AND status = ? ORDER BY created_at ASC",
+            (uid, status),
         ).fetchall()
     return [row_to_dict(r) for r in rows]
 
@@ -1476,21 +1562,26 @@ def resolve_fb_pending_action(
     action_id: str,
     status: str = "completed",
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Mark a pending Facebook Marketplace action as completed or dismissed."""
+    """Mark a pending Facebook Marketplace action owned by the active user as completed or dismissed."""
     clean_status = str(status or "completed").strip().lower()
     if clean_status not in ("completed", "dismissed"):
         raise ValueError("status must be 'completed' or 'dismissed'.")
 
+    uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
-    row = conn.execute("SELECT * FROM fb_pending_actions WHERE id = ?", (action_id,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM fb_pending_actions WHERE id = ? AND user_id = ?",
+        (action_id, uid),
+    ).fetchone()
     if not row:
         raise ValueError(f"Pending Facebook action not found: {action_id}")
     act = row_to_dict(row)
     now = time.time()
     conn.execute(
-        "UPDATE fb_pending_actions SET status = ?, resolved_at = ? WHERE id = ?",
-        (clean_status, now, action_id),
+        "UPDATE fb_pending_actions SET status = ?, resolved_at = ? WHERE id = ? AND user_id = ?",
+        (clean_status, now, action_id, uid),
     )
     if clean_status == "completed" and act["action"] == "mark_sold" and act.get("item_id"):
         conn.execute(
@@ -1508,14 +1599,18 @@ def resolve_fb_pending_action(
         marketplace_id="facebook_personal",
         details={"action_id": action_id, "action": act["action"], "status": clean_status, "fb_item_id": act["fb_item_id"]},
         db_path=db_path,
+        user_id=uid,
     )
-    return row_to_dict(conn.execute("SELECT * FROM fb_pending_actions WHERE id = ?", (action_id,)).fetchone())
+    return row_to_dict(
+        conn.execute("SELECT * FROM fb_pending_actions WHERE id = ? AND user_id = ?", (action_id, uid)).fetchone()
+    )
 
 
 def resolve_fb_pending_actions_batch(
     action_ids: List[str],
     status: str = "completed",
     db_path: Optional[Path] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Resolve multiple pending Facebook Marketplace actions in one request."""
     clean_ids = [str(a).strip() for a in (action_ids or []) if str(a).strip()]
@@ -1523,6 +1618,6 @@ def resolve_fb_pending_actions_batch(
         raise ValueError("action_ids must contain at least one ID.")
     resolved = []
     for aid in clean_ids:
-        resolved.append(resolve_fb_pending_action(aid, status=status, db_path=db_path))
+        resolved.append(resolve_fb_pending_action(aid, status=status, db_path=db_path, user_id=user_id))
     return {"resolved_count": len(resolved), "actions": resolved}
 

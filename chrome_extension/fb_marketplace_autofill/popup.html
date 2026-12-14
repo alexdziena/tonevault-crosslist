@@ -65,8 +65,16 @@
         placeholder="https://tonevault.alexdziena.com"
         value="https://tonevault.alexdziena.com"
       />
+      <label class="field-label" for="tv-api-token-input" style="margin-top:8px;">ToneVault API Token (Optional — Multi-User)</label>
+      <input
+        type="password"
+        id="tv-api-token-input"
+        class="text-input"
+        placeholder="tv_pat_... (from Settings → Chrome Extension API Tokens)"
+        autocomplete="off"
+      />
       <div class="muted" style="margin-top:4px;font-size:11px;">
-        Direct sync uses your active ToneVault browser login. Or use <strong>Copy Sync JSON</strong> to paste into ToneVault's <em>Sync FB Links</em> modal.
+        Direct sync uses your ToneVault API Token (recommended) or active browser session cookie.
       </div>
     </section>
 

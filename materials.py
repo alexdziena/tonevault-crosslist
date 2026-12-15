@@ -153,7 +153,7 @@ def _category_care_tips(category: str) -> str:
     }
     return tips.get(
         category,
-        "Inspection Note: Please inspect your instrument/gear upon arrival and contact us immediately if transit damage occurred.",
+        "Inspection Note: Please inspect your item carefully upon arrival and contact us right away if any transit damage occurred.",
     )
 
 
@@ -180,16 +180,16 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
     # 1. 4x6" Thermal Shipping Label PDF (288 x 432 pt)
     label_pdf = SimplePDFBuilder(width=288, height=432)
     label_pdf.rect(10, 10, 268, 412, stroke_rgb=(0.1, 0.1, 0.1), line_width=1.4)
-    label_pdf.rect(10, 362, 268, 60, fill_rgb=(0.10, 0.12, 0.16))
+    label_pdf.rect(10, 362, 268, 60, fill_rgb=(0.07, 0.07, 0.07))
     label_pdf.text(20, 398, f"{order['shipping_carrier'].upper()} - {order['shipping_service'][:28]}",
                    size=11, bold=True, rgb=(1, 1, 1))
     label_pdf.text(20, 376, f"Via {order['shipping_provider']} | Wt: {item['weight_lbs']:.1f} lb | "
                             f"{item['length_in']:.0f}x{item['width_in']:.0f}x{item['height_in']:.0f}\"",
-                   size=8, rgb=(0.86, 0.90, 0.96))
+                   size=8, rgb=(0.24, 0.81, 0.56))
 
     label_pdf.text(20, 342, "SHIP FROM:", size=7, bold=True, rgb=(0.35, 0.35, 0.40))
-    label_pdf.text(20, 329, item.get("seller_name", "ToneVault Used Gear"), size=9, bold=True)
-    label_pdf.text(20, 317, f"Nashville, TN {item.get('origin_zip', '37203')}", size=9)
+    label_pdf.text(20, 329, item.get("seller_name", "SellEverything Seller"), size=9, bold=True)
+    label_pdf.text(20, 317, f"Origin ZIP {item.get('origin_zip', '37203')}", size=9)
     label_pdf.line(16, 305, 272, 305, width=0.8)
 
     label_pdf.text(20, 288, "SHIP TO:", size=8, bold=True, rgb=(0.35, 0.35, 0.40))
@@ -213,11 +213,11 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
 
     # 2. Packing / Shipping Insert PDF (Letter 612 x 792)
     insert_pdf = SimplePDFBuilder(width=612, height=792)
-    insert_pdf.rect(36, 680, 540, 76, fill_rgb=(0.15, 0.18, 0.28))
-    insert_pdf.text(56, 724, item.get("seller_name", "ToneVault Used Gear"), size=20, bold=True, rgb=(1, 1, 1))
-    insert_pdf.text(56, 700, f"Thank you for your gear purchase via {marketplace_name}!", size=11, rgb=(0.86, 0.90, 1.0))
+    insert_pdf.rect(36, 680, 540, 76, fill_rgb=(0.07, 0.07, 0.07))
+    insert_pdf.text(56, 724, item.get("seller_name", "SellEverything Seller"), size=20, bold=True, rgb=(1, 1, 1))
+    insert_pdf.text(56, 700, f"Thank you for your purchase via {marketplace_name}!", size=11, rgb=(0.24, 0.81, 0.56))
 
-    insert_pdf.text(40, 646, "PACKING SLIP & INSTRUMENT CARE INSERT", size=14, bold=True)
+    insert_pdf.text(40, 646, "PACKING SLIP & ITEM CARE INSERT", size=14, bold=True)
     insert_pdf.line(40, 636, 572, 636, width=1.2)
     insert_pdf.text(40, 612, f"Order Number: {order['order_number']}", size=11, bold=True)
     insert_pdf.text(330, 612, f"Date: {date_str}", size=11)
@@ -225,21 +225,21 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
     insert_pdf.text(330, 592, f"Tracking: {order['tracking_number']}", size=10)
 
     insert_pdf.rect(40, 446, 532, 126, fill_rgb=(0.96, 0.97, 0.99), stroke_rgb=(0.80, 0.83, 0.90))
-    insert_pdf.text(56, 548, "GEAR INCLUDED IN THIS SHIPMENT", size=10, bold=True, rgb=(0.24, 0.29, 0.45))
+    insert_pdf.text(56, 548, "ITEM INCLUDED IN THIS SHIPMENT", size=10, bold=True, rgb=(0.12, 0.45, 0.31))
     insert_pdf.text(56, 526, item["title"][:68], size=12, bold=True)
     insert_pdf.text(56, 504, f"Brand / Model: {item['brand']} {item['model']} ({item['year'] or 'Used'})", size=10)
     insert_pdf.text(56, 486, f"Condition: {item['condition']}   |   Finish: {item['finish_color'] or 'Standard'}", size=10)
     insert_pdf.text(56, 468, f"Serial Number: {item['serial_number'] or 'N/A'}   |   SKU: {item['sku']}", size=10)
 
     insert_pdf.rect(40, 290, 532, 134, fill_rgb=(0.98, 0.96, 0.92), stroke_rgb=(0.86, 0.78, 0.62))
-    insert_pdf.text(56, 400, "PRE-PLAYING CHECKLIST & CARE NOTES", size=11, bold=True, rgb=(0.45, 0.28, 0.08))
+    insert_pdf.text(56, 400, "UNBOXING CHECKLIST & CARE NOTES", size=11, bold=True, rgb=(0.45, 0.28, 0.08))
     insert_pdf.wrapped_text(56, 376, _category_care_tips(item["category"]), max_chars=74, line_height=16, size=10)
-    insert_pdf.text(56, 310, "Bench Tested Prior to Dispatch: Electronics, controls, hardware & packaging verified.",
+    insert_pdf.text(56, 310, "Inspected Prior to Dispatch: Condition, accessories, serial & protective packaging verified.",
                     size=9, bold=True, rgb=(0.30, 0.30, 0.32))
 
-    insert_pdf.text(40, 240, f"Questions or support? Reply to {item.get('seller_email', 'orders@tonevaultgear.local')}",
+    insert_pdf.text(40, 240, f"Questions or support? Reply to {item.get('seller_email', 'orders@selleverything.local')}",
                     size=10)
-    insert_pdf.text(40, 220, "Keep this slip alongside your serial number for insurance and studio inventory records.",
+    insert_pdf.text(40, 220, "Keep this packing slip alongside your serial number for warranty or insurance records.",
                     size=9, rgb=(0.40, 0.42, 0.45))
 
     insert_path = order_dir / "shipping_insert.pdf"
@@ -248,10 +248,10 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
     # 3. Itemized Sales Receipt PDF (Letter 612 x 792)
     fee_bd = order["marketplace_fee_breakdown"]
     receipt_pdf = SimplePDFBuilder(width=612, height=792)
-    receipt_pdf.rect(36, 690, 540, 66, fill_rgb=(0.20, 0.16, 0.32))
+    receipt_pdf.rect(36, 690, 540, 66, fill_rgb=(0.07, 0.07, 0.07))
     receipt_pdf.text(56, 728, "OFFICIAL SALES RECEIPT", size=18, bold=True, rgb=(1, 1, 1))
-    receipt_pdf.text(56, 706, f"{item.get('seller_name', 'ToneVault Used Gear')} | Order {order['order_number']}",
-                     size=10, rgb=(0.88, 0.86, 0.96))
+    receipt_pdf.text(56, 706, f"{item.get('seller_name', 'SellEverything Seller')} | Order {order['order_number']}",
+                     size=10, rgb=(0.24, 0.81, 0.56))
 
     receipt_pdf.text(40, 660, f"Order Date: {date_str}", size=10)
     receipt_pdf.text(320, 660, f"Marketplace: {marketplace_name}", size=10, bold=True)

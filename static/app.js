@@ -1,4 +1,4 @@
-/* ToneVault Material Design 3 Multi-Channel Gear Crosslister Frontend */
+/* SellEverything — Multi-Channel Crosslist Studio Frontend */
 
 const ACTIVE_FOLDER_STORAGE_KEY = 'tonevault.activeFolder';
 
@@ -96,13 +96,13 @@ const state = {
 };
 
 const TAB_TITLES = {
-  marketplaces: 'Marketplaces & Commission Transparency',
-  inventory: 'Inventory, Attributes & Channel Pricing',
-  consistency: 'Paxos Inventory Quorum & 60-Min Cart Holds',
-  shipping: 'Independent Shipping Cost Optimizer',
-  orders: 'Orders, Printable Labels, Inserts & Email Receipts',
-  offers: 'Direct Offers, Price Drops & Gross-Sales Optimizer',
-  settings: 'Store, Shipping & Policy Settings',
+  marketplaces: 'Marketplaces — Sell Everywhere',
+  inventory: 'Inventory — Sell Everything',
+  consistency: 'Paxos & Carts — Timeline Protection',
+  shipping: 'Shipping — Rate & Box Optimizer',
+  orders: 'Orders — Fulfillment & Receipts',
+  offers: 'Offers — Price Drops & Direct Offers',
+  settings: 'Settings — Multiverse & Store Config',
 };
 
 const TAB_BREADCRUMBS = {
@@ -116,13 +116,13 @@ const TAB_BREADCRUMBS = {
 };
 
 const TAB_SUBTITLES = {
-  marketplaces: 'Configure selling channels, inspect fee breakdowns, and manage live API credentials',
-  inventory: 'Organize SKUs into folders, publish cross-channel listings, and sync pricing rules',
-  consistency: 'Monitor Multi-Paxos quorum fencing tokens and 60-minute anti-oversell cart leases',
+  marketplaces: 'Connect every marketplace in the multiverse, inspect true fees, and sync live',
+  inventory: 'One source of truth — list guitars, games, gear, or anything else everywhere all at once',
+  consistency: 'Multi-Paxos fencing tokens and 60-minute cart locks so nothing sells twice in parallel universes',
   shipping: 'Compare carrier rates across Pirate Ship, Shippo, EasyPost, and marketplace labels',
-  orders: 'Review completed sales and generate thermal labels, care inserts, and email receipts',
-  offers: 'Optimize 7-day expected gross sales with Reverb price drops and eBay direct buyer offers',
-  settings: 'Manage origin ZIP, shipping profiles, beta access invites, and extension API tokens',
+  orders: 'Every sale across every timeline — thermal labels, packing inserts, and receipts ready to ship',
+  offers: 'Turn watchers into buyers with statistical 7-day price drops and targeted marketplace offers',
+  settings: 'Manage origin ZIP, shipping profiles, custom spellcheck dictionary, invites, and API tokens',
 };
 
 const VALID_TABS = new Set(Object.keys(TAB_TITLES));
@@ -373,9 +373,27 @@ function switchTab(tab, { updateHash = true } = {}) {
   renderAll();
 }
 
+function renderSidebarCounts() {
+  const d = state.data;
+  if (!d) return;
+  const setBadge = (id, text, show) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = text;
+    el.hidden = !show;
+  };
+  const enabledMp = (d.marketplaces || []).filter((m) => m.enabled).length;
+  const itemCount = (d.items || []).length;
+  const orderCount = (d.orders || []).length;
+  setBadge('nav-count-marketplaces', String(enabledMp), enabledMp > 0);
+  setBadge('nav-count-inventory', String(itemCount), itemCount > 0);
+  setBadge('nav-count-orders', String(orderCount), orderCount > 0);
+}
+
 function renderAll() {
   if (!state.data) return;
   renderUserAccountBar();
+  renderSidebarCounts();
   renderKPIs();
   renderOfferPromptBanner();
   if (state.activeTab === 'marketplaces') renderMarketplaces();
@@ -437,7 +455,7 @@ function renderKPIs() {
       <div class="kpi-sub">All free-to-list (except Etsy $0.20/listing)</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Sellable Gear Units</div>
+      <div class="kpi-label">Sellable Units</div>
       <div class="kpi-value">${totalAvailable}</div>
       <div class="kpi-sub">${d.items.length} unique SKUs cataloged</div>
     </div>
@@ -515,7 +533,7 @@ function renderMarketplaces() {
 
         <div class="fee-box">
           <div class="fee-headline">
-            <span>Est. Total Fee ($500 guitar + $35 ship)</span>
+            <span>Est. Total Fee ($500 item + $35 ship)</span>
             <span class="fee-headline-amount">${money(bd.total_fees)} (${bd.effective_fee_pct}%)</span>
           </div>
           <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">
@@ -574,7 +592,7 @@ function renderMarketplaces() {
   document.getElementById('panel-marketplaces').innerHTML = `
     <div class="section-header">
       <div>
-        <h2>Primary Musical Equipment Marketplaces</h2>
+        <h2>Primary Marketplaces</h2>
         <div class="section-sub">Before enabling any channel, review the complete commission &amp; hidden-fee disclosure dialog.</div>
       </div>
     </div>
@@ -769,14 +787,14 @@ function renderInventory() {
 
   const buildItemsHtml = (items) => {
     if (allItems.length === 0) {
-      return `<div class="m3-card"><div><strong>Inventory is empty.</strong> Click <strong>Add Gear</strong> or <strong>Import from Marketplace</strong> to add items.</div></div>`;
+      return `<div class="m3-card"><div><strong>Nothing in this universe yet.</strong> Click <strong>Add Item</strong> or <strong>Import from Marketplace</strong> to start listing everywhere.</div></div>`;
     }
     if (items.length === 0) {
       if ((state.inventorySearch || '').trim()) {
         return `<div class="m3-card"><div><strong>No matching SKUs</strong> for &ldquo;${esc(state.inventorySearch)}&rdquo;${activeFolderObj ? ` in <strong>${esc(activeFolderObj.name)}</strong>` : ''}. Clear the search box or switch folders to view all ${allItems.length} item${allItems.length === 1 ? '' : 's'}.</div></div>`;
       }
       if (activeFolderObj) {
-        return `<div class="m3-card"><div><strong>${esc(activeFolderObj.name)}</strong> has no items yet. Click <strong>Add Gear</strong> to create an item directly in this folder, or move items here using any item&rsquo;s folder menu or <strong>Move to Folder</strong> above.</div></div>`;
+        return `<div class="m3-card"><div><strong>${esc(activeFolderObj.name)}</strong> has no items yet. Click <strong>Add Item</strong> to create one directly in this folder, or move items here using any item&rsquo;s folder menu or <strong>Move to Folder</strong> above.</div></div>`;
       }
       return `<div class="m3-card"><div><strong>No unfiled items.</strong> All ${allItems.length} item${allItems.length === 1 ? '' : 's'} are organized into folders.</div></div>`;
     }
@@ -1202,7 +1220,7 @@ function renderInventory() {
           </md-outlined-button>
         </div>
         <div class="inv-cmd-group">
-          <input type="search" id="inv-search-input" class="inv-search-input" placeholder="Filter by title, SKU, brand..." value="${esc(state.inventorySearch)}" aria-label="Filter inventory by title, SKU, or brand" />
+          <input type="search" id="inv-search-input" class="inv-search-input" placeholder="Filter by title, SKU, brand... (/)" value="${esc(state.inventorySearch)}" aria-label="Filter inventory by title, SKU, or brand" />
           ${
             enabledCount > 3
               ? `<button type="button" id="btn-toggle-all-channels" class="inv-toggle-chip ${!state.inventoryShowAllChannels ? 'active' : ''}" aria-pressed="${!state.inventoryShowAllChannels ? 'true' : 'false'}" title="Toggle between connected/active channels only vs all enabled channels">
@@ -1839,7 +1857,7 @@ function renderSpellcheckPanel({ panelEl, issues, showClean, fieldInputMap, onRe
       <div class="spellcheck-header">
         <span class="spellcheck-title">
           <span class="material-symbols-rounded" aria-hidden="true">check_circle</span>
-          No spelling issues found (brand, model, SKU &amp; gear terms automatically ignored)
+          No typos detected across this timeline (brand, model, SKU &amp; product terms automatically ignored)
         </span>
       </div>
     `;
@@ -2022,11 +2040,11 @@ function openItemDialog(itemId = null) {
   wireItemSpellcheckListeners();
   const item = itemId ? state.data.items.find((i) => i.id === itemId) : null;
   document.getElementById('item-dialog-title').textContent = item
-    ? `Edit Attributes — ${item.sku} (Propagates Everywhere)`
-    : 'Add Inventory Item';
+    ? `Edit Attributes — ${item.sku} (Propagates Everywhere, All at Once)`
+    : 'Add Item to Inventory';
   document.getElementById('edit-item-id').value = item ? item.id : '';
   document.getElementById('f-title').value = item ? item.title : '';
-  document.getElementById('f-sku').value = item ? item.sku : `GEAR-${Math.floor(1000 + Math.random() * 9000)}`;
+  document.getElementById('f-sku').value = item ? item.sku : `SKU-${Math.floor(1000 + Math.random() * 9000)}`;
   document.getElementById('f-brand').value = item ? item.brand : '';
   document.getElementById('f-model').value = item ? item.model : '';
   document.getElementById('f-year').value = item ? item.year : '';
@@ -3023,7 +3041,7 @@ function openFacebookPersonalModal(itemId) {
         </a>
       </div>
       <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-bottom:8px;">
-        Copies structured JSON for the ToneVault Chrome extension to auto-fill Title, Price, Description, Category &amp; Condition in one click.
+        Copies structured JSON for the SellEverything Chrome extension to auto-fill Title, Price, Description, Category &amp; Condition in one click.
       </div>
       <div class="btn-row">
         <md-filled-button id="btn-fb-copy-ext-payload" style="--md-filled-button-container-height:34px;">
@@ -3041,7 +3059,7 @@ function openFacebookPersonalModal(itemId) {
           <li>Click <strong>Download Chrome Extension (.zip)</strong> above and unzip it.</li>
           <li>Open <code>chrome://extensions</code> and enable <strong>Developer mode</strong> (top right).</li>
           <li>Click <strong>Load unpacked</strong> and select the unzipped <code>tonevault-fb-autofill</code> folder.</li>
-          <li>On <code>facebook.com/marketplace/create/item</code>, click the <strong>ToneVault FB Auto-Fill</strong> extension icon and hit <strong>Auto-Fill Facebook Form</strong>.</li>
+          <li>On <code>facebook.com/marketplace/create/item</code>, click the <strong>SellEverything FB Auto-Fill</strong> extension icon and hit <strong>Auto-Fill Facebook Form</strong>.</li>
         </ol>
       </details>
     </div>
@@ -3083,7 +3101,7 @@ function openFacebookPersonalModal(itemId) {
         item.is_demo
           ? `<div style="font-size:12px;color:var(--md-sys-color-error);">Demo items (<code>[TEST/DEMO]</code>) cannot be marked live on Facebook Marketplace.</div>`
           : `<div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-bottom:8px;">
-               After publishing on Facebook, paste your listing URL below so ToneVault marks this SKU live with a direct link.
+               After publishing on Facebook, paste your listing URL below so SellEverything marks this SKU live with a direct link.
              </div>
              <div class="fb-helper-live-row">
                <md-outlined-text-field
@@ -3131,7 +3149,7 @@ function openFacebookPersonalModal(itemId) {
     try {
       await copyTextToClipboard(JSON.stringify(extPayload));
       btn.innerHTML = '<md-icon slot="icon">check</md-icon>Payload Copied!';
-      showSnackbar(`Copied ToneVault extension payload for ${item.sku}. Now open facebook.com/marketplace/create/item and click the ToneVault Chrome extension.`);
+      showSnackbar(`Copied SellEverything extension payload for ${item.sku}. Now open facebook.com/marketplace/create/item and click the SellEverything Chrome extension.`);
     } catch (err) {
       showSnackbar(err.message, true);
     }
@@ -3325,7 +3343,7 @@ function openFacebookSyncLinksModal() {
               }
             </td>
             <td>
-              <select class="inline-input fb-sync-sku-select" data-row-idx="${idx}" aria-label="Matched ToneVault SKU for ${esc(r.title || r.fb_item_id)}" style="padding:6px 9px;font-size:12px;">
+              <select class="inline-input fb-sync-sku-select" data-row-idx="${idx}" aria-label="Matched SellEverything SKU for ${esc(r.title || r.fb_item_id)}" style="padding:6px 9px;font-size:12px;">
                 ${skuOptions(r.selectedItemId)}
               </select>
             </td>
@@ -3348,7 +3366,7 @@ function openFacebookSyncLinksModal() {
             <tr>
               <th>Facebook Marketplace Listing</th>
               <th>Match</th>
-              <th>ToneVault SKU</th>
+              <th>SellEverything SKU</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>
@@ -3419,7 +3437,7 @@ function openFacebookSyncLinksModal() {
         </a>
       </div>
       <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-bottom:8px;">
-        Open <strong>facebook.com/marketplace/you/selling</strong>, click the <strong>ToneVault FB Sync &amp; Auto-Fill</strong> extension icon, and click <strong>Sync Links to ToneVault</strong> (or click <strong>Copy Sync JSON</strong> and paste below).
+        Open <strong>facebook.com/marketplace/you/selling</strong>, click the <strong>SellEverything FB Sync &amp; Auto-Fill</strong> extension icon, and click <strong>Sync Links to SellEverything</strong> (or click <strong>Copy Sync JSON</strong> and paste below).
       </div>
       <div class="btn-row">
         <a class="btn-link-pill" href="https://www.facebook.com/marketplace/you/selling" target="_blank" rel="noopener">
@@ -4183,7 +4201,7 @@ function openSkuDeleteDialog(sku) {
   document.getElementById('sku-delete-body').innerHTML = `
     <p>Permanently delete <strong>${esc(item.title)}</strong> (<span class="mono">${esc(item.sku)}</span>)?</p>
     <p style="font-size:13px;color:var(--md-sys-color-on-surface-variant);">
-      This removes the SKU from ToneVault along with any active cart holds. Existing order receipts remain preserved.
+      This removes the SKU from SellEverything along with any active cart holds. Existing order receipts remain preserved.
     </p>
     ${remoteSection}
   `;
@@ -4739,7 +4757,7 @@ function renderSettings() {
     <div class="section-header">
       <div>
         <h2>Store, Shipping Origin &amp; Policy Settings</h2>
-        <div class="section-sub">Configure your default shipping origin ZIP, Etsy Calculated vs. Fixed shipping profile, processing/delivery windows, and return policy across ToneVault and live marketplaces.</div>
+        <div class="section-sub">Configure your default shipping origin ZIP, Etsy Calculated vs. Fixed shipping profile, processing/delivery windows, and return policy across SellEverything and live marketplaces.</div>
       </div>
     </div>
 
@@ -4750,7 +4768,7 @@ function renderSettings() {
           <div class="section-sub">
             Etsy's API can assign any Calculated Shipping Profile created in
             <a href="https://www.etsy.com/your/shops/me/tools/shipping-profiles" target="_blank" rel="noopener" class="listing-link">Etsy Shop Manager &rarr; Shipping Settings</a>
-            (ToneVault automatically sends item weight &amp; box dimensions on every listing).
+            (SellEverything automatically sends item weight &amp; box dimensions on every listing).
           </div>
         </div>
         <md-outlined-button id="btn-refresh-etsy-profiles">
@@ -4907,7 +4925,7 @@ function renderSettings() {
         </label>
       </div>
       <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-top:8px;">
-        <strong>Cloudflare Access note:</strong> Because your ToneVault URL is protected by Cloudflare Access, ensure a <strong>Bypass</strong> Access Application exists for the path <code>/api/webhooks/ebay/account-deletion</code> so eBay's verification challenge can reach this endpoint directly.
+        <strong>Cloudflare Access note:</strong> Because your SellEverything URL is protected by Cloudflare Access, ensure a <strong>Bypass</strong> Access Application exists for the path <code>/api/webhooks/ebay/account-deletion</code> so eBay's verification challenge can reach this endpoint directly.
       </div>
     </div>
 
@@ -4995,7 +5013,7 @@ function renderSettings() {
         <div>
           <h3 style="margin:0;">Chrome Extension API Tokens</h3>
           <p style="margin:4px 0 0;font-size:13px;color:var(--md-sys-color-on-surface-variant);">
-            Generate a personal API token (<code>tv_pat_...</code>) to connect the Facebook Marketplace Chrome extension directly to your isolated ToneVault account.
+            Generate a personal API token (<code>tv_pat_...</code>) to connect the Facebook Marketplace Chrome extension directly to your isolated SellEverything account.
           </p>
         </div>
       </div>
@@ -5206,7 +5224,7 @@ function renderSettings() {
         if (emailInput) emailInput.value = '';
         if (noteInput) noteInput.value = '';
         renderAdminInvitesContent();
-        showSnackbar(`Invited ${email} to ToneVault private beta.`);
+        showSnackbar(`Invited ${email} to the SellEverything private beta.`);
       } catch (err) {
         showSnackbar(err.message, true);
       }
@@ -5686,7 +5704,7 @@ async function openSecurityDialog() {
       const area = body.querySelector('#totp-enroll-area');
       const { data: enrollData, error: eErr } = await state.supabaseClient.auth.mfa.enroll({
         factorType: 'totp',
-        friendlyName: 'ToneVault Authenticator',
+        friendlyName: 'SellEverything Authenticator',
       });
       if (eErr) {
         showSnackbar(eErr.message, true);
@@ -5732,7 +5750,7 @@ async function openSecurityDialog() {
         if (typeof state.supabaseClient.auth.registerPasskey === 'function') {
           const { data: pkData, error: pErr } = await state.supabaseClient.auth.registerPasskey();
           if (pErr) throw pErr;
-          showSnackbar(`Passkey "${pkData?.friendly_name || 'Device Passkey'}" added to your ToneVault account!`);
+          showSnackbar(`Passkey "${pkData?.friendly_name || 'Device Passkey'}" added to your SellEverything account!`);
           await renderSecurityBody();
           return;
         }
@@ -5999,6 +6017,47 @@ window.addEventListener('hashchange', () => {
   const hashTab = (window.location.hash || '').replace(/^#/, '').trim();
   if (VALID_TABS.has(hashTab) && hashTab !== state.activeTab) {
     switchTab(hashTab, { updateHash: false });
+  }
+});
+
+// Power-user studio keyboard shortcuts: `/` focus inventory search, `n` add item, `1`–`7` switch tabs
+document.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const authScreen = document.getElementById('auth-screen');
+  if (authScreen && !authScreen.hidden) return;
+  if (document.querySelector('md-dialog[open]')) return;
+  const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+  const isTyping = path.some((el) => {
+    if (!el || !el.tagName) return false;
+    const tag = el.tagName.toUpperCase();
+    return (
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      tag === 'MD-OUTLINED-TEXT-FIELD' ||
+      tag === 'MD-FILLED-TEXT-FIELD' ||
+      el.isContentEditable
+    );
+  });
+  if (isTyping) return;
+
+  if (e.key === '/') {
+    e.preventDefault();
+    if (state.activeTab !== 'inventory') switchTab('inventory');
+    setTimeout(() => {
+      const inp = document.getElementById('inv-search-input');
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    }, 0);
+  } else if (e.key === 'n' || e.key === 'N') {
+    e.preventDefault();
+    openItemDialog(null);
+  } else if (e.key >= '1' && e.key <= '7') {
+    const order = ['marketplaces', 'inventory', 'orders', 'consistency', 'shipping', 'offers', 'settings'];
+    const target = order[Number(e.key) - 1];
+    if (target) switchTab(target);
   }
 });
 

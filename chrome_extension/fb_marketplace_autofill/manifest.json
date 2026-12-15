@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "ToneVault -> Facebook Marketplace Sync & Auto-Fill",
+  "name": "SellEverything -> Facebook Marketplace Sync & Auto-Fill",
   "version": "1.2.0",
-  "description": "Auto-fills Facebook Marketplace posts, syncs live listing links to ToneVault, and runs 1-click pending Delete & Mark-as-Sold actions on visit.",
+  "description": "Auto-fills Facebook Marketplace posts, syncs live listing links to SellEverything, and runs 1-click pending Delete & Mark-as-Sold actions on visit.",
   "background": {
     "service_worker": "background.js"
   },
@@ -24,7 +24,7 @@
     "http://localhost/*"
   ],
   "action": {
-    "default_title": "ToneVault FB Sync & Auto-Fill",
+    "default_title": "SellEverything FB Sync & Auto-Fill",
     "default_popup": "popup.html"
   },
   "content_scripts": [

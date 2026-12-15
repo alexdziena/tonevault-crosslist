@@ -1251,6 +1251,7 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
 _PUBLIC_GET_EXACT = {
     "/healthz",
     "/favicon.ico",
+    "/logo.svg",
     "/privacy",
     "/terms",
     "/api/auth/config",
@@ -1275,19 +1276,23 @@ def _render_legal_page(title: str, body_html: str) -> bytes:
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{html.escape(title)} — ToneVault Crosslist</title>
+  <title>{html.escape(title)} — SellEverything</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
   <style>
-    body {{ font-family: Inter, system-ui, -apple-system, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #1d2428; background: #f8fafb; }}
-    h1 {{ color: #0f766e; }}
-    a {{ color: #0f766e; }}
-    .card {{ background: #fff; border: 1px solid #d7e0e3; border-radius: 14px; padding: 28px; }}
+    body {{ font-family: Inter, system-ui, -apple-system, sans-serif; max-width: 760px; margin: 48px auto; padding: 0 20px; line-height: 1.65; color: #ededed; background: #121212; }}
+    h1 {{ color: #3ecf8e; font-size: 22px; letter-spacing: -0.02em; margin-top: 0; }}
+    a {{ color: #3ecf8e; text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
+    .card {{ background: #1c1c1c; border: 1px solid #292929; border-radius: 10px; padding: 28px 32px; box-shadow: inset 0 1px 0 rgba(255,255,255,0.035); }}
+    .eyebrow {{ font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: #8f8f8f; margin-bottom: 6px; }}
   </style>
 </head>
 <body>
   <div class="card">
+    <div class="eyebrow">SellEverything &bull; List everything. Everywhere. All at once.</div>
     <h1>{html.escape(title)}</h1>
     {body_html}
-    <p style="margin-top:24px"><a href="/">&larr; Back to ToneVault Crosslist</a></p>
+    <p style="margin-top:24px"><a href="/">&larr; Return to SellEverything</a></p>
   </div>
 </body>
 </html>"""
@@ -1414,7 +1419,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     "text/html; charset=utf-8",
                     _render_legal_page(
                         "Privacy Policy",
-                        "<p>ToneVault Crosslist is a private invite-only multi-marketplace inventory management tool.</p>"
+                        "<p>SellEverything is a private invite-only multi-marketplace inventory management studio.</p>"
                         "<p><strong>Data we store:</strong> Your authentication email/ID (via Supabase Auth), your private inventory listings, "
                         "shipping preferences, and encrypted marketplace API tokens solely to synchronize your own listings across marketplaces you connect.</p>"
                         "<p><strong>Data deletion:</strong> You may disconnect any marketplace or request full account deletion at any time by contacting the instance administrator.</p>",
@@ -1427,7 +1432,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     "text/html; charset=utf-8",
                     _render_legal_page(
                         "Terms of Service",
-                        "<p>ToneVault Crosslist is provided to invited beta users on an as-is basis for managing personal inventory across supported marketplaces.</p>"
+                        "<p>SellEverything is provided to invited beta users on an as-is basis for managing personal inventory across supported marketplaces.</p>"
                         "<p>You are responsible for compliance with the seller terms and policies of Reverb, eBay, Etsy, Depop, Facebook Marketplace, and any other channel you connect.</p>",
                     ),
                 )
@@ -1607,20 +1612,20 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 except MarketplaceAuthError as exc:
                     safe_msg = html.escape(str(exc))
                     html_fail = (
-                        "<html><body style='font-family:Roboto,sans-serif;padding:32px;background:#fff5f5;color:#1d1b20'>"
-                        "<h2>OAuth Verification Failed</h2>"
+                        "<html><body style='font-family:Inter,system-ui,sans-serif;padding:32px;background:#121212;color:#ededed'>"
+                        "<h2 style='color:#f87171'>OAuth Verification Failed</h2>"
                         f"<p>{safe_msg}</p>"
-                        "<p><a href='/'>Return to ToneVault Crosslist</a></p></body></html>"
+                        "<p><a href='/' style='color:#3ecf8e'>Return to SellEverything</a></p></body></html>"
                     )
                     return self._send_bytes(HTTPStatus.UNAUTHORIZED, "text/html; charset=utf-8", html_fail.encode("utf-8"))
                 safe_mp = html.escape(str(auth_res["marketplace_id"]))
                 safe_label = html.escape(str(auth_res["account_label"]))
                 html_ok = (
-                    "<html><body style='font-family:Roboto,sans-serif;padding:32px;background:#fdf7ff;color:#1d1b20'>"
-                    f"<h2>Authenticated {safe_mp}!</h2>"
-                    f"<p>Signed in as <strong>{safe_label}</strong>.</p>"
+                    "<html><body style='font-family:Inter,system-ui,sans-serif;padding:32px;background:#121212;color:#ededed'>"
+                    f"<h2 style='color:#3ecf8e'>Connected {safe_mp}!</h2>"
+                    f"<p>Signed in as <strong>{safe_label}</strong>. Portal open.</p>"
                     "<script>if(window.opener){window.opener.postMessage({type:'oauth_complete'},'*');window.close();}</script>"
-                    "<p><a href='/'>Return to ToneVault Crosslist</a></p></body></html>"
+                    "<p><a href='/' style='color:#3ecf8e'>Return to SellEverything</a></p></body></html>"
                 )
                 return self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_ok.encode("utf-8"))
 

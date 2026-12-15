@@ -278,7 +278,7 @@ def test_e2e_import_dedup_and_intense_double_confirm_delete(ui_page: Page) -> No
     page.locator("#intense-ack-checkbox").check()
     page.locator("#intense-phrase-input").fill("DELETE ALL INVENTORY")
     page.locator("#btn-intense-del-confirm").click()
-    expect(page.locator("#panel-inventory")).to_contain_text("Inventory is empty.")
+    expect(page.locator("#panel-inventory")).to_contain_text("Nothing in this universe yet.")
 
 
 @pytest.mark.allow_409_console
@@ -1390,11 +1390,23 @@ def test_e2e_supabase_passkey_beta_sdk_and_studio_theme(ui_page: Page, live_serv
     """Verify Supabase Studio dark theme + Passkeys Beta SDK (experimental.passkey, signInWithPasskey, registerPasskey, passkey.list/delete)."""
     page = ui_page
 
-    # 1. Supabase Studio Dark theme defaults + topbar breadcrumb navigation
+    # 1. SellEverything Studio dark theme defaults, Orbital Ring SVG logo, sidebar counts & shortcuts
     expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    assert "SellEverything" in page.title()
+    expect(page.locator(".crumb-strong")).to_have_text("SellEverything")
+    expect(page.locator(".top-app-bar .brand-orbital-svg ellipse")).to_have_count(3)
+    logo_resp = page.request.get(f"{live_server_url}/logo.svg")
+    assert logo_resp.status == 200
+    assert "image/svg+xml" in (logo_resp.headers.get("content-type") or "")
     body_bg = page.evaluate("() => getComputedStyle(document.body).backgroundColor")
     assert body_bg == "rgb(18, 18, 18)"
     expect(page.locator("#topbar-section-name")).to_have_text("Channels")
+    expect(page.locator("#nav-count-inventory")).to_be_visible()
+    # Pressing `/` switches to Inventory and focuses the search bar
+    page.keyboard.press("/")
+    expect(page.locator("#topbar-section-name")).to_have_text("Inventory")
+    expect(page.locator("#inv-search-input")).to_be_focused()
+    page.locator("#inv-search-input").blur()
     page.locator("button.rail-item[data-tab='inventory']").click()
     expect(page.locator("#topbar-section-name")).to_have_text("Inventory")
 

@@ -3,8 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ToneVault Crosslist — Multi-Channel Gear Studio</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23121212'/%3E%3Cpath d='M36 12L18 35h13l-3 17 18-23H33l3-17z' fill='%233ecf8e'/%3E%3C/svg%3E" />
+  <title>SellEverything — List Everything. Everywhere. All at Once.</title>
+  <meta name="description" content="SellEverything: One catalog. Every marketplace. Zero overselling across any timeline." />
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -33,15 +34,19 @@
   <div id="auth-screen" class="auth-screen" hidden>
     <div class="auth-card">
       <div class="auth-brand-row">
-        <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true">
-            <path d="M13.5 2.5L4.5 13.5h6.5l-1.5 8 9-11H12l1.5-8z" fill="currentColor" />
+        <div class="brand-mark brand-mark-lg" aria-hidden="true">
+          <svg class="brand-orbital-svg" viewBox="0 0 64 64" width="26" height="26" fill="none" aria-hidden="true">
+            <g stroke="currentColor" stroke-width="3.6" stroke-linecap="round">
+              <ellipse cx="32" cy="32" rx="22" ry="11" />
+              <ellipse cx="32" cy="32" rx="22" ry="11" transform="rotate(60 32 32)" opacity="0.92" />
+              <ellipse cx="32" cy="32" rx="22" ry="11" transform="rotate(120 32 32)" opacity="0.86" />
+            </g>
           </svg>
         </div>
         <div>
-          <div class="eyebrow">TONEVAULT &bull; PRIVATE BETA</div>
-          <h1 class="auth-title">Welcome back</h1>
-          <div class="auth-subtitle">Sign in to your ToneVault Crosslist studio</div>
+          <div class="eyebrow">SELLEVERYTHING &bull; PRIVATE BETA</div>
+          <h1 class="auth-title">Welcome to the Multiverse</h1>
+          <div class="auth-subtitle">List everything. Everywhere. All at once.</div>
         </div>
       </div>
 
@@ -106,9 +111,9 @@
       <div id="auth-blocked-view" hidden>
         <div class="auth-blocked-box">
           <span class="material-symbols-rounded" aria-hidden="true" style="font-size:32px;color:var(--md-sys-color-error);">lock</span>
-          <h2 style="margin:6px 0 4px;font-size:17px;">Invite-Only Private Beta</h2>
+          <h2 style="margin:6px 0 4px;font-size:17px;">This Universe Is Invite-Only</h2>
           <p id="auth-blocked-msg" style="margin:0;font-size:13px;color:var(--md-sys-color-on-surface-variant);">
-            Your email is not on the ToneVault invite allowlist yet. Ask the administrator to invite your email address.
+            Your email is not on the SellEverything invite allowlist yet. Ask the administrator to open a portal for your account.
           </p>
         </div>
         <md-outlined-button type="button" id="btn-auth-blocked-signout" style="width:100%;margin-top:12px;">
@@ -123,19 +128,23 @@
   </div>
 
   <div class="app-shell" id="app-shell">
-    <!-- Full-Width Supabase-Style Top Studio Bar -->
+    <!-- Full-Width Studio Top Bar -->
     <header class="top-app-bar">
       <div class="topbar-left">
-        <div class="brand-mark topbar-brand" title="ToneVault Crosslist" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
-            <path d="M13.5 2.5L4.5 13.5h6.5l-1.5 8 9-11H12l1.5-8z" fill="currentColor" />
+        <div class="brand-mark topbar-brand" title="SellEverything — List everything. Everywhere. All at once." aria-hidden="true">
+          <svg class="brand-orbital-svg" viewBox="0 0 64 64" width="20" height="20" fill="none" aria-hidden="true">
+            <g stroke="currentColor" stroke-width="4" stroke-linecap="round">
+              <ellipse cx="32" cy="32" rx="22" ry="11" />
+              <ellipse cx="32" cy="32" rx="22" ry="11" transform="rotate(60 32 32)" opacity="0.92" />
+              <ellipse cx="32" cy="32" rx="22" ry="11" transform="rotate(120 32 32)" opacity="0.86" />
+            </g>
           </svg>
         </div>
         <nav class="studio-breadcrumb" aria-label="Workspace breadcrumb">
-          <span class="crumb-strong">ToneVault</span>
+          <span class="crumb-strong">SellEverything</span>
           <span class="sb-pill-neutral">STUDIO</span>
           <span class="crumb-sep" aria-hidden="true">/</span>
-          <span class="crumb-muted">Crosslist</span>
+          <span class="crumb-muted">Multiverse</span>
           <span class="crumb-sep" aria-hidden="true">/</span>
           <span class="crumb-current" id="topbar-section-name">Channels</span>
           <span class="sb-pill-amber">PRODUCTION</span>
@@ -143,17 +152,17 @@
       </div>
 
       <div class="top-actions">
-        <div class="status-pill" id="quorum-pill">
+        <div class="status-pill" id="quorum-pill" title="Multi-Paxos distributed lock prevents double-selling across parallel channels">
           <span class="dot"></span>
           <span id="quorum-pill-text">Paxos 3/3 Quorum Active</span>
         </div>
-        <md-filled-tonal-button id="btn-run-poller">
+        <md-filled-tonal-button id="btn-run-poller" title="Poll connected marketplaces and sweep expired cart holds">
           <md-icon slot="icon">sync</md-icon>
           Poll &amp; Sweep
         </md-filled-tonal-button>
-        <md-filled-button id="btn-open-new-item">
+        <md-filled-button id="btn-open-new-item" title="Add a new item to your catalog (Shortcut: N)">
           <md-icon slot="icon">add</md-icon>
-          Add Gear
+          Add Item
         </md-filled-button>
         <div class="user-account-bar" id="user-account-bar" hidden>
           <span class="user-account-email" id="user-account-email"></span>
@@ -174,20 +183,23 @@
     </header>
 
     <div class="studio-body">
-      <!-- Supabase-Style Categorized Left Sidebar -->
+      <!-- Categorized Studio Left Sidebar -->
       <aside class="nav-rail" aria-label="Primary navigation">
         <div class="nav-group-label">Manage</div>
         <button class="rail-item active" data-tab="marketplaces" aria-current="page">
           <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">storefront</span></span>
           <span class="rail-label">Channels</span>
+          <span class="rail-count" id="nav-count-marketplaces" hidden></span>
         </button>
         <button class="rail-item" data-tab="inventory" aria-current="false">
           <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">inventory_2</span></span>
           <span class="rail-label">Inventory</span>
+          <span class="rail-count" id="nav-count-inventory" hidden></span>
         </button>
         <button class="rail-item" data-tab="orders" aria-current="false">
           <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">receipt_long</span></span>
           <span class="rail-label">Orders</span>
+          <span class="rail-count" id="nav-count-orders" hidden></span>
         </button>
 
         <div class="nav-group-divider"></div>
@@ -213,17 +225,17 @@
         </button>
 
         <div class="rail-spacer"></div>
-        <div class="nav-footer-meta">
+        <div class="nav-footer-meta" title="List everything. Everywhere. All at once.">
           <span class="nav-footer-dot"></span>
-          <span>SQLite WAL &bull; Multi-Paxos</span>
+          <span>All at once &bull; Multi-Paxos</span>
         </div>
       </aside>
 
       <!-- Main Content Area -->
       <div class="main-column">
         <div class="workspace-page-header">
-          <h1 class="app-title" id="page-title">Marketplaces &amp; Commission Transparency</h1>
-          <p class="page-subtitle" id="page-subtitle">Configure selling channels, inspect fee breakdowns, and manage live API credentials</p>
+          <h1 class="app-title" id="page-title">Marketplaces &mdash; Sell Everywhere</h1>
+          <p class="page-subtitle" id="page-subtitle">Connect every marketplace in the multiverse, inspect true fees, and sync live</p>
         </div>
 
         <!-- KPI Strip -->
@@ -261,7 +273,7 @@
 
   <!-- Add / Edit Item Dialog -->
   <md-dialog id="item-dialog" class="wide-dialog">
-    <div slot="headline" id="item-dialog-title">Add Musical Equipment</div>
+    <div slot="headline" id="item-dialog-title">Add Item to Inventory</div>
     <form slot="content" id="item-form" class="form-grid">
       <input type="hidden" id="edit-item-id" />
       <md-outlined-text-field label="Title" id="f-title" spellcheck="true" required class="span-2"></md-outlined-text-field>

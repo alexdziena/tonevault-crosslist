@@ -1978,7 +1978,10 @@ def test_ebay_publish_retries_transient_500_25001_and_recognizes_reverb_sku_as_l
         sync_res = sync_item_live_channels(real["id"], db_path=db_path)
     assert sync_res["synced_count"] == 1
     assert sync_res["synced"][0]["marketplace_id"] == "ebay"
-    assert len(sync_calls) == 1
+    assert sync_calls == [
+        "https://api.ebay.com/sell/inventory/v1/inventory_item/REV-105274144",
+        "https://api.ebay.com/sell/inventory/v1/offer?sku=REV-105274144",
+    ]
 
     # Non-transient HTTP 400 must fail immediately without retrying
     bad_calls = []
@@ -3244,3 +3247,188 @@ def test_intelligent_listing_spellcheck_ignores_brands_models_gear_and_persists_
     with user_scope("user-alice"):
         rem = remove_user_dictionary_word("bizzarogear", db_path=db_path)
         assert "bizzarogear" not in rem
+
+
+def test_ebay_save_and_propagate_updates_published_offer_and_trading_fallback(isolated_env) -> None:
+    """Verify Save & Propagate pushes updated description, price, qty, and category to live eBay Offers (and falls back to ReviseFixedPriceItem for Trading listings)."""
+    import io
+    import json as _json
+    import urllib.error
+    from unittest.mock import patch
+
+    from app import create_item_record
+    from live_sync import sync_item_live_channels
+    from marketplaces import toggle_marketplace, update_item_attributes
+
+    db_path, _ = isolated_env
+    toggle_marketplace("ebay", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    conn = get_connection(db_path)
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, account_label, verified_at
+        ) VALUES ('ebay', 'oauth', 'ebay-live-tok', 'eBaySeller', ?)
+        """,
+        (time.time(),),
+    )
+
+    it_offer = create_item_record(
+        {
+            "sku": "REV-105273411",
+            "title": "DigiTech RP-20 Valve 2000s - Bronze",
+            "description": "<p>Original stale description.</p>",
+            "brand": "DigiTech",
+            "model": "RP-20 Valve",
+            "category": "Effects Pedals",
+            "condition": "Good",
+            "base_price": 100.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    conn.execute(
+        """
+        UPDATE item_marketplace_listings
+        SET external_listing_id = '900169117436', status = 'active', listing_url = 'https://www.ebay.com/itm/900169117436'
+        WHERE item_id = ? AND marketplace_id = 'ebay'
+        """,
+        (it_offer["id"],),
+    )
+
+    it_trading = create_item_record(
+        {
+            "sku": "REV-TRADING-01",
+            "title": "Boss DD-3 Digital Delay",
+            "description": "<p>Old trading description.</p>",
+            "brand": "Boss",
+            "model": "DD-3",
+            "category": "Effects Pedals",
+            "condition": "Very Good",
+            "base_price": 95.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    conn.execute(
+        """
+        UPDATE item_marketplace_listings
+        SET external_listing_id = '335700001122', status = 'active', listing_url = 'https://www.ebay.com/itm/335700001122'
+        WHERE item_id = ? AND marketplace_id = 'ebay'
+        """,
+        (it_trading["id"],),
+    )
+    conn.commit()
+
+    # Edit both items via update_item_attributes (same path as Save & Propagate)
+    update_item_attributes(
+        it_offer["id"],
+        {
+            "title": "DigiTech RP-20 Valve 2000s - Updated Title",
+            "description": "<p>In good condition: comes with AC adapter.</p>",
+            "base_price": 115.0,
+        },
+        source="app",
+        db_path=db_path,
+    )
+    update_item_attributes(
+        it_trading["id"],
+        {
+            "title": "Boss DD-3 Digital Delay MIJ",
+            "description": "<p>Updated Trading API description &amp; specs.</p>",
+            "base_price": 110.0,
+        },
+        source="app",
+        db_path=db_path,
+    )
+
+    recorded_calls = []
+
+    def fake_ebay_http(req, timeout=15.0, **kwargs):
+        method = req.get_method()
+        url = req.full_url
+        body_text = req.data.decode("utf-8") if req.data else ""
+        recorded_calls.append((method, url, body_text))
+
+        if method == "PUT" and "/sell/inventory/v1/inventory_item/" in url:
+            return MockHttpResponse(204, "")
+        if method == "GET" and "/sell/inventory/v1/offer?sku=REV-105273411" in url:
+            return MockHttpResponse(
+                200,
+                {
+                    "offers": [
+                        {
+                            "offerId": "OFF-998877",
+                            "sku": "REV-105273411",
+                            "marketplaceId": "EBAY_US",
+                            "format": "FIXED_PRICE",
+                            "status": "PUBLISHED",
+                            "listing": {"listingId": "900169117436", "listingStatus": "ACTIVE"},
+                            "categoryId": "99999",
+                            "listingDescription": "<p>Original stale description.</p>",
+                            "availableQuantity": 1,
+                            "merchantLocationKey": "tonevault-us-11218",
+                            "pricingSummary": {"price": {"value": "100.00", "currency": "USD"}},
+                            "listingPolicies": {
+                                "fulfillmentPolicyId": "fp-1",
+                                "paymentPolicyId": "pp-1",
+                                "returnPolicyId": "rp-1",
+                            },
+                        }
+                    ]
+                },
+            )
+        if method == "PUT" and url.endswith("/sell/inventory/v1/offer/OFF-998877"):
+            payload = _json.loads(body_text)
+            # Simulate eBay rejecting category change on first PUT; accept fallback with existing categoryId
+            if payload.get("categoryId") != "99999":
+                raise urllib.error.HTTPError(
+                    url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b'{"errors":[{"errorId":25002,"message":"Category cannot be changed on active listing."}]}'),
+                )
+            return MockHttpResponse(204, "")
+        if method == "GET" and "/sell/inventory/v1/offer?sku=REV-TRADING-01" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b'{"errors":[{"errorId":25713}]}'))
+        if method == "POST" and url.endswith("/ws/api.dll"):
+            return MockHttpResponse(
+                200,
+                "<ReviseFixedPriceItemResponse xmlns='urn:ebay:apis:eBLBaseComponents'><Ack>Success</Ack><ItemID>335700001122</ItemID></ReviseFixedPriceItemResponse>",
+            )
+        raise AssertionError(f"Unexpected eBay HTTP call: {method} {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_ebay_http):
+        res_offer = sync_item_live_channels(it_offer["id"], marketplace_id="ebay", db_path=db_path)
+        assert res_offer["synced_count"] == 1
+        assert res_offer["error_count"] == 0
+
+        res_trading = sync_item_live_channels(it_trading["id"], marketplace_id="ebay", db_path=db_path)
+        assert res_trading["synced_count"] == 1
+        assert res_trading["error_count"] == 0
+
+    # Verify Offer PUT updated listingDescription & price, stripped read-only keys, preserved listingPolicies, and retried category fallback
+    offer_puts = [
+        _json.loads(body)
+        for m, u, body in recorded_calls
+        if m == "PUT" and u.endswith("/sell/inventory/v1/offer/OFF-998877")
+    ]
+    assert len(offer_puts) == 2
+    final_offer_put = offer_puts[-1]
+    assert final_offer_put["listingDescription"] == "<p>In good condition: comes with AC adapter.</p>"
+    assert final_offer_put["pricingSummary"]["price"]["value"] == "115.00"
+    assert final_offer_put["availableQuantity"] == 1
+    assert final_offer_put["listingPolicies"]["fulfillmentPolicyId"] == "fp-1"
+    assert final_offer_put["merchantLocationKey"] == "tonevault-us-11218"
+    assert final_offer_put["categoryId"] == "99999"
+    for ro_key in ("offerId", "sku", "marketplaceId", "format", "status", "listing"):
+        assert ro_key not in final_offer_put
+
+    # Verify Trading API ReviseFixedPriceItem fallback sent updated Title, Description, StartPrice, Quantity
+    trading_posts = [body for m, u, body in recorded_calls if m == "POST" and u.endswith("/ws/api.dll")]
+    assert len(trading_posts) == 1
+    assert "<ItemID>335700001122</ItemID>" in trading_posts[0]
+    assert "<Title>Boss DD-3 Digital Delay MIJ</Title>" in trading_posts[0]
+    assert "<StartPrice>110.00</StartPrice>" in trading_posts[0]
+    assert "Updated Trading API description" in trading_posts[0]
+

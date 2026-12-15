@@ -2716,17 +2716,102 @@ def push_live_attributes_to_marketplace(
         base = "https://api.sandbox.ebay.com" if use_sandbox else "https://api.ebay.com"
         sku_q = urllib.parse.quote(item["sku"])
         image_urls = _ensure_item_image_urls(item, db_path=db_path)
+        ebay_headers = {
+            "Authorization": f"Bearer {cred['access_token']}",
+            "Content-Type": "application/json",
+            "Content-Language": "en-US",
+            "Accept": "application/json",
+        }
         ebay_body = _build_ebay_inventory_item_body(item, avail_qty, matched_cat, image_urls)
         status_code, _ = _ebay_inventory_put(
             f"{base}/sell/inventory/v1/inventory_item/{sku_q}",
-            headers={
-                "Authorization": f"Bearer {cred['access_token']}",
-                "Content-Type": "application/json",
-                "Content-Language": "en-US",
-                "Accept": "application/json",
-            },
+            headers=ebay_headers,
             body=json.dumps(ebay_body).encode("utf-8"),
         )
+
+        # In eBay's Sell Inventory API, live listingDescription, price, categoryId, and
+        # availableQuantity live on the Offer object (which overrides inventory_item.product.description).
+        # Updating only inventory_item leaves live eBay descriptions & prices stale until updateOffer runs.
+        offers_list: List[Dict[str, Any]] = []
+        try:
+            _, offers_raw = _http_request(
+                f"{base}/sell/inventory/v1/offer?sku={sku_q}",
+                headers=ebay_headers,
+            )
+            offers_list = (json.loads(offers_raw) if offers_raw.strip() else {}).get("offers") or []
+        except Exception as exc:
+            if "404" not in str(exc) and "25713" not in str(exc):
+                raise
+
+        updated_offers = 0
+        read_only_offer_keys = {"offerId", "sku", "marketplaceId", "format", "status", "listing"}
+        new_description = str(item.get("description") or item["title"])
+        for off in offers_list:
+            offer_id = str(off.get("offerId") or "").strip()
+            if not offer_id:
+                continue
+            existing_cat_id = str(off.get("categoryId") or "").strip()
+            offer_update: Dict[str, Any] = {
+                k: v for k, v in off.items() if k not in read_only_offer_keys and v is not None
+            }
+            offer_update["availableQuantity"] = avail_qty
+            offer_update["listingDescription"] = new_description
+            offer_update["categoryId"] = str(matched_cat["category_id"]) or existing_cat_id
+            existing_pricing = dict(off.get("pricingSummary") or {})
+            existing_pricing["price"] = {"value": f"{price:.2f}", "currency": "USD"}
+            offer_update["pricingSummary"] = existing_pricing
+            offer_url = f"{base}/sell/inventory/v1/offer/{urllib.parse.quote(offer_id)}"
+            try:
+                status_code, _ = _ebay_inventory_put(
+                    offer_url,
+                    headers=ebay_headers,
+                    body=json.dumps(offer_update).encode("utf-8"),
+                )
+            except Exception:
+                # eBay can reject changing categoryId on an active listing with watchers/offers;
+                # retry keeping the existing categoryId so description/price/quantity still propagate.
+                if existing_cat_id and offer_update.get("categoryId") != existing_cat_id:
+                    offer_update["categoryId"] = existing_cat_id
+                    status_code, _ = _ebay_inventory_put(
+                        offer_url,
+                        headers=ebay_headers,
+                        body=json.dumps(offer_update).encode("utf-8"),
+                    )
+                else:
+                    raise
+            updated_offers += 1
+
+        # Fallback for listings published via Trading API AddFixedPriceItem (no Sell Inventory Offer)
+        if updated_offers == 0 and str(ext_id).isdigit():
+            xml_body = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<ReviseFixedPriceItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">'
+                "<Item>"
+                f"<ItemID>{xml_escape(str(ext_id))}</ItemID>"
+                f"<Title>{xml_escape(str(item['title'])[:80])}</Title>"
+                f"<Description>{xml_escape(new_description)}</Description>"
+                f"<StartPrice>{price:.2f}</StartPrice>"
+                f"<Quantity>{avail_qty}</Quantity>"
+                "</Item>"
+                "</ReviseFixedPriceItemRequest>"
+            ).encode("utf-8")
+            status_code, xml_resp = _http_request(
+                f"{base}/ws/api.dll",
+                method="POST",
+                headers={
+                    "X-EBAY-API-CALL-NAME": "ReviseFixedPriceItem",
+                    "X-EBAY-API-SITEID": "0",
+                    "X-EBAY-API-COMPATIBILITY-LEVEL": "1271",
+                    "X-EBAY-API-IAF-TOKEN": cred["access_token"],
+                    "Content-Type": "text/xml",
+                },
+                body=xml_body,
+            )
+            if "<Ack>Failure</Ack>" in (xml_resp or ""):
+                err_msgs = re.findall(r"<LongMessage>(.*?)</LongMessage>", xml_resp or "", flags=re.DOTALL)
+                raise MarketplaceAuthError(
+                    "eBay ReviseFixedPriceItem failed: " + ("; ".join(err_msgs) or xml_resp[:240])
+                )
     else:
         return {"pushed": False, "marketplace_id": marketplace_id, "reason": "unsupported"}
 

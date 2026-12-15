@@ -53,11 +53,12 @@ def test_e2e_channels_store_api_links_fee_disclosure_and_theme(ui_page: Page) ->
     _enable_channel_via_ui(page, "ebay")
     expect(page.locator("#kpi-strip")).to_contain_text("2 / 11")
 
-    # Toggle Material 3 Light/Dark theme
-    page.locator("#btn-theme-toggle").click()
+    # Toggle Supabase Studio Dark (default) / Light theme
     expect(page.locator("html")).to_have_attribute("data-theme", "dark")
     page.locator("#btn-theme-toggle").click()
     expect(page.locator("html")).to_have_attribute("data-theme", "light")
+    page.locator("#btn-theme-toggle").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
 
 
 def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> None:
@@ -781,13 +782,14 @@ def test_e2e_inventory_ux_channel_filtering_search_banner_and_error_formatting(u
     )
     assert "Error 25002" in err_bracket and "BrandMPN missing" in err_bracket
 
-    # 5. Theme toggle persists across reload via localStorage
-    page.locator("#btn-theme-toggle").click()
-    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
-    page.reload(wait_until="networkidle")
+    # 5. Theme toggle persists across reload via localStorage (Supabase Dark default -> Light -> Dark)
     expect(page.locator("html")).to_have_attribute("data-theme", "dark")
     page.locator("#btn-theme-toggle").click()
     expect(page.locator("html")).to_have_attribute("data-theme", "light")
+    page.reload(wait_until="networkidle")
+    expect(page.locator("html")).to_have_attribute("data-theme", "light")
+    page.locator("#btn-theme-toggle").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
 
 
 def test_e2e_chrome_extension_fb_scanner_and_bulk_sync_modal(ui_page: Page, isolated_env) -> None:
@@ -1382,4 +1384,133 @@ def test_e2e_oauth_callback_hash_and_code_preserved_on_load(ui_page: Page, live_
     page.goto(f"{live_server_url}/", wait_until="networkidle")
     expect(page.locator("#page-title")).to_be_visible()
     assert page.evaluate("() => window.location.hash") == "#marketplaces"
+
+
+def test_e2e_supabase_passkey_beta_sdk_and_studio_theme(ui_page: Page, live_server_url: str) -> None:
+    """Verify Supabase Studio dark theme + Passkeys Beta SDK (experimental.passkey, signInWithPasskey, registerPasskey, passkey.list/delete)."""
+    page = ui_page
+
+    # 1. Supabase Studio Dark theme defaults + topbar breadcrumb navigation
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    body_bg = page.evaluate("() => getComputedStyle(document.body).backgroundColor")
+    assert body_bg == "rgb(18, 18, 18)"
+    expect(page.locator("#topbar-section-name")).to_have_text("Channels")
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#topbar-section-name")).to_have_text("Inventory")
+
+    # 2. Verify Passkeys Beta SDK opt-in + signInWithPasskey + Security modal registerPasskey/list/delete
+    def _mock_auth_cfg(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body='{"enabled":true,"provider":"supabase","supabase_url":"https://mock.supabase.co","supabase_anon_key":"sb_publishable_test","social_providers":["google"],"passkeys_enabled":true}',
+        )
+
+    def _mock_supabase_passkey_esm(route):
+        route.fulfill(
+            status=200,
+            content_type="application/javascript",
+            body="""
+export function createClient(url, key, opts) {
+  window.__sbCreateOpts = opts;
+  window.__sbPasskeys = [];
+  window.__sbCalls = [];
+  return {
+    auth: {
+      onAuthStateChange() { return { data: { subscription: { unsubscribe() {} } } }; },
+      async getSession() { return { data: { session: null }, error: null }; },
+      async signInWithPasskey() {
+        window.__sbCalls.push('signInWithPasskey');
+        return { data: { session: { access_token: 'mock-pk-jwt' } }, error: null };
+      },
+      async registerPasskey() {
+        window.__sbCalls.push('registerPasskey');
+        const pk = { id: 'pk-uuid-1', friendly_name: 'iCloud Keychain', created_at: '2026-12-15T00:00:00Z' };
+        window.__sbPasskeys.push(pk);
+        return { data: pk, error: null };
+      },
+      passkey: {
+        async list() {
+          window.__sbCalls.push('passkey.list');
+          return { data: [...window.__sbPasskeys], error: null };
+        },
+        async update({ passkeyId, friendlyName }) {
+          window.__sbCalls.push('passkey.update');
+          const row = window.__sbPasskeys.find((p) => p.id === passkeyId);
+          if (row) row.friendly_name = friendlyName;
+          return { data: row, error: null };
+        },
+        async delete({ passkeyId }) {
+          window.__sbCalls.push('passkey.delete');
+          window.__sbPasskeys = window.__sbPasskeys.filter((p) => p.id !== passkeyId);
+          return { data: null, error: null };
+        },
+      },
+      mfa: {
+        async getAuthenticatorAssuranceLevel() { return { data: { currentLevel: 'aal1', nextLevel: 'aal1' }, error: null }; },
+        async listFactors() { return { data: { totp: [], webauthn: [] }, error: null }; },
+        async enroll() {
+          window.__sbCalls.push('mfa.enroll_SHOULD_NOT_BE_CALLED');
+          return { data: null, error: { message: 'MFA enroll is disabled for WebAuthn' } };
+        },
+      },
+    },
+  };
+}
+""",
+        )
+
+    def _mock_session_cookie(route):
+        route.fulfill(status=200, content_type="application/json", body='{"ok":true}')
+
+    def _mock_state_with_user(route):
+        resp = route.fetch()
+        import json as _json
+        payload = _json.loads(resp.text())
+        payload["auth"] = {"enabled": True, "provider": "supabase"}
+        payload["current_user"] = {"id": "u-test", "email": "alex@tonevault.test", "role": "admin"}
+        route.fulfill(status=200, content_type="application/json", body=_json.dumps(payload))
+
+    page.route("**/api/auth/config", _mock_auth_cfg)
+    page.route("https://esm.sh/@supabase/supabase-js@2", _mock_supabase_passkey_esm)
+    page.route("**/api/auth/session-cookie", _mock_session_cookie)
+    page.route("**/api/state", _mock_state_with_user)
+    try:
+        page.goto(f"{live_server_url}/", wait_until="networkidle")
+        expect(page.locator("#auth-screen")).to_be_visible()
+
+        # Verify createClient opted into experimental.passkey
+        assert page.evaluate("() => Boolean(window.__sbCreateOpts?.auth?.experimental?.passkey)") is True
+
+        # Sign in via Passkey button -> calls signInWithPasskey() and unlocks studio
+        page.locator("#btn-auth-passkey").click()
+        expect(page.locator("#auth-screen")).to_be_hidden()
+        expect(page.locator("#user-account-bar")).to_be_visible()
+
+        # Open Security modal -> register Passkey -> verify it appears and NEVER calls mfa.enroll
+        page.locator("#btn-open-security").click()
+        dlg = page.locator("#security-dialog")
+        expect(dlg).to_be_visible()
+        expect(dlg).to_contain_text("No passkeys registered yet.")
+
+        page.locator("#btn-enroll-passkey").click()
+        expect(dlg).to_contain_text("iCloud Keychain")
+        expect(page.locator("#snackbar")).to_contain_text('Passkey "iCloud Keychain" added')
+
+        # Delete the registered passkey via auth.passkey.delete()
+        page.locator(".btn-delete-passkey[data-pkid='pk-uuid-1']").click()
+        expect(dlg).to_contain_text("No passkeys registered yet.")
+
+        calls = page.evaluate("() => window.__sbCalls")
+        assert "signInWithPasskey" in calls
+        assert "registerPasskey" in calls
+        assert "passkey.list" in calls
+        assert "passkey.delete" in calls
+        assert "mfa.enroll_SHOULD_NOT_BE_CALLED" not in calls
+    finally:
+        page.unroute("**/api/auth/config", _mock_auth_cfg)
+        page.unroute("https://esm.sh/@supabase/supabase-js@2", _mock_supabase_passkey_esm)
+        page.unroute("**/api/auth/session-cookie", _mock_session_cookie)
+        page.unroute("**/api/state", _mock_state_with_user)
+
 

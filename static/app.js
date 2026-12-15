@@ -98,6 +98,26 @@ const TAB_TITLES = {
   settings: 'Store, Shipping & Policy Settings',
 };
 
+const TAB_BREADCRUMBS = {
+  marketplaces: 'Channels',
+  inventory: 'Inventory',
+  consistency: 'Paxos & Carts',
+  shipping: 'Shipping',
+  orders: 'Orders',
+  offers: 'Offers',
+  settings: 'Settings',
+};
+
+const TAB_SUBTITLES = {
+  marketplaces: 'Configure selling channels, inspect fee breakdowns, and manage live API credentials',
+  inventory: 'Organize SKUs into folders, publish cross-channel listings, and sync pricing rules',
+  consistency: 'Monitor Multi-Paxos quorum fencing tokens and 60-minute anti-oversell cart leases',
+  shipping: 'Compare carrier rates across Pirate Ship, Shippo, EasyPost, and marketplace labels',
+  orders: 'Review completed sales and generate thermal labels, care inserts, and email receipts',
+  offers: 'Optimize 7-day expected gross sales with Reverb price drops and eBay direct buyer offers',
+  settings: 'Manage origin ZIP, shipping profiles, beta access invites, and extension API tokens',
+};
+
 const VALID_TABS = new Set(Object.keys(TAB_TITLES));
 const ACTIVE_TAB_STORAGE_KEY = 'tonevault.activeTab';
 const THEME_STORAGE_KEY = 'tonevault.theme';
@@ -119,7 +139,7 @@ function getInitialTheme() {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === 'dark' || saved === 'light') return saved;
   } catch (_) {}
-  return 'light';
+  return 'dark';
 }
 
 function getInitialTab() {
@@ -339,6 +359,10 @@ function switchTab(tab, { updateHash = true } = {}) {
     panel.classList.toggle('active', panel.id === `panel-${target}`);
   });
   document.getElementById('page-title').textContent = TAB_TITLES[target] || 'Dashboard';
+  const subEl = document.getElementById('page-subtitle');
+  if (subEl) subEl.textContent = TAB_SUBTITLES[target] || '';
+  const crumbEl = document.getElementById('topbar-section-name');
+  if (crumbEl) crumbEl.textContent = TAB_BREADCRUMBS[target] || target;
   renderAll();
 }
 
@@ -738,16 +762,16 @@ function renderInventory() {
 
   const buildItemsHtml = (items) => {
     if (allItems.length === 0) {
-      return `<div class="m3-card"><strong>Inventory is empty.</strong> Click <strong>Add Gear</strong> or <strong>Import from Marketplace</strong> to add items.</div>`;
+      return `<div class="m3-card"><div><strong>Inventory is empty.</strong> Click <strong>Add Gear</strong> or <strong>Import from Marketplace</strong> to add items.</div></div>`;
     }
     if (items.length === 0) {
       if ((state.inventorySearch || '').trim()) {
-        return `<div class="m3-card"><strong>No matching SKUs</strong> for &ldquo;${esc(state.inventorySearch)}&rdquo;${activeFolderObj ? ` in <strong>${esc(activeFolderObj.name)}</strong>` : ''}. Clear the search box or switch folders to view all ${allItems.length} item${allItems.length === 1 ? '' : 's'}.</div>`;
+        return `<div class="m3-card"><div><strong>No matching SKUs</strong> for &ldquo;${esc(state.inventorySearch)}&rdquo;${activeFolderObj ? ` in <strong>${esc(activeFolderObj.name)}</strong>` : ''}. Clear the search box or switch folders to view all ${allItems.length} item${allItems.length === 1 ? '' : 's'}.</div></div>`;
       }
       if (activeFolderObj) {
-        return `<div class="m3-card"><strong>${esc(activeFolderObj.name)}</strong> has no items yet. Click <strong>Add Gear</strong> to create an item directly in this folder, or move items here using any item&rsquo;s folder menu or <strong>Move to Folder</strong> above.</div>`;
+        return `<div class="m3-card"><div><strong>${esc(activeFolderObj.name)}</strong> has no items yet. Click <strong>Add Gear</strong> to create an item directly in this folder, or move items here using any item&rsquo;s folder menu or <strong>Move to Folder</strong> above.</div></div>`;
       }
-      return `<div class="m3-card"><strong>No unfiled items.</strong> All ${allItems.length} item${allItems.length === 1 ? '' : 's'} are organized into folders.</div>`;
+      return `<div class="m3-card"><div><strong>No unfiled items.</strong> All ${allItems.length} item${allItems.length === 1 ? '' : 's'} are organized into folders.</div></div>`;
     }
     return items
       .map((item) => {
@@ -1247,8 +1271,8 @@ function renderInventory() {
 
     ${bannerHtml}
 
-    ${enabledCount === 0 ? `<div class="m3-card" style="margin-bottom:14px;border-color:var(--md-sys-color-warning);">
-      <strong>No marketplaces enabled yet.</strong> Visit the <strong>Channels</strong> tab to review full fees and toggle on Reverb, Sweetwater, eBay, Etsy, or others.
+    ${enabledCount === 0 ? `<div class="m3-card" style="margin-bottom:14px;border-color:rgba(245, 158, 11, 0.45);background:var(--md-sys-color-warning-container);color:var(--md-sys-color-on-warning-container);">
+      <div><strong>No marketplaces enabled yet.</strong> Visit the <strong>Channels</strong> tab to review full fees and toggle on Reverb, Sweetwater, eBay, Etsy, or others.</div>
     </div>` : ''}
 
     <div id="inv-items-container">${buildItemsHtml(items)}</div>
@@ -5181,7 +5205,23 @@ async function openSecurityDialog() {
       return;
     }
     const totpList = (factors?.totp || []).filter((f) => f.status === 'verified');
-    const passkeys = (factors?.webauthn || []).filter((f) => f.status === 'verified');
+
+    let passkeys = [];
+    let passkeyListNote = '';
+    if (typeof state.supabaseClient.auth.passkey?.list === 'function') {
+      try {
+        const { data: pkData, error: pkErr } = await state.supabaseClient.auth.passkey.list();
+        if (pkErr) {
+          passkeyListNote = pkErr.message || 'Could not load passkeys.';
+        } else if (Array.isArray(pkData)) {
+          passkeys = pkData;
+        } else if (Array.isArray(pkData?.passkeys)) {
+          passkeys = pkData.passkeys;
+        }
+      } catch (e) {
+        passkeyListNote = e?.message || 'Could not load passkeys.';
+      }
+    }
 
     body.innerHTML = `
       <div style="display:flex;flex-direction:column;gap:16px;">
@@ -5191,11 +5231,11 @@ async function openSecurityDialog() {
             Protect your account with Google Authenticator, 1Password, or Apple Passwords.
           </p>
           ${totpList.length ? totpList.map((f) => `
-            <div class="row-between" style="padding:8px 10px;border:1px solid var(--md-sys-color-outline-variant);border-radius:10px;margin-bottom:8px;">
+            <div class="row-between" style="padding:8px 10px;border:1px solid var(--md-sys-color-outline-variant);border-radius:6px;margin-bottom:8px;">
               <div><strong>${esc(f.friendly_name || 'Authenticator App')}</strong> <span class="status-badge active">Active</span></div>
               <button type="button" class="user-action-btn btn-unenroll-factor" data-fid="${esc(f.id)}">Remove 2FA</button>
             </div>
-          `).join('') : '<div style="font-size:12px;margin-bottom:8px;">No authenticator app enrolled yet.</div>'}
+          `).join('') : '<div style="font-size:12px;margin-bottom:8px;color:var(--md-sys-color-on-surface-variant);">No authenticator app enrolled yet.</div>'}
           <md-filled-tonal-button id="btn-enroll-totp" type="button">
             <md-icon slot="icon">qr_code_2</md-icon>
             Set Up Authenticator App (2FA)
@@ -5206,18 +5246,26 @@ async function openSecurityDialog() {
         <div class="m3-card" style="padding:14px;">
           <h4 style="margin:0 0 6px;">Passkeys (Face ID / Touch ID / Security Key)</h4>
           <p style="margin:0 0 10px;font-size:12px;color:var(--md-sys-color-on-surface-variant);">
-            Sign in passwordlessly using your device's built-in biometric passkey.
+            Sign in passwordlessly using your device's built-in biometric passkey or hardware security key.
           </p>
-          ${passkeys.length ? passkeys.map((f) => `
-            <div class="row-between" style="padding:8px 10px;border:1px solid var(--md-sys-color-outline-variant);border-radius:10px;margin-bottom:8px;">
-              <div><strong>${esc(f.friendly_name || 'Device Passkey')}</strong> <span class="status-badge active">Active</span></div>
-              <button type="button" class="user-action-btn btn-unenroll-factor" data-fid="${esc(f.id)}">Remove</button>
+          ${passkeyListNote ? `<div class="auth-alert" style="margin-bottom:10px;">${esc(passkeyListNote)}</div>` : ''}
+          ${passkeys.length ? passkeys.map((pk) => `
+            <div class="row-between" style="padding:8px 10px;border:1px solid var(--md-sys-color-outline-variant);border-radius:6px;margin-bottom:8px;">
+              <div>
+                <strong>${esc(pk.friendly_name || 'Device Passkey')}</strong>
+                <span class="status-badge active" style="margin-left:6px;">Active</span>
+                ${pk.last_used_at ? `<div style="font-size:11px;color:var(--md-sys-color-on-surface-variant);margin-top:2px;">Last used ${esc(new Date(pk.last_used_at).toLocaleDateString())}</div>` : ''}
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="user-action-btn btn-rename-passkey" data-pkid="${esc(pk.id)}" data-pkname="${esc(pk.friendly_name || 'Device Passkey')}">Rename</button>
+                <button type="button" class="user-action-btn btn-delete-passkey" data-pkid="${esc(pk.id)}">Remove</button>
+              </div>
             </div>
-          `).join('') : '<div style="font-size:12px;margin-bottom:8px;">No passkeys enrolled yet.</div>'}
-          <md-outlined-button id="btn-enroll-passkey" type="button">
+          `).join('') : '<div style="font-size:12px;margin-bottom:8px;color:var(--md-sys-color-on-surface-variant);">No passkeys registered yet.</div>'}
+          <md-filled-button id="btn-enroll-passkey" type="button">
             <md-icon slot="icon">passkey</md-icon>
             Add Passkey on This Device
-          </md-outlined-button>
+          </md-filled-button>
         </div>
       </div>
     `;
@@ -5229,6 +5277,37 @@ async function openSecurityDialog() {
           showSnackbar(uErr.message, true);
         } else {
           showSnackbar('Removed security factor.');
+          await renderSecurityBody();
+        }
+      });
+    });
+
+    body.querySelectorAll('.btn-rename-passkey').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const nextName = window.prompt('Enter a new name for this passkey:', btn.dataset.pkname || '');
+        if (!nextName || !nextName.trim()) return;
+        const { error: rErr } = await state.supabaseClient.auth.passkey.update({
+          passkeyId: btn.dataset.pkid,
+          friendlyName: nextName.trim().slice(0, 120),
+        });
+        if (rErr) {
+          showSnackbar(rErr.message, true);
+        } else {
+          showSnackbar('Passkey renamed.');
+          await renderSecurityBody();
+        }
+      });
+    });
+
+    body.querySelectorAll('.btn-delete-passkey').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const { error: dErr } = await state.supabaseClient.auth.passkey.delete({
+          passkeyId: btn.dataset.pkid,
+        });
+        if (dErr) {
+          showSnackbar(dErr.message, true);
+        } else {
+          showSnackbar('Passkey removed.');
           await renderSecurityBody();
         }
       });
@@ -5281,27 +5360,25 @@ async function openSecurityDialog() {
 
     body.querySelector('#btn-enroll-passkey')?.addEventListener('click', async () => {
       try {
-        if (typeof state.supabaseClient.auth.webauthn?.register === 'function') {
-          const { error: pErr } = await state.supabaseClient.auth.webauthn.register({
-            friendlyName: `${navigator.platform || 'Device'} Passkey`,
-          });
+        if (typeof state.supabaseClient.auth.registerPasskey === 'function') {
+          const { data: pkData, error: pErr } = await state.supabaseClient.auth.registerPasskey();
           if (pErr) throw pErr;
-          showSnackbar('Passkey added to your ToneVault account!');
+          showSnackbar(`Passkey "${pkData?.friendly_name || 'Device Passkey'}" added to your ToneVault account!`);
           await renderSecurityBody();
           return;
         }
-        const { error: mErr } = await state.supabaseClient.auth.mfa.enroll({
-          factorType: 'webauthn',
-          friendlyName: `${navigator.platform || 'Device'} Passkey`,
-        });
-        if (mErr) throw mErr;
-        showSnackbar('Passkey enrolled!');
-        await renderSecurityBody();
+        throw new Error('This browser session loaded an older Supabase JS SDK without registerPasskey(). Hard-refresh the page and try again.');
       } catch (err) {
-        showSnackbar(
-          `Passkey enrollment requires enabling WebAuthn/Passkeys in Supabase Dashboard → Authentication → Settings (${err.message}).`,
-          true
-        );
+        const msg = err?.message || String(err);
+        if (err?.name === 'NotAllowedError') {
+          showSnackbar('Passkey prompt was cancelled or timed out.', true);
+        } else if (msg.includes('passkey_disabled')) {
+          showSnackbar('Passkeys are disabled in Supabase Dashboard → Authentication → Passkeys.', true);
+        } else if (msg.includes('webauthn_credential_exists')) {
+          showSnackbar('This authenticator is already registered as a passkey on your account.', true);
+        } else {
+          showSnackbar(`Could not register passkey: ${msg}`, true);
+        }
       }
     });
   };
@@ -5377,21 +5454,19 @@ function wireAuthUiHandlers() {
     if (!state.supabaseClient) return;
     setAuthAlert('');
     try {
-      if (typeof state.supabaseClient.auth.signInWithWebAuthn === 'function') {
-        const { data, error } = await state.supabaseClient.auth.signInWithWebAuthn();
+      if (typeof state.supabaseClient.auth.signInWithPasskey === 'function') {
+        const { data, error } = await state.supabaseClient.auth.signInWithPasskey();
         if (error) throw error;
         if (data?.session) await activateSupabaseSession(data.session);
         return;
       }
-      if (typeof state.supabaseClient.auth.webauthn?.authenticate === 'function') {
-        const { data, error } = await state.supabaseClient.auth.webauthn.authenticate();
-        if (error) throw error;
-        if (data?.session) await activateSupabaseSession(data.session);
-        return;
-      }
-      throw new Error('Passkeys are not enabled on this Supabase project yet. Sign in with Google, Facebook, or Email first, then add a Passkey under Security.');
+      throw new Error('Passkeys require a newer Supabase JS SDK. Hard-refresh the page and try again.');
     } catch (err) {
-      setAuthAlert(err.message || 'Passkey sign-in failed.');
+      if (err?.name === 'NotAllowedError') {
+        setAuthAlert('Passkey prompt was cancelled or timed out.');
+      } else {
+        setAuthAlert(err.message || 'Passkey sign-in failed.');
+      }
     }
   });
 
@@ -5488,7 +5563,12 @@ async function bootstrapAuthAndApp() {
   try {
     const { createClient } = await import('https://esm.sh/@supabase/supabase-js@2');
     state.supabaseClient = createClient(state.authConfig.supabase_url, state.authConfig.supabase_anon_key, {
-      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: true,
+        experimental: { passkey: true },
+      },
     });
 
     state.supabaseClient.auth.onAuthStateChange((event, session) => {

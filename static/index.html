@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ToneVault Crosslist — Multi-Channel Musical Gear Console</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230f5c5c'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-size='36'%3E%E2%99%AA%3C/text%3E%3C/svg%3E" />
+  <title>ToneVault Crosslist — Multi-Channel Gear Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23121212'/%3E%3Cpath d='M36 12L18 35h13l-3 17 18-23H33l3-17z' fill='%233ecf8e'/%3E%3C/svg%3E" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -34,11 +34,14 @@
     <div class="auth-card">
       <div class="auth-brand-row">
         <div class="brand-mark" aria-hidden="true">
-          <span class="material-symbols-rounded" aria-hidden="true">music_note</span>
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true">
+            <path d="M13.5 2.5L4.5 13.5h6.5l-1.5 8 9-11H12l1.5-8z" fill="currentColor" />
+          </svg>
         </div>
         <div>
-          <div class="eyebrow">TONEVAULT &bull; PRIVATE MULTI-USER BETA</div>
-          <h1 class="auth-title">Sign in to ToneVault</h1>
+          <div class="eyebrow">TONEVAULT &bull; PRIVATE BETA</div>
+          <h1 class="auth-title">Welcome back</h1>
+          <div class="auth-subtitle">Sign in to your ToneVault Crosslist studio</div>
         </div>
       </div>
 
@@ -61,16 +64,16 @@
           </button>
         </div>
 
-        <div class="auth-divider"><span>or continue with email</span></div>
+        <div class="auth-divider"><span>or</span></div>
 
         <form id="auth-email-form" class="auth-form">
           <label class="auth-field">
-            <span>Email address</span>
+            <span>Email</span>
             <input type="email" id="auth-email-input" class="inline-input" autocomplete="username webauthn" placeholder="you@example.com" required />
           </label>
           <label class="auth-field" id="auth-password-wrap">
             <span>Password</span>
-            <input type="password" id="auth-password-input" class="inline-input" autocomplete="current-password" placeholder="Enter your password" minlength="8" />
+            <input type="password" id="auth-password-input" class="inline-input" autocomplete="current-password" placeholder="&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;" minlength="8" />
           </label>
           <div class="auth-form-actions">
             <md-filled-button type="submit" id="btn-auth-submit" style="width:100%;">
@@ -103,7 +106,7 @@
       <div id="auth-blocked-view" hidden>
         <div class="auth-blocked-box">
           <span class="material-symbols-rounded" aria-hidden="true" style="font-size:32px;color:var(--md-sys-color-error);">lock</span>
-          <h2 style="margin:6px 0 4px;font-size:18px;">Invite-Only Private Beta</h2>
+          <h2 style="margin:6px 0 4px;font-size:17px;">Invite-Only Private Beta</h2>
           <p id="auth-blocked-msg" style="margin:0;font-size:13px;color:var(--md-sys-color-on-surface-variant);">
             Your email is not on the ToneVault invite allowlist yet. Ask the administrator to invite your email address.
           </p>
@@ -120,99 +123,126 @@
   </div>
 
   <div class="app-shell" id="app-shell">
-    <!-- Navigation Rail -->
-    <aside class="nav-rail" aria-label="Primary navigation">
-      <div class="brand-mark" title="ToneVault Crosslist" aria-hidden="true">
-        <span class="material-symbols-rounded" aria-hidden="true">music_note</span>
+    <!-- Full-Width Supabase-Style Top Studio Bar -->
+    <header class="top-app-bar">
+      <div class="topbar-left">
+        <div class="brand-mark topbar-brand" title="ToneVault Crosslist" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+            <path d="M13.5 2.5L4.5 13.5h6.5l-1.5 8 9-11H12l1.5-8z" fill="currentColor" />
+          </svg>
+        </div>
+        <nav class="studio-breadcrumb" aria-label="Workspace breadcrumb">
+          <span class="crumb-strong">ToneVault</span>
+          <span class="sb-pill-neutral">STUDIO</span>
+          <span class="crumb-sep" aria-hidden="true">/</span>
+          <span class="crumb-muted">Crosslist</span>
+          <span class="crumb-sep" aria-hidden="true">/</span>
+          <span class="crumb-current" id="topbar-section-name">Channels</span>
+          <span class="sb-pill-amber">PRODUCTION</span>
+        </nav>
       </div>
 
-      <button class="rail-item active" data-tab="marketplaces" aria-current="page">
-        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">storefront</span></span>
-        <span class="rail-label">Channels</span>
-      </button>
-      <button class="rail-item" data-tab="inventory" aria-current="false">
-        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">inventory_2</span></span>
-        <span class="rail-label">Inventory</span>
-      </button>
-      <button class="rail-item" data-tab="consistency" aria-current="false">
-        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">sync_lock</span></span>
-        <span class="rail-label">Paxos &amp; Carts</span>
-      </button>
-      <button class="rail-item" data-tab="shipping" aria-current="false">
-        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">local_shipping</span></span>
-        <span class="rail-label">Shipping</span>
-      </button>
-      <button class="rail-item" data-tab="orders" aria-current="false">
-        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">receipt_long</span></span>
-        <span class="rail-label">Orders</span>
-      </button>
-      <button class="rail-item" data-tab="offers" aria-current="false">
-        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">local_offer</span></span>
-        <span class="rail-label">Offers</span>
-      </button>
-      <button class="rail-item" data-tab="settings" aria-current="false">
-        <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">settings</span></span>
-        <span class="rail-label">Settings</span>
-      </button>
-
-      <div class="rail-spacer"></div>
-
-      <md-icon-button id="btn-theme-toggle" title="Toggle Light / Dark Theme" aria-label="Toggle Light / Dark Theme">
-        <md-icon id="theme-icon">dark_mode</md-icon>
-      </md-icon-button>
-    </aside>
-
-    <!-- Main Content Area -->
-    <div class="main-column">
-      <header class="top-app-bar">
-        <div>
-          <div class="eyebrow">TONEVAULT &bull; MULTI-CHANNEL GEAR STUDIO</div>
-          <h1 class="md-typescale-headline-small app-title" id="page-title">Marketplaces &amp; Commission Transparency</h1>
+      <div class="top-actions">
+        <div class="status-pill" id="quorum-pill">
+          <span class="dot"></span>
+          <span id="quorum-pill-text">Paxos 3/3 Quorum Active</span>
         </div>
-        <div class="top-actions">
-          <div class="status-pill" id="quorum-pill">
-            <span class="dot"></span>
-            <span id="quorum-pill-text">Paxos 3/3 Quorum Active</span>
-          </div>
-          <div class="user-account-bar" id="user-account-bar" hidden>
-            <span class="user-account-email" id="user-account-email"></span>
-            <span class="user-role-pill" id="user-role-pill" hidden>Admin</span>
-            <button type="button" class="user-action-btn" id="btn-open-security" title="2FA &amp; Passkey Security">
-              <span class="material-symbols-rounded" aria-hidden="true">verified_user</span>
-              Security
-            </button>
-            <button type="button" class="user-action-btn" id="btn-sign-out" title="Sign Out">
-              <span class="material-symbols-rounded" aria-hidden="true">logout</span>
-              Sign Out
-            </button>
-          </div>
-          <md-filled-tonal-button id="btn-run-poller">
-            <md-icon slot="icon">sync</md-icon>
-            Poll &amp; Sweep Now
-          </md-filled-tonal-button>
-          <md-filled-button id="btn-open-new-item">
-            <md-icon slot="icon">add</md-icon>
-            Add Gear
-          </md-filled-button>
+        <md-filled-tonal-button id="btn-run-poller">
+          <md-icon slot="icon">sync</md-icon>
+          Poll &amp; Sweep
+        </md-filled-tonal-button>
+        <md-filled-button id="btn-open-new-item">
+          <md-icon slot="icon">add</md-icon>
+          Add Gear
+        </md-filled-button>
+        <div class="user-account-bar" id="user-account-bar" hidden>
+          <span class="user-account-email" id="user-account-email"></span>
+          <span class="user-role-pill" id="user-role-pill" hidden>Admin</span>
+          <button type="button" class="user-action-btn" id="btn-open-security" title="2FA &amp; Passkey Security">
+            <span class="material-symbols-rounded" aria-hidden="true">verified_user</span>
+            Security
+          </button>
+          <button type="button" class="user-action-btn" id="btn-sign-out" title="Sign Out">
+            <span class="material-symbols-rounded" aria-hidden="true">logout</span>
+            Sign Out
+          </button>
         </div>
-      </header>
+        <md-icon-button id="btn-theme-toggle" class="topbar-theme-btn" title="Toggle Light / Dark Theme" aria-label="Toggle Light / Dark Theme">
+          <md-icon id="theme-icon">light_mode</md-icon>
+        </md-icon-button>
+      </div>
+    </header>
 
-      <!-- KPI Strip -->
-      <section class="kpi-strip" id="kpi-strip"></section>
+    <div class="studio-body">
+      <!-- Supabase-Style Categorized Left Sidebar -->
+      <aside class="nav-rail" aria-label="Primary navigation">
+        <div class="nav-group-label">Manage</div>
+        <button class="rail-item active" data-tab="marketplaces" aria-current="page">
+          <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">storefront</span></span>
+          <span class="rail-label">Channels</span>
+        </button>
+        <button class="rail-item" data-tab="inventory" aria-current="false">
+          <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">inventory_2</span></span>
+          <span class="rail-label">Inventory</span>
+        </button>
+        <button class="rail-item" data-tab="orders" aria-current="false">
+          <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">receipt_long</span></span>
+          <span class="rail-label">Orders</span>
+        </button>
 
-      <!-- Proactive Gross-Sales Offer / Price-Drop Prompt Banner -->
-      <div id="offer-prompt-banner" class="offer-prompt-banner"></div>
+        <div class="nav-group-divider"></div>
+        <div class="nav-group-label">Automation</div>
+        <button class="rail-item" data-tab="consistency" aria-current="false">
+          <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">sync_lock</span></span>
+          <span class="rail-label">Paxos &amp; Carts</span>
+        </button>
+        <button class="rail-item" data-tab="shipping" aria-current="false">
+          <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">local_shipping</span></span>
+          <span class="rail-label">Shipping</span>
+        </button>
+        <button class="rail-item" data-tab="offers" aria-current="false">
+          <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">local_offer</span></span>
+          <span class="rail-label">Offers</span>
+        </button>
 
-      <!-- Tab Panels -->
-      <main class="workspace">
-        <section class="tab-panel active" id="panel-marketplaces"></section>
-        <section class="tab-panel" id="panel-inventory"></section>
-        <section class="tab-panel" id="panel-consistency"></section>
-        <section class="tab-panel" id="panel-shipping"></section>
-        <section class="tab-panel" id="panel-orders"></section>
-        <section class="tab-panel" id="panel-offers"></section>
-        <section class="tab-panel" id="panel-settings"></section>
-      </main>
+        <div class="nav-group-divider"></div>
+        <div class="nav-group-label">Configuration</div>
+        <button class="rail-item" data-tab="settings" aria-current="false">
+          <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">settings</span></span>
+          <span class="rail-label">Settings</span>
+        </button>
+
+        <div class="rail-spacer"></div>
+        <div class="nav-footer-meta">
+          <span class="nav-footer-dot"></span>
+          <span>SQLite WAL &bull; Multi-Paxos</span>
+        </div>
+      </aside>
+
+      <!-- Main Content Area -->
+      <div class="main-column">
+        <div class="workspace-page-header">
+          <h1 class="app-title" id="page-title">Marketplaces &amp; Commission Transparency</h1>
+          <p class="page-subtitle" id="page-subtitle">Configure selling channels, inspect fee breakdowns, and manage live API credentials</p>
+        </div>
+
+        <!-- KPI Strip -->
+        <section class="kpi-strip" id="kpi-strip"></section>
+
+        <!-- Proactive Gross-Sales Offer / Price-Drop Prompt Banner -->
+        <div id="offer-prompt-banner" class="offer-prompt-banner"></div>
+
+        <!-- Tab Panels -->
+        <main class="workspace">
+          <section class="tab-panel active" id="panel-marketplaces"></section>
+          <section class="tab-panel" id="panel-inventory"></section>
+          <section class="tab-panel" id="panel-consistency"></section>
+          <section class="tab-panel" id="panel-shipping"></section>
+          <section class="tab-panel" id="panel-orders"></section>
+          <section class="tab-panel" id="panel-offers"></section>
+          <section class="tab-panel" id="panel-settings"></section>
+        </main>
+      </div>
     </div>
   </div>
 

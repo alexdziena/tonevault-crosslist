@@ -5,7 +5,7 @@
 - **Runtime**: Python 3.9 stdlib HTTP server (`python3 app.py`, default `http://127.0.0.1:8765`), SQLite WAL (`gear_crosslist.db`).
 - **Test Environment**: `.venv/bin/pytest -v` (`pytest`, `playwright`, `pytest-playwright`, `requests`, Chrome channel).
   - Automated setup: `.agents/environment.json` provisions `.venv`, installs `requirements.txt`, and ensures Google Chrome is available for Playwright E2E tests.
-  - Latest verified test baseline: **73 passed** (`45` unit, `15` REST API integration, `13` Playwright E2E) in `tests/`.
+  - Latest verified test baseline: **74 passed** (`45` unit, `15` REST API integration, `14` Playwright E2E) in `tests/`.
 
 ## Architecture & Module Map
 - `auth.py`: Multi-user tenant context (`DEFAULT_USER_ID = "default-owner"`, `get_active_user_id()`, `@contextmanager user_scope(user_id)`), Supabase Auth JWT verification (`verify_supabase_jwt` supporting ES256/RS256 via strict-TLS cached JWKS + HS256 via `SUPABASE_JWT_SECRET`), Fernet at-rest credential encryption (`encrypt_secret`/`decrypt_secret` via `TONEVAULT_ENCRYPTION_KEY` with `enc:v1:` prefix & legacy plaintext fallback), invite-only beta allowlist (`seed_admin_invites`, `ensure_invited_user`, `claim_legacy_default_owner_data`, `list_invited_emails`, `add_invited_email`, `remove_invited_email`, `list_registered_users`, `update_registered_user`), per-user revocable Chrome Extension API tokens (`tv_pat_...` SHA-256 hashed in `user_api_tokens`), and `authenticate_request()` (Bearer JWT, `tv_pat_` API token, `tv_access_token` HttpOnly cookie, or legacy `REQUIRE_CF_ACCESS_EMAIL` when `SUPABASE_URL` is unset).
@@ -30,4 +30,5 @@
 - **Secrets Protection**: `gear_crosslist.db*` stores live seller OAuth/API tokens and MUST stay ignored via `.gitignore`.
 - **Conversation Privacy**: Never add agent conversations or `*transcript*.txt` files to public/shared resources (public GitHub repo, shared Drive/folder, etc.) without explicit user request and an "Are you sure?" confirmation; `*transcript*.txt` is ignored via `.gitignore`.
 - **Sandbox vs Live Network**: Integration/E2E tests bind localhost ports and run Chrome; unit tests run fully inside the sandbox. Live server `app.py` requires outbound HTTPS access to reach `api.reverb.com`, `api.ebay.com`, and `openapi.etsy.com`.
+- **Supabase OAuth Callback Preservation**: Initial tab hydration (`switchTab` & `hashchange` listener in `static/app.js`) must check `hasOAuthCallbackInUrl()` so `#access_token=...` / `?code=...` / `#error=...` callbacks are never overwritten before `@supabase/supabase-js` parses them, and `onAuthStateChange` must handle `SIGNED_IN`/`INITIAL_SESSION` asynchronously (via `setTimeout(..., 0)` + `_activatingToken` dedup) before scrubbing tokens from the URL bar.
 - **Current Live State Note**: Live Reverb account (`alexs-boutique-2155`) was authenticated by the user; keep live Reverb listings untouched during automated verification.

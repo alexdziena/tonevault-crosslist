@@ -1328,5 +1328,58 @@ def test_e2e_settings_invite_only_beta_admin_and_api_tokens(ui_page: Page) -> No
     expect(page.locator("#api-tokens-list")).not_to_contain_text("Studio MacBook")
 
 
+def test_e2e_oauth_callback_hash_and_code_preserved_on_load(ui_page: Page, live_server_url: str) -> None:
+    """Regression test: initial tab hydration must never clobber Supabase OAuth #access_token or ?code callbacks."""
+    page = ui_page
 
+    # 1. Implicit OAuth callback hash (#access_token=...) must remain intact for Supabase JS detectSessionInUrl
+    implicit_hash = "#access_token=fake-tok&refresh_token=fake-ref&token_type=bearer"
+    page.goto(f"{live_server_url}/{implicit_hash}", wait_until="networkidle")
+    expect(page.locator("#page-title")).to_be_visible()
+    assert page.evaluate("() => window.location.hash") == implicit_hash
+
+    # 2. PKCE OAuth callback query (?code=...) must remain intact and not be overwritten with a tab hash
+    page.goto(f"{live_server_url}/?code=fake-pkce-code", wait_until="networkidle")
+    expect(page.locator("#page-title")).to_be_visible()
+    assert page.evaluate("() => window.location.search") == "?code=fake-pkce-code"
+    assert page.evaluate("() => window.location.hash") == ""
+
+    # 3. OAuth error callback hash is preserved and surfaced on the auth screen when Supabase Auth is enabled
+    def _mock_auth_cfg(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body='{"enabled":true,"provider":"supabase","supabase_url":"https://mock.supabase.co","supabase_anon_key":"sb_publishable_test","social_providers":["google"],"passkeys_enabled":false}',
+        )
+
+    def _mock_supabase_esm(route):
+        route.fulfill(
+            status=200,
+            content_type="application/javascript",
+            body=(
+                "export function createClient() {"
+                "  return { auth: {"
+                "    onAuthStateChange() { return { data: { subscription: { unsubscribe() {} } } }; },"
+                "    async getSession() { return { data: { session: null }, error: null }; },"
+                "  } };"
+                "}"
+            ),
+        )
+
+    page.route("**/api/auth/config", _mock_auth_cfg)
+    page.route("https://esm.sh/@supabase/supabase-js@2", _mock_supabase_esm)
+    try:
+        err_hash = "#error=access_denied&error_description=User+cancelled+login"
+        page.goto(f"{live_server_url}/{err_hash}", wait_until="networkidle")
+        expect(page.locator("#auth-screen")).to_be_visible()
+        expect(page.locator("#auth-alert")).to_contain_text("Sign-in error: User cancelled login")
+        assert page.evaluate("() => window.location.hash") == err_hash
+    finally:
+        page.unroute("**/api/auth/config", _mock_auth_cfg)
+        page.unroute("https://esm.sh/@supabase/supabase-js@2", _mock_supabase_esm)
+
+    # 4. Normal navigation without OAuth params still updates the URL hash to the active tab
+    page.goto(f"{live_server_url}/", wait_until="networkidle")
+    expect(page.locator("#page-title")).to_be_visible()
+    assert page.evaluate("() => window.location.hash") == "#marketplaces"
 

@@ -77,6 +77,7 @@ const state = {
   authConfig: { enabled: false, provider: 'local' },
   supabaseClient: null,
   accessToken: '',
+  _activatingToken: '',
   authMode: 'signin',
   mfaFactorId: null,
   adminInvites: [],
@@ -5086,6 +5087,7 @@ async function handleSignOut() {
     }
   } catch (_) {}
   state.accessToken = '';
+  state._activatingToken = '';
   state.data = null;
   state.adminLoaded = false;
   state.apiTokensLoaded = false;
@@ -5095,12 +5097,39 @@ async function handleSignOut() {
   }
 }
 
+function hasOAuthCallbackInUrl() {
+  const h = window.location.hash || '';
+  const q = window.location.search || '';
+  return (
+    /[#&](?:access_token|refresh_token|provider_token|error|error_description)=/.test(h) ||
+    /[?&](?:code|error|error_description)=/.test(q)
+  );
+}
+
+function extractOAuthErrorFromUrl() {
+  try {
+    const qParams = new URLSearchParams(window.location.search || '');
+    const hParams = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+    const desc = qParams.get('error_description') || hParams.get('error_description') || '';
+    const err = qParams.get('error') || hParams.get('error') || '';
+    if (desc) return desc.replace(/\+/g, ' ');
+    if (err) return err.replace(/\+/g, ' ');
+  } catch (_) {}
+  return '';
+}
+
 async function activateSupabaseSession(session) {
   if (!session?.access_token) {
     state.accessToken = '';
+    state._activatingToken = '';
     showAuthScreen('main');
     return;
   }
+  if (state._activatingToken === session.access_token) {
+    return;
+  }
+  state._activatingToken = session.access_token;
+
   // Enforce TOTP 2FA challenge if user has verified MFA factor at AAL2
   try {
     const { data: aalData } = await state.supabaseClient.auth.mfa.getAuthenticatorAssuranceLevel();
@@ -5109,6 +5138,7 @@ async function activateSupabaseSession(session) {
       const totpFactor = (factors?.totp || []).find((f) => f.status === 'verified');
       if (totpFactor) {
         state.mfaFactorId = totpFactor.id;
+        state._activatingToken = '';
         showAuthScreen('mfa');
         return;
       }
@@ -5120,7 +5150,12 @@ async function activateSupabaseSession(session) {
   try {
     await refreshState();
     hideAuthScreen();
+    // Clean OAuth callback tokens/codes out of the address bar and restore active tab hash
+    if (hasOAuthCallbackInUrl() || !window.location.hash) {
+      history.replaceState(null, '', `/#${state.activeTab}`);
+    }
   } catch (err) {
+    state._activatingToken = '';
     if (err.status === 403 && err.code === 'invite_only') {
       showAuthScreen('blocked', err.message);
     } else if (err.status === 401) {
@@ -5427,6 +5462,7 @@ function wireAuthUiHandlers() {
 
 async function bootstrapAuthAndApp() {
   wireAuthUiHandlers();
+  const oauthErr = extractOAuthErrorFromUrl();
   try {
     const cfgResp = await fetch('/api/auth/config', { credentials: 'same-origin' });
     state.authConfig = (await cfgResp.json().catch(() => ({}))) || { enabled: false };
@@ -5455,19 +5491,39 @@ async function bootstrapAuthAndApp() {
       auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
     });
 
-    state.supabaseClient.auth.onAuthStateChange(async (event, session) => {
-      if (event === 'TOKEN_REFRESHED' && session?.access_token) {
+    state.supabaseClient.auth.onAuthStateChange((event, session) => {
+      if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session?.access_token) {
+        setTimeout(() => {
+          activateSupabaseSession(session);
+        }, 0);
+      } else if (event === 'TOKEN_REFRESHED' && session?.access_token) {
         state.accessToken = session.access_token;
-        await syncServerSessionCookie(session.access_token);
+        syncServerSessionCookie(session.access_token);
       } else if (event === 'SIGNED_OUT') {
         state.accessToken = '';
+        state._activatingToken = '';
         showAuthScreen('main');
       }
     });
 
-    const { data } = await state.supabaseClient.auth.getSession();
+    const urlParams = new URLSearchParams(window.location.search || '');
+    const pkceCode = urlParams.get('code');
+    let { data, error: sessionErr } = await state.supabaseClient.auth.getSession();
+    if (!data?.session && pkceCode) {
+      const exch = await state.supabaseClient.auth.exchangeCodeForSession(pkceCode);
+      if (exch?.error) {
+        showAuthScreen('main', exch.error.message);
+        return;
+      }
+      data = exch?.data || data;
+    }
+
     if (data?.session) {
       await activateSupabaseSession(data.session);
+    } else if (oauthErr) {
+      showAuthScreen('main', `Sign-in error: ${oauthErr}`);
+    } else if (sessionErr) {
+      showAuthScreen('main', `Sign-in error: ${sessionErr.message}`);
     } else {
       showAuthScreen('main');
     }
@@ -5490,6 +5546,7 @@ setInterval(() => {
 }, 1000);
 
 window.addEventListener('hashchange', () => {
+  if (hasOAuthCallbackInUrl()) return;
   const hashTab = (window.location.hash || '').replace(/^#/, '').trim();
   if (VALID_TABS.has(hashTab) && hashTab !== state.activeTab) {
     switchTab(hashTab, { updateHash: false });
@@ -5497,5 +5554,5 @@ window.addEventListener('hashchange', () => {
 });
 
 applyTheme(getInitialTheme(), false);
-switchTab(getInitialTab(), { updateHash: true });
+switchTab(getInitialTab(), { updateHash: !hasOAuthCallbackInUrl() });
 bootstrapAuthAndApp();

@@ -3432,3 +3432,73 @@ def test_ebay_save_and_propagate_updates_published_offer_and_trading_fallback(is
     assert "<StartPrice>110.00</StartPrice>" in trading_posts[0]
     assert "Updated Trading API description" in trading_posts[0]
 
+
+def test_init_db_repairs_broken_items_legacy_foreign_keys_non_destructively(tmp_path) -> None:
+    """Regression test: init_db() must automatically repair SQLite 3.26+ 'REFERENCES items_legacy' child FKs without losing any rows."""
+    import sqlite3
+
+    from app import create_item_record
+    from db import close_connections, get_connection, init_db
+    from marketplaces import update_item_attributes
+
+    broken_db = tmp_path / "broken_legacy_fk.db"
+    init_db(broken_db)
+    it = create_item_record(
+        {
+            "sku": "FK-REPAIR-1",
+            "title": "Ibanez TS9 Tube Screamer",
+            "brand": "Ibanez",
+            "model": "TS9",
+            "category": "Effects Pedals",
+            "base_price": 85.0,
+            "total_quantity": 1,
+        },
+        db_path=broken_db,
+    )
+    close_connections()
+
+    # Reproduce the exact SQLite 3.26+ corruption (renaming items -> items_legacy without legacy_alter_table=ON)
+    raw = sqlite3.connect(str(broken_db))
+    items_sql = raw.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='items'").fetchone()[0]
+    raw.execute("PRAGMA foreign_keys=OFF;")
+    raw.execute("PRAGMA legacy_alter_table=OFF;")
+    raw.execute("ALTER TABLE items RENAME TO items_legacy;")
+    raw.execute(items_sql)
+    raw.execute("INSERT INTO items SELECT * FROM items_legacy;")
+    raw.execute("DROP TABLE items_legacy;")
+    raw.commit()
+
+    # Confirm the corruption exists and causes 'no such table: main.items_legacy'
+    bad_tables = raw.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND sql LIKE '%items_legacy%'"
+    ).fetchall()
+    assert len(bad_tables) >= 1
+    raw.execute("PRAGMA foreign_keys=ON;")
+    with pytest.raises(sqlite3.OperationalError, match="no such table: main.items_legacy"):
+        raw.execute(
+            "INSERT INTO cart_reservations (id, user_id, item_id, marketplace_id, buyer_session, quantity, status, fencing_token, created_at, expires_at) VALUES ('res-test', 'default-owner', ?, 'reverb', 'b', 1, 'active', 1, 0, 10)",
+            (it["id"],),
+        )
+    raw.close()
+
+    # Running init_db() must self-heal every broken table non-destructively
+    init_db(broken_db)
+    conn = get_connection(broken_db)
+    remaining_bad = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND sql LIKE '%_legacy%'"
+    ).fetchall()
+    assert remaining_bad == []
+    assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
+
+    # Verify original item & listings are preserved and FK-checked writes/updates succeed cleanly
+    row = conn.execute("SELECT sku, title FROM items WHERE id = ?", (it["id"],)).fetchone()
+    assert row is not None and row["sku"] == "FK-REPAIR-1"
+    conn.execute(
+        "INSERT INTO cart_reservations (id, user_id, item_id, marketplace_id, buyer_session, quantity, status, fencing_token, created_at, expires_at) VALUES ('res-test-after', 'default-owner', ?, 'reverb', 'b', 1, 'active', 1, 0, 10)",
+        (it["id"],),
+    )
+    updated = update_item_attributes(it["id"], {"title": "Ibanez TS9 Repaired"}, source="app", db_path=broken_db)
+    assert updated["title"] == "Ibanez TS9 Repaired"
+    close_connections()
+
+

@@ -381,6 +381,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             conn.execute("ALTER TABLE app_settings ADD COLUMN ebay_verification_token TEXT NOT NULL DEFAULT '';")
         if "folders_initialized" not in settings_cols:
             conn.execute("ALTER TABLE app_settings ADD COLUMN folders_initialized INTEGER NOT NULL DEFAULT 0;")
+        conn.execute("PRAGMA legacy_alter_table=ON;")
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.executescript(
             """
@@ -425,11 +426,13 @@ def init_db(db_path: Optional[Path] = None) -> None:
             DROP TABLE app_settings_legacy;
             """
         )
+        conn.execute("PRAGMA legacy_alter_table=OFF;")
         conn.execute("PRAGMA foreign_keys=ON;")
 
     # 2. Migrate legacy inventory_folders (global UNIQUE(name) -> UNIQUE(user_id, name))
     folder_cols = _table_cols("inventory_folders")
     if "user_id" not in folder_cols:
+        conn.execute("PRAGMA legacy_alter_table=ON;")
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.executescript(
             """
@@ -450,6 +453,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             DROP TABLE inventory_folders_legacy;
             """
         )
+        conn.execute("PRAGMA legacy_alter_table=OFF;")
         conn.execute("PRAGMA foreign_keys=ON;")
 
     # 3. Migrate legacy items (global UNIQUE(sku) -> UNIQUE(user_id, sku) + user_id/is_demo/image_urls_json/folder_id)
@@ -461,6 +465,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
     if "folder_id" not in item_cols:
         conn.execute("ALTER TABLE items ADD COLUMN folder_id TEXT;")
     if "user_id" not in item_cols:
+        conn.execute("PRAGMA legacy_alter_table=ON;")
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.executescript(
             """
@@ -514,6 +519,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             DROP TABLE items_legacy;
             """
         )
+        conn.execute("PRAGMA legacy_alter_table=OFF;")
         conn.execute("PRAGMA foreign_keys=ON;")
 
     # 4. Migrate legacy marketplace_credentials (PK marketplace_id -> PK (user_id, marketplace_id))
@@ -521,6 +527,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
     if "token_expires_at" not in cred_cols:
         conn.execute("ALTER TABLE marketplace_credentials ADD COLUMN token_expires_at REAL;")
     if "user_id" not in cred_cols:
+        conn.execute("PRAGMA legacy_alter_table=ON;")
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.executescript(
             """
@@ -554,11 +561,13 @@ def init_db(db_path: Optional[Path] = None) -> None:
             DROP TABLE marketplace_credentials_legacy;
             """
         )
+        conn.execute("PRAGMA legacy_alter_table=OFF;")
         conn.execute("PRAGMA foreign_keys=ON;")
 
     # 5. Migrate legacy external_orders_processed (UNIQUE(mp, ext) -> UNIQUE(user_id, mp, ext))
     ext_ord_cols = _table_cols("external_orders_processed")
     if "user_id" not in ext_ord_cols:
+        conn.execute("PRAGMA legacy_alter_table=ON;")
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.executescript(
             """
@@ -587,6 +596,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
             DROP TABLE external_orders_processed_legacy;
             """
         )
+        conn.execute("PRAGMA legacy_alter_table=OFF;")
         conn.execute("PRAGMA foreign_keys=ON;")
 
     # 6. Add user_id column to remaining tenant tables
@@ -680,6 +690,7 @@ def init_db(db_path: Optional[Path] = None) -> None:
     # Migrate legacy orders table (where item_id was NOT NULL without ON DELETE SET NULL)
     ord_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
     if "item_title_snapshot" not in ord_cols:
+        conn.execute("PRAGMA legacy_alter_table=ON;")
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.executescript(
             """
@@ -739,7 +750,55 @@ def init_db(db_path: Optional[Path] = None) -> None:
             DROP TABLE orders_legacy;
             """
         )
+        conn.execute("PRAGMA legacy_alter_table=OFF;")
         conn.execute("PRAGMA foreign_keys=ON;")
+
+    # Self-healing repair: SQLite 3.26+ rewrites child FOREIGN KEY clauses to "*_legacy" when
+    # a parent table is renamed without PRAGMA legacy_alter_table=ON. Repair any affected tables
+    # non-destructively in-place so existing migrated databases never hit "no such table: main.items_legacy".
+    _legacy_fk_re = re.compile(
+        r'\bREFERENCES\s+["`\[]?(items|inventory_folders|orders|app_settings|marketplace_credentials|external_orders_processed)_legacy["`\]]?',
+        flags=re.IGNORECASE,
+    )
+    broken_fk_tables = [
+        (str(r["name"]), str(r["sql"]))
+        for r in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL AND sql LIKE '%_legacy%'"
+        ).fetchall()
+        if _legacy_fk_re.search(str(r["sql"]))
+    ]
+    if broken_fk_tables:
+        conn.execute("PRAGMA legacy_alter_table=ON;")
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            for tbl_name, tbl_sql in broken_fk_tables:
+                repaired_sql = _legacy_fk_re.sub(r"REFERENCES \1", tbl_sql)
+                saved_indexes = [
+                    str(idx["sql"])
+                    for idx in conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+                        (tbl_name,),
+                    ).fetchall()
+                ]
+                col_names = [str(c["name"]) for c in conn.execute(f'PRAGMA table_info("{tbl_name}")').fetchall()]
+                quoted_cols = ", ".join(f'"{c}"' for c in col_names)
+                tmp_name = f"{tbl_name}__fk_repair_tmp"
+                conn.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
+                conn.execute(f'ALTER TABLE "{tbl_name}" RENAME TO "{tmp_name}"')
+                conn.execute(repaired_sql)
+                conn.execute(f'INSERT INTO "{tbl_name}" ({quoted_cols}) SELECT {quoted_cols} FROM "{tmp_name}"')
+                conn.execute(f'DROP TABLE "{tmp_name}"')
+                for idx_sql in saved_indexes:
+                    conn.execute(idx_sql)
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.execute("PRAGMA legacy_alter_table=OFF;")
+            conn.execute("PRAGMA foreign_keys=ON;")
 
     from marketplaces import MARKETPLACE_CATALOG
 

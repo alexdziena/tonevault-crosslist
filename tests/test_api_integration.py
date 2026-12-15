@@ -1338,11 +1338,48 @@ def test_supabase_multi_user_auth_invite_only_idor_and_api_tokens_api(live_serve
     ).status_code == 401
 
 
+def test_spellcheck_and_custom_dictionary_api(live_server_url: str, api_client: requests.Session) -> None:
+    """Verify POST /api/spellcheck and GET/POST/DELETE /api/spellcheck/dictionary endpoints."""
+    r_sc = api_client.post(
+        f"{live_server_url}/api/spellcheck",
+        json={
+            "fields": {
+                "title": "1998 Fender Stratocastr Guitr",
+                "description": "Excelent conditon with custom qzmodz circuit and Strymon BigSky ready.",
+                "finish_color": "Sunbrst",
+            },
+            "context": {"brand": "Fender", "model": "Stratocaster", "sku": "GTR-98"},
+        },
+    )
+    assert r_sc.status_code == 200
+    data = r_sc.json()
+    assert data["ok"] is True
+    flagged = {(i["field"], i["word"]) for i in data["issues"]}
+    assert ("title", "Stratocastr") in flagged
+    assert ("title", "Guitr") in flagged
+    assert ("description", "Excelent") in flagged
+    assert ("description", "conditon") in flagged
+    assert ("description", "qzmodz") in flagged
+    assert ("finish_color", "Sunbrst") in flagged
+    assert all(w.lower() not in {"fender", "strymon", "bigsky"} for _, w in flagged)
 
+    # Add custom word -> verify persisted & ignored on re-check
+    r_add = api_client.post(f"{live_server_url}/api/spellcheck/dictionary", json={"word": "qzmodz"})
+    assert r_add.status_code == 201
+    assert "qzmodz" in r_add.json()["words"]
 
+    r_list = api_client.get(f"{live_server_url}/api/spellcheck/dictionary")
+    assert r_list.status_code == 200
+    assert "qzmodz" in r_list.json()["words"]
 
+    r_sc2 = api_client.post(
+        f"{live_server_url}/api/spellcheck",
+        json={"fields": {"description": "Clean qzmodz circuit."}},
+    )
+    assert r_sc2.status_code == 200
+    assert r_sc2.json()["issue_count"] == 0
 
-
-
-
-
+    # Remove custom word -> flagged again
+    r_del = api_client.delete(f"{live_server_url}/api/spellcheck/dictionary/qzmodz")
+    assert r_del.status_code == 200
+    assert "qzmodz" not in r_del.json()["words"]

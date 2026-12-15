@@ -19,6 +19,9 @@ sudo -u tonevault git -C "$APP_DIR" fetch origin main
 sudo -u tonevault git -C "$APP_DIR" pull --ff-only origin main
 chmod +x "$APP_DIR/deploy/gcp-e2-micro/"*.sh
 
+echo "==> Ensuring runtime Python dependencies"
+python3 -c "import spellchecker" 2>/dev/null || python3 -m pip install --break-system-packages -q "pyspellchecker>=0.8.1"
+
 echo "==> Refreshing systemd units & restarting tonevault"
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault.service" /etc/systemd/system/tonevault.service
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.service" /etc/systemd/system/tonevault-backup.service

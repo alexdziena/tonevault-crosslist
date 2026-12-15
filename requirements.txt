@@ -1,6 +1,7 @@
-# Runtime auth & credential encryption dependencies:
+# Runtime auth, credential encryption & intelligent listing spellcheck dependencies:
 cryptography>=41.0
 PyJWT>=2.7
+pyspellchecker>=0.8.1
 # Test & E2E dependencies:
 pytest>=8.0
 playwright>=1.50

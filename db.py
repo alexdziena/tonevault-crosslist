@@ -114,6 +114,13 @@ def init_db(db_path: Optional[Path] = None) -> None:
             created_at REAL NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS user_dictionary_words (
+            user_id TEXT NOT NULL,
+            word TEXT NOT NULL COLLATE NOCASE,
+            created_at REAL NOT NULL,
+            PRIMARY KEY (user_id, word)
+        );
+
         CREATE TABLE IF NOT EXISTS user_marketplaces (
             user_id TEXT NOT NULL,
             marketplace_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,

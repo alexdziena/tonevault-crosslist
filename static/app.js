@@ -86,6 +86,13 @@ const state = {
   apiTokens: [],
   apiTokensLoaded: false,
   newlyCreatedToken: null,
+  customDictionary: [],
+  customDictionaryLoaded: false,
+  itemSpellcheckTimer: null,
+  itemSpellcheckSeq: 0,
+  itemSpellcheckIssues: [],
+  bulkSpellcheckTimer: null,
+  bulkSpellcheckSeq: 0,
 };
 
 const TAB_TITLES = {
@@ -1796,7 +1803,223 @@ function renderInventory() {
   document.getElementById('btn-delete-all').addEventListener('click', () => openIntenseDeleteDialog('all', null));
 }
 
+const SPELLCHECK_FIELD_LABELS = {
+  title: 'Title',
+  description: 'Description',
+  finish_color: 'Finish / Color',
+  seller_name: 'Seller Name',
+};
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function replaceWholeWordSafe(text, targetWord, replacement) {
+  if (!text || !targetWord || !replacement) return text;
+  const escaped = escapeRegExp(targetWord);
+  const wordRe = new RegExp(`(^|[^A-Za-z0-9'’])(${escaped})(?=$|[^A-Za-z0-9'’])`, 'g');
+  // Never rewrite inside HTML tags or URLs
+  const segments = String(text).split(/(<[^>]+>|https?:\/\/\S+|www\.\S+)/gi);
+  return segments
+    .map((seg, idx) => (idx % 2 === 1 ? seg : seg.replace(wordRe, (_, prefix) => `${prefix}${replacement}`)))
+    .join('');
+}
+
+function renderSpellcheckPanel({ panelEl, issues, showClean, fieldInputMap, onRevalidate, onFixAllAndSave }) {
+  if (!panelEl) return;
+  if (!issues || issues.length === 0) {
+    if (!showClean) {
+      panelEl.hidden = true;
+      panelEl.innerHTML = '';
+      return;
+    }
+    panelEl.hidden = false;
+    panelEl.className = 'spellcheck-panel span-2 clean';
+    panelEl.innerHTML = `
+      <div class="spellcheck-header">
+        <span class="spellcheck-title">
+          <span class="material-symbols-rounded" aria-hidden="true">check_circle</span>
+          No spelling issues found (brand, model, SKU &amp; gear terms automatically ignored)
+        </span>
+      </div>
+    `;
+    return;
+  }
+
+  const fixableCount = issues.filter((iss) => (iss.suggestions || []).length > 0).length;
+  panelEl.hidden = false;
+  panelEl.className = 'spellcheck-panel span-2';
+  panelEl.innerHTML = `
+    <div class="spellcheck-header">
+      <span class="spellcheck-title">
+        <span class="material-symbols-rounded" aria-hidden="true">spellcheck</span>
+        ${issues.length} spelling ${issues.length === 1 ? 'suggestion' : 'suggestions'} (brand, model &amp; gear terms ignored)
+      </span>
+      <div class="spellcheck-actions">
+        ${fixableCount > 0 ? `<button type="button" class="user-action-btn btn-spellcheck-fix-all">Fix All (${fixableCount})</button>` : ''}
+        ${fixableCount > 0 && onFixAllAndSave ? `<button type="button" class="spellcheck-chip btn-spellcheck-fix-save">Fix All &amp; Save</button>` : ''}
+      </div>
+    </div>
+    <div class="spellcheck-list">
+      ${issues
+        .map(
+          (iss, idx) => `
+        <div class="spellcheck-row" data-issue-idx="${idx}">
+          <div class="spellcheck-word-meta">
+            <span class="spellcheck-field-tag">${esc(SPELLCHECK_FIELD_LABELS[iss.field] || iss.field)}</span>
+            <span class="spellcheck-word">${esc(iss.word)}</span>
+            ${iss.occurrences > 1 ? `<span style="font-size:11px;color:var(--md-sys-color-on-surface-variant);">&times;${iss.occurrences}</span>` : ''}
+          </div>
+          <div class="spellcheck-chips">
+            ${
+              (iss.suggestions || []).length
+                ? iss.suggestions
+                    .map(
+                      (sug) =>
+                        `<button type="button" class="spellcheck-chip btn-spellcheck-replace" data-field="${esc(iss.field)}" data-word="${esc(iss.word)}" data-suggestion="${esc(sug)}">${esc(sug)}</button>`
+                    )
+                    .join('')
+                : `<span style="font-size:11px;color:var(--md-sys-color-on-surface-variant);">No suggestions</span>`
+            }
+            <button type="button" class="spellcheck-ignore-btn btn-spellcheck-add-dict" data-word="${esc(iss.normalized || iss.word)}" title="Always ignore this word across your listings">+ Dictionary</button>
+          </div>
+        </div>`
+        )
+        .join('')}
+    </div>
+  `;
+
+  const applyReplacement = (field, word, suggestion) => {
+    const el = fieldInputMap[field];
+    if (!el) return;
+    el.value = replaceWholeWordSafe(el.value || '', word, suggestion);
+  };
+
+  panelEl.querySelectorAll('.btn-spellcheck-replace').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      applyReplacement(btn.dataset.field, btn.dataset.word, btn.dataset.suggestion);
+      onRevalidate({ showClean: true });
+    });
+  });
+
+  panelEl.querySelector('.btn-spellcheck-fix-all')?.addEventListener('click', () => {
+    issues.forEach((iss) => {
+      if (iss.suggestions && iss.suggestions.length > 0) {
+        applyReplacement(iss.field, iss.word, iss.suggestions[0]);
+      }
+    });
+    onRevalidate({ showClean: true });
+  });
+
+  panelEl.querySelector('.btn-spellcheck-fix-save')?.addEventListener('click', () => {
+    issues.forEach((iss) => {
+      if (iss.suggestions && iss.suggestions.length > 0) {
+        applyReplacement(iss.field, iss.word, iss.suggestions[0]);
+      }
+    });
+    panelEl.hidden = true;
+    panelEl.innerHTML = '';
+    if (onFixAllAndSave) onFixAllAndSave();
+  });
+
+  panelEl.querySelectorAll('.btn-spellcheck-add-dict').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const word = btn.dataset.word;
+      try {
+        const res = await api('/api/spellcheck/dictionary', {
+          method: 'POST',
+          body: JSON.stringify({ word }),
+        });
+        state.customDictionary = res.words || [];
+        state.customDictionaryLoaded = true;
+        showSnackbar(`Added "${word}" to your personal spellcheck dictionary.`);
+        onRevalidate({ showClean: true });
+      } catch (err) {
+        showSnackbar(err.message, true);
+      }
+    });
+  });
+}
+
+async function runItemSpellcheck({ showClean = false } = {}) {
+  if (state.itemSpellcheckTimer) {
+    clearTimeout(state.itemSpellcheckTimer);
+    state.itemSpellcheckTimer = null;
+  }
+  const panelEl = document.getElementById('item-spellcheck-panel');
+  if (!panelEl) return;
+  const seq = ++state.itemSpellcheckSeq;
+  const fields = {
+    title: document.getElementById('f-title')?.value || '',
+    description: document.getElementById('f-description')?.value || '',
+    finish_color: document.getElementById('f-finish')?.value || '',
+  };
+  const hasAnyText = Object.values(fields).some((v) => String(v).trim().length >= 3);
+  if (!hasAnyText) {
+    state.itemSpellcheckIssues = [];
+    panelEl.hidden = true;
+    panelEl.innerHTML = '';
+    return;
+  }
+  const context = {
+    brand: document.getElementById('f-brand')?.value || '',
+    model: document.getElementById('f-model')?.value || '',
+    sku: document.getElementById('f-sku')?.value || '',
+    serial_number: document.getElementById('f-serial')?.value || '',
+    category: document.getElementById('f-category')?.value || '',
+  };
+  try {
+    const res = await api('/api/spellcheck', {
+      method: 'POST',
+      body: JSON.stringify({ fields, context }),
+    });
+    if (seq !== state.itemSpellcheckSeq) return;
+    state.itemSpellcheckIssues = res.issues || [];
+    if (Array.isArray(res.custom_dictionary)) {
+      state.customDictionary = res.custom_dictionary;
+      state.customDictionaryLoaded = true;
+    }
+    renderSpellcheckPanel({
+      panelEl,
+      issues: state.itemSpellcheckIssues,
+      showClean,
+      fieldInputMap: {
+        title: document.getElementById('f-title'),
+        description: document.getElementById('f-description'),
+        finish_color: document.getElementById('f-finish'),
+      },
+      onRevalidate: (opts) => runItemSpellcheck(opts),
+      onFixAllAndSave: () => document.getElementById('btn-item-save')?.click(),
+    });
+  } catch (_) {
+    // Non-blocking: ignore transient spellcheck network errors
+  }
+}
+
+function scheduleItemSpellcheck() {
+  if (state.itemSpellcheckTimer) clearTimeout(state.itemSpellcheckTimer);
+  state.itemSpellcheckTimer = setTimeout(() => {
+    runItemSpellcheck({ showClean: false });
+  }, 450);
+}
+
+let _itemSpellcheckWired = false;
+function wireItemSpellcheckListeners() {
+  if (_itemSpellcheckWired) return;
+  _itemSpellcheckWired = true;
+  ['f-title', 'f-description', 'f-finish', 'f-brand', 'f-model', 'f-sku', 'f-serial', 'f-category'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('input', scheduleItemSpellcheck);
+    el.addEventListener('change', scheduleItemSpellcheck);
+  });
+  document.getElementById('btn-item-spellcheck')?.addEventListener('click', () => {
+    runItemSpellcheck({ showClean: true });
+  });
+}
+
 function openItemDialog(itemId = null) {
+  wireItemSpellcheckListeners();
   const item = itemId ? state.data.items.find((i) => i.id === itemId) : null;
   document.getElementById('item-dialog-title').textContent = item
     ? `Edit Attributes — ${item.sku} (Propagates Everywhere)`
@@ -1837,6 +2060,12 @@ function openItemDialog(itemId = null) {
     ? item.origin_zip
     : (state.data?.settings?.origin_zip || '37203');
   document.getElementById('f-description').value = item ? item.description : '';
+  const spellPanel = document.getElementById('item-spellcheck-panel');
+  if (spellPanel) {
+    spellPanel.hidden = true;
+    spellPanel.innerHTML = '';
+  }
+  state.itemSpellcheckIssues = [];
   const saveBtn = document.getElementById('btn-item-save');
   const cancelBtn = document.getElementById('btn-item-cancel');
   const spinner = document.getElementById('btn-item-save-spinner');
@@ -1851,6 +2080,9 @@ function openItemDialog(itemId = null) {
   if (spinner) spinner.hidden = true;
   if (label) label.textContent = 'Save & Propagate';
   document.getElementById('item-dialog').show();
+  if (item) {
+    runItemSpellcheck({ showClean: false });
+  }
 }
 
 function openPricingDialog(itemId) {
@@ -3422,9 +3654,56 @@ function openBulkEditDialog() {
         <span>Base Price ($) ${tag(commonPrice)}</span>
         <input type="number" step="0.01" id="be-price" class="inline-input" value="${esc(commonPrice)}" placeholder="Leave blank to keep" />
       </label>
+      <div id="bulk-spellcheck-panel" class="spellcheck-panel span-2" hidden aria-live="polite"></div>
     </div>
   `;
+
+  const runBulkSpellcheck = async ({ showClean = false } = {}) => {
+    const panelEl = document.getElementById('bulk-spellcheck-panel');
+    if (!panelEl) return;
+    const seq = ++state.bulkSpellcheckSeq;
+    const fields = {
+      finish_color: document.getElementById('be-finish')?.value || '',
+    };
+    if (!fields.finish_color.trim() || fields.finish_color.trim().length < 3) {
+      panelEl.hidden = true;
+      panelEl.innerHTML = '';
+      return;
+    }
+    const context = {
+      brand: document.getElementById('be-brand')?.value || '',
+      category: document.getElementById('be-category')?.value || '',
+    };
+    try {
+      const res = await api('/api/spellcheck', {
+        method: 'POST',
+        body: JSON.stringify({ fields, context }),
+      });
+      if (seq !== state.bulkSpellcheckSeq) return;
+      renderSpellcheckPanel({
+        panelEl,
+        issues: res.issues || [],
+        showClean,
+        fieldInputMap: {
+          finish_color: document.getElementById('be-finish'),
+        },
+        onRevalidate: (opts) => runBulkSpellcheck(opts),
+        onFixAllAndSave: () => document.getElementById('btn-bulk-edit-save')?.click(),
+      });
+    } catch (_) {}
+  };
+
+  const scheduleBulkSpellcheck = () => {
+    if (state.bulkSpellcheckTimer) clearTimeout(state.bulkSpellcheckTimer);
+    state.bulkSpellcheckTimer = setTimeout(() => runBulkSpellcheck({ showClean: false }), 450);
+  };
+  ['be-finish', 'be-brand', 'be-category'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('input', scheduleBulkSpellcheck);
+    document.getElementById(id)?.addEventListener('change', scheduleBulkSpellcheck);
+  });
+
   document.getElementById('bulk-edit-dialog').show();
+  if (commonFinish) runBulkSpellcheck({ showClean: false });
 }
 
 document.getElementById('btn-bulk-edit-save').addEventListener('click', async () => {
@@ -4746,6 +5025,30 @@ function renderSettings() {
         <span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Loading API tokens…</span>
       </div>
     </div>
+
+    <div class="m3-card" id="spellcheck-dict-card" style="margin-top:16px;">
+      <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <h3 style="margin:0;">Custom Spellcheck Dictionary</h3>
+          <p style="margin:4px 0 0;font-size:13px;color:var(--md-sys-color-on-surface-variant);">
+            Brand names, model names, SKUs, and common gear terms are ignored automatically. Add any extra custom shop names or lingo here to ignore permanently.
+          </p>
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:10px;">
+        <label style="flex:1;min-width:200px;display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;">
+          <span>Add Ignored Word / Brand</span>
+          <input type="text" id="spellcheck-dict-input" class="inline-input" placeholder="e.g. analogman, zvex, toneking" maxlength="64" />
+        </label>
+        <md-filled-tonal-button id="btn-add-dict-word" type="button">
+          <md-icon slot="icon">add</md-icon>
+          Add Word
+        </md-filled-tonal-button>
+      </div>
+      <div id="spellcheck-dict-list" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:12px;">
+        <span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Loading custom dictionary…</span>
+      </div>
+    </div>
   `;
 
   const refreshProfilesBtn = document.getElementById('btn-refresh-etsy-profiles');
@@ -4985,6 +5288,70 @@ function renderSettings() {
     }
   });
 
+  const renderCustomDictContent = () => {
+    const host = document.getElementById('spellcheck-dict-list');
+    if (!host) return;
+    const words = state.customDictionary || [];
+    if (!words.length) {
+      host.innerHTML =
+        '<span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">No custom words added yet. Click <strong>+ Dictionary</strong> on any flagged word while editing a listing to save it here.</span>';
+      return;
+    }
+    host.innerHTML = words
+      .map(
+        (w) => `
+      <span class="dict-word-chip">
+        <span>${esc(w)}</span>
+        <button type="button" class="dict-word-remove" data-word="${esc(w)}" title="Remove from custom dictionary" aria-label="Remove ${esc(w)}">&times;</button>
+      </span>`
+      )
+      .join('');
+    host.querySelectorAll('.dict-word-remove').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const w = btn.dataset.word;
+        try {
+          const res = await api(`/api/spellcheck/dictionary/${encodeURIComponent(w)}`, { method: 'DELETE' });
+          state.customDictionary = res.words || [];
+          renderCustomDictContent();
+          showSnackbar(`Removed "${w}" from your custom dictionary.`);
+        } catch (err) {
+          showSnackbar(err.message, true);
+        }
+      });
+    });
+  };
+
+  if (!state.customDictionaryLoaded) {
+    api('/api/spellcheck/dictionary')
+      .then((res) => {
+        state.customDictionary = res.words || [];
+        state.customDictionaryLoaded = true;
+        renderCustomDictContent();
+      })
+      .catch(() => {});
+  } else {
+    renderCustomDictContent();
+  }
+
+  document.getElementById('btn-add-dict-word')?.addEventListener('click', async () => {
+    const input = document.getElementById('spellcheck-dict-input');
+    const word = (input?.value || '').trim();
+    if (!word) return;
+    try {
+      const res = await api('/api/spellcheck/dictionary', {
+        method: 'POST',
+        body: JSON.stringify({ word }),
+      });
+      state.customDictionary = res.words || [];
+      state.customDictionaryLoaded = true;
+      if (input) input.value = '';
+      renderCustomDictContent();
+      showSnackbar(`Added "${word}" to your custom dictionary.`);
+    } catch (err) {
+      showSnackbar(err.message, true);
+    }
+  });
+
   const collectPayload = (syncEtsy) => ({
     origin_zip: document.getElementById('set-origin-zip').value.trim(),
     origin_country_iso: document.getElementById('set-origin-country').value.trim().toUpperCase(),
@@ -5115,6 +5482,8 @@ async function handleSignOut() {
   state.data = null;
   state.adminLoaded = false;
   state.apiTokensLoaded = false;
+  state.customDictionary = [];
+  state.customDictionaryLoaded = false;
   await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
   if (state.authConfig?.enabled) {
     showAuthScreen('main', 'You have been signed out.', true);

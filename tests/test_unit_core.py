@@ -3180,19 +3180,67 @@ def test_multi_user_tenant_isolation_encryption_jwt_invites_and_legacy_claim(iso
         assert not any(i["title"] == "Bandmate Boss DS-1" for i in st_admin_2["items"])
 
 
+def test_intelligent_listing_spellcheck_ignores_brands_models_gear_and_persists_user_dictionary(isolated_env) -> None:
+    """Verify domain-aware spellchecking ignores brands, models, SKUs, HTML, URLs, proper nouns, and isolates custom dictionaries per tenant user."""
+    from auth import user_scope
+    from spellcheck_engine import (
+        add_user_dictionary_word,
+        list_user_dictionary_words,
+        remove_user_dictionary_word,
+        spellcheck_listing_fields,
+    )
 
+    db_path, _ = isolated_env
 
+    # 1. Clean gear listing with brands, models, specs, acronyms, HTML, URL, and email has ZERO issues
+    clean = spellcheck_listing_fields(
+        {
+            "title": "1998 Fender American Vintage Stratocaster — 3-Color Sunburst",
+            "description": "<p>Minty Stratocaster with Analogman mod, Strymon BigSky ready, 12AX7 friendly, 9V DC, USA MIJ/MIM compatible. Visit https://reverb.com/shop/test or email seller@example.com.</p>",
+            "finish_color": "3-Color Sunburst",
+        },
+        context={"brand": "Fender", "model": "Stratocaster", "sku": "GTR-FEND-1998-SB"},
+        db_path=db_path,
+    )
+    assert clean["engine_available"] is True
+    assert clean["issue_count"] == 0
+    assert clean["issues"] == []
 
+    # 2. Real typos are caught with case-matched top suggestions while bespoke item brand/model & proper nouns are ignored
+    typos = spellcheck_listing_fields(
+        {
+            "title": "2024 Xyzzotron Flangerbox Electrc Guitr",
+            "description": "Excelent conditon! Inlcudes orignal hardshell case. Bought at Sam Ash in Brooklyn for my Xyzzotron Flangerbox.",
+            "finish_color": "Sunbrst Nitro",
+        },
+        context={"brand": "Xyzzotron", "model": "Flangerbox", "sku": "PED-XYZ-01"},
+        db_path=db_path,
+    )
+    by_word = {(i["field"], i["word"]): i["suggestions"] for i in typos["issues"]}
+    assert ("title", "Electrc") in by_word and "Electric" in by_word[("title", "Electrc")]
+    assert ("title", "Guitr") in by_word and by_word[("title", "Guitr")][0] == "Guitar"
+    assert ("description", "Excelent") in by_word and by_word[("description", "Excelent")][0] == "Excellent"
+    assert ("description", "conditon") in by_word and by_word[("description", "conditon")][0] == "condition"
+    assert ("description", "orignal") in by_word and by_word[("description", "orignal")][0] == "original"
+    assert ("finish_color", "Sunbrst") in by_word and by_word[("finish_color", "Sunbrst")][0] == "Sunburst"
+    flagged_words_lower = {i["word"].lower() for i in typos["issues"]}
+    for must_ignore in ("xyzzotron", "flangerbox", "sam", "ash", "brooklyn", "nitro", "hardshell"):
+        assert must_ignore not in flagged_words_lower
 
+    # 3. Per-user custom dictionary isolation: Alice ignores "bizzarogear", Bob still sees it flagged
+    with user_scope("user-alice"):
+        r_before = spellcheck_listing_fields({"description": "Custom bizzarogear wiring."}, db_path=db_path)
+        assert any(i["normalized"] == "bizzarogear" for i in r_before["issues"])
+        words = add_user_dictionary_word("bizzarogear", db_path=db_path)
+        assert "bizzarogear" in words
+        r_after = spellcheck_listing_fields({"description": "Custom bizzarogear wiring."}, db_path=db_path)
+        assert r_after["issue_count"] == 0
 
+    with user_scope("user-bob"):
+        assert "bizzarogear" not in list_user_dictionary_words(db_path=db_path)
+        r_bob = spellcheck_listing_fields({"description": "Custom bizzarogear wiring."}, db_path=db_path)
+        assert any(i["normalized"] == "bizzarogear" for i in r_bob["issues"])
 
-
-
-
-
-
-
-
-
-
-
+    with user_scope("user-alice"):
+        rem = remove_user_dictionary_word("bizzarogear", db_path=db_path)
+        assert "bizzarogear" not in rem

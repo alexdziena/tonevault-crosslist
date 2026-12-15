@@ -123,6 +123,12 @@ from paxos_consensus import (
 )
 from pricing import CircularPricingError, resolve_all_marketplace_prices, update_marketplace_pricing_rule
 from shipping_optimizer import compare_shipping_options, compute_boxed_dimensions, get_item_shipping_policy_warnings
+from spellcheck_engine import (
+    add_user_dictionary_word,
+    list_user_dictionary_words,
+    remove_user_dictionary_word,
+    spellcheck_listing_fields,
+)
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -1487,6 +1493,9 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/folders":
                 return self._send_json(HTTPStatus.OK, {"folders": list_folders()})
 
+            if path == "/api/spellcheck/dictionary":
+                return self._send_json(HTTPStatus.OK, {"words": list_user_dictionary_words()})
+
             if path == "/api/facebook-personal/pending-actions":
                 status_filter = qs.get("status", ["pending"])[0].strip().lower() or "pending"
                 if status_filter not in ("pending", "completed", "dismissed", "all"):
@@ -1877,6 +1886,16 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 )
                 return self._send_json(HTTPStatus.CREATED, {"folder": folder, "state": build_dashboard_state()})
 
+            if path == "/api/spellcheck":
+                fields = body.get("fields") if isinstance(body.get("fields"), dict) else {}
+                context = body.get("context") if isinstance(body.get("context"), dict) else {}
+                res = spellcheck_listing_fields(fields, context=context)
+                return self._send_json(HTTPStatus.OK, res)
+
+            if path == "/api/spellcheck/dictionary":
+                words = add_user_dictionary_word(str(body.get("word") or ""))
+                return self._send_json(HTTPStatus.CREATED, {"words": words})
+
             if path == "/api/inventory/move-folder":
                 res = move_items_to_folder(
                     item_ids=body.get("item_ids", []),
@@ -2148,6 +2167,11 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             if m_folder:
                 res = delete_folder(m_folder.group(1))
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
+
+            m_dict = re.fullmatch(r"/api/spellcheck/dictionary/(.+)", path)
+            if m_dict:
+                words = remove_user_dictionary_word(unquote(m_dict.group(1)))
+                return self._send_json(HTTPStatus.OK, {"words": words})
 
             m = re.fullmatch(r"/api/marketplaces/([^/]+)/auth", path)
             if not m:

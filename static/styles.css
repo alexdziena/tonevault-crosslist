@@ -2422,4 +2422,170 @@ md-icon-button:focus-visible {
   padding: 6px;
 }
 
+/* Intelligent Listing Spellcheck Panel & Custom Dictionary Chips */
+.spellcheck-panel[hidden] {
+  display: none !important;
+}
+
+.spellcheck-panel {
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  background: var(--md-sys-color-warning-container);
+  color: var(--md-sys-color-on-warning-container);
+  padding: 10px 12px;
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.spellcheck-panel.clean {
+  border-color: rgba(62, 207, 142, 0.36);
+  background: var(--md-sys-color-success-container);
+  color: var(--md-sys-color-on-success-container);
+  padding: 8px 12px;
+}
+
+.spellcheck-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.spellcheck-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.spellcheck-title .material-symbols-rounded {
+  font-size: 16px;
+}
+
+.spellcheck-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.spellcheck-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.spellcheck-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--sb-panel-bg);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface);
+}
+
+.spellcheck-word-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.spellcheck-field-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.spellcheck-word {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--md-sys-color-error);
+  text-decoration: underline wavy var(--md-sys-color-error);
+  text-underline-offset: 2px;
+}
+
+.spellcheck-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.spellcheck-chip {
+  border: 1px solid rgba(62, 207, 142, 0.42);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: filter 120ms ease;
+}
+
+.spellcheck-chip:hover {
+  filter: brightness(1.1);
+}
+
+.spellcheck-ignore-btn {
+  border: 1px solid var(--sb-btn-secondary-border);
+  background: var(--sb-btn-secondary-bg);
+  color: var(--md-sys-color-on-surface-variant);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.spellcheck-ignore-btn:hover {
+  color: var(--md-sys-color-on-surface);
+  border-color: var(--sb-input-border-hover);
+}
+
+.dict-word-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11.5px;
+}
+
+.dict-word-remove {
+  border: none;
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.dict-word-remove:hover {
+  color: var(--md-sys-color-error);
+}
+
+
 

@@ -1514,3 +1514,46 @@ export function createClient(url, key, opts) {
         page.unroute("**/api/state", _mock_state_with_user)
 
 
+def test_e2e_listing_create_edit_smart_spellcheck_and_custom_dictionary(ui_page: Page) -> None:
+    """Verify live intelligent spellcheck on Create/Edit (ignoring brand/model/gear terms, +Dictionary, Fix All & Save) and Settings Custom Dictionary."""
+    page = ui_page
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator("#panel-inventory")).to_be_visible()
+
+    # Open Add Gear modal & enter brand/model/gear terms alongside real typos + a custom shop term
+    page.locator("#btn-open-new-item").click()
+    expect(page.locator("#item-dialog")).to_be_visible()
+    _fill_md(page, "f-brand", "Fender")
+    _fill_md(page, "f-model", "Stratocaster")
+    _fill_md(page, "f-sku", "SC-TEST-01")
+    _fill_md(page, "f-title", "1998 Fender Stratocastr Guitr")
+    _fill_md(page, "f-finish", "Sunbrst")
+    _fill_md(page, "f-description", "Excelent conditon with Analogman mod and custom bizzarogear wiring.")
+
+    # Click Check Spelling and verify smart brand/gear ignore + real typo detection
+    page.locator("#btn-item-spellcheck").click()
+    panel = page.locator("#item-spellcheck-panel")
+    expect(panel).to_be_visible()
+    expect(panel).to_contain_text("Stratocastr")
+    expect(panel).to_contain_text("Guitr")
+    expect(panel).to_contain_text("Excelent")
+    expect(panel).to_contain_text("conditon")
+    expect(panel).to_contain_text("Sunbrst")
+    expect(panel).to_contain_text("bizzarogear")
+    expect(panel).not_to_contain_text("Analogman")
+
+    # Add custom term to persistent user dictionary -> immediately clears from spellcheck panel
+    panel.locator(".btn-spellcheck-add-dict[data-word='bizzarogear']").click()
+    expect(panel).not_to_contain_text("bizzarogear")
+
+    # Click Fix All & Save -> corrects every remaining typo and creates the item cleanly
+    panel.locator(".btn-spellcheck-fix-save").click()
+    expect(page.locator("#item-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-inventory")).to_contain_text("1998 Fender Stratocaster Guitar")
+
+    # Verify custom dictionary word appears in Settings and can be removed cleanly
+    page.locator("button.rail-item[data-tab='settings']").click()
+    expect(page.locator("#spellcheck-dict-card")).to_be_visible()
+    expect(page.locator("#spellcheck-dict-list")).to_contain_text("bizzarogear")
+    page.locator("#spellcheck-dict-list .dict-word-remove[data-word='bizzarogear']").click()
+    expect(page.locator("#spellcheck-dict-list")).not_to_contain_text("bizzarogear")

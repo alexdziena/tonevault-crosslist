@@ -711,13 +711,34 @@ def test_export_sweetwater_gx_csv(isolated_env, enable_primary_channels) -> None
     assert res["truncated"] is False
     assert res["filename"].startswith("sweetwater-gx-drafts-") and res["filename"].endswith(".csv")
 
+    from category_matcher import SWEETWATER_GX_CATEGORIES
+    from marketplace_auth import parse_seller_export_text
+
     rows = list(csv.DictReader(io.StringIO(res["csv_text"])))
     assert len(rows) == 3
-    required_cols = {"title", "condition", "brand", "description", "price", "category", "offers_enabled", "delivery_method", "shipping_price"}
+    required_cols = {
+        "title",
+        "condition",
+        "brand",
+        "description",
+        "price",
+        "top_category",
+        "sub_category",
+        "offers_enabled",
+        "delivery_method",
+        "shipping_price",
+    }
     assert required_cols.issubset(rows[0].keys())
+    assert "category" not in rows[0].keys()
+    for row in rows:
+        top_cat = row["top_category"]
+        sub_cat = row["sub_category"]
+        assert top_cat in SWEETWATER_GX_CATEGORIES, f"Invalid Sweetwater top_category: {top_cat!r}"
+        assert sub_cat in SWEETWATER_GX_CATEGORIES[top_cat], f"Invalid Sweetwater sub_category {sub_cat!r} for {top_cat!r}"
 
     strat = next(r for r in rows if r["sku"] == "GTR-FEND-1998-SB")
-    assert strat["category"] == "Guitars"
+    assert strat["top_category"] == "guitars"
+    assert strat["sub_category"] == "electric-guitars"
     assert strat["price"] == "1662.50"  # 95% of 1750.00
     assert strat["offers_enabled"] == "true"
     assert strat["delivery_method"] == "shipping"
@@ -725,7 +746,18 @@ def test_export_sweetwater_gx_csv(isolated_env, enable_primary_channels) -> None
 
     bigsky = next(r for r in rows if r["sku"] == "PDL-STRY-BIGSKY-01")
     assert bigsky["title"].startswith("'=HYPERLINK")
-    assert bigsky["category"] == "Effects & Pedals"
+    assert bigsky["top_category"] == "effects-and-pedals"
+    assert bigsky["sub_category"] == "reverb-and-delay-pedals"
+
+    prophet = next(r for r in rows if r["sku"] == "SYN-SEQ-REV2-8V")
+    assert prophet["top_category"] == "keyboards-and-synthesizers"
+    assert prophet["sub_category"] == "synthesizers"
+
+    # Re-importing the exported Sweetwater CSV recognizes top_category/sub_category
+    reimported = parse_seller_export_text("sweetwater", res["csv_text"])
+    assert len(reimported) == 3
+    re_strat = next(r for r in reimported if r["sku"] == "GTR-FEND-1998-SB")
+    assert re_strat["category"] == "Electric Guitars"
 
     # Filtered by explicit item_ids
     sub = export_sweetwater_gx_csv(item_ids=["item-fender-strat-62"], db_path=db_path)
@@ -1614,7 +1646,24 @@ def test_fuzzy_category_matcher_all_channels_and_etsy_live_tree() -> None:
     assert match_channel_category("ebay", "Effects Pedals", title="DigiTech RP-20 Valve")["category_id"] == "41419"
     assert match_channel_category("ebay", "Pro Audio / Studio", title="Alesis Midiverb")["category_id"] == "23791"
     assert match_channel_category("ebay", "DJ Equipment", title="Gemini BPM 500")["category_id"] == "19699"
-    assert match_channel_category("sweetwater", "Effects Pedals")["category_name"] == "Effects & Pedals"
+    from category_matcher import CHANNEL_TAXONOMIES, SWEETWATER_GX_CATEGORIES
+    assert len(SWEETWATER_GX_CATEGORIES) == 13
+    assert len(CHANNEL_TAXONOMIES["sweetwater"]) == sum(len(v) for v in SWEETWATER_GX_CATEGORIES.values())
+    sw_generic = match_channel_category("sweetwater", "Effects Pedals")
+    assert sw_generic["top_category"] == "effects-and-pedals"
+    assert sw_generic["sub_category"] == "other-effects"
+    sw_od = match_channel_category("sweetwater", "Effects Pedals", title="Joyo R-11 Baatsin Overdrive")
+    assert (sw_od["top_category"], sw_od["sub_category"]) == ("effects-and-pedals", "distortion-overdrive-boost-and-fuzz-pedals")
+    sw_mfx = match_channel_category("sweetwater", "Effects Pedals", title="DigiTech RP-20 Valve")
+    assert (sw_mfx["top_category"], sw_mfx["sub_category"]) == ("effects-and-pedals", "multi-effects-pedals")
+    sw_rack = match_channel_category("sweetwater", "Pro Audio / Studio", title="Alesis MidiVerb 4")
+    assert (sw_rack["top_category"], sw_rack["sub_category"]) == ("studio-recording-gear", "signal-processors")
+    sw_if = match_channel_category("sweetwater", "Pro Audio / Studio", title="Midiman Portman 4x4 Audio/MIDI Interface")
+    assert (sw_if["top_category"], sw_if["sub_category"]) == ("studio-recording-gear", "audio-interfaces")
+    sw_dj = match_channel_category("sweetwater", "DJ Equipment", title="Gemini BPM 500")
+    assert (sw_dj["top_category"], sw_dj["sub_category"]) == ("dj-electronic", "dj-mixers")
+    sw_amp = match_channel_category("sweetwater", "Amplifiers", title="Fender Princeton Reverb")
+    assert (sw_amp["top_category"], sw_amp["sub_category"]) == ("amplifiers", "guitar-combo-amps")
     assert "effects pedals" in match_channel_category("mercari", "Effects Pedals")["category_name"].lower()
     assert match_channel_category("offerup", "Electric Guitars")["category_name"] == "Musical instruments"
 

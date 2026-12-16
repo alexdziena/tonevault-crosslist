@@ -179,9 +179,18 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     dl = dl_info.value
     assert dl.suggested_filename.startswith("sweetwater-gx-drafts-")
     assert dl.suggested_filename.endswith(".csv")
-    csv_lines = dl.path().read_text(encoding="utf-8").strip().splitlines()
+    csv_text = dl.path().read_text(encoding="utf-8")
+    csv_lines = csv_text.strip().splitlines()
     assert len(csv_lines) == 3  # header + 2 selected SKUs
-    assert "offers_enabled,delivery_method,shipping_price" in csv_lines[0]
+    assert "top_category,sub_category,offers_enabled,delivery_method,shipping_price" in csv_lines[0]
+    import csv as _csv
+    import io as _io
+    from category_matcher import SWEETWATER_GX_CATEGORIES
+    gx_rows = list(_csv.DictReader(_io.StringIO(csv_text)))
+    assert len(gx_rows) == 2
+    for gx_row in gx_rows:
+        assert gx_row["top_category"] in SWEETWATER_GX_CATEGORIES
+        assert gx_row["sub_category"] in SWEETWATER_GX_CATEGORIES[gx_row["top_category"]]
 
     # Export selected 2 SKUs to Depop JSON via the non-API channel export toolbar (re-enables JSON button)
     page.locator("#export-channel-select").select_option("depop")

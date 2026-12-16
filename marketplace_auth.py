@@ -1709,7 +1709,18 @@ def _normalize_export_row(marketplace_id: str, entry: Dict[str, Any], idx: int) 
         "description": str(lower.get("description") or f"Imported from {marketplace_id} seller export"),
         "brand": str(lower.get("brand") or lower.get("make") or "Unknown"),
         "model": str(lower.get("model") or "Standard"),
-        "category": _map_category(str(lower.get("category") or title)),
+        "category": _map_category(
+            " ".join(
+                part
+                for part in (
+                    str(lower.get("category") or "").strip(),
+                    str(lower.get("top_category") or "").strip().replace("-", " "),
+                    str(lower.get("sub_category") or "").strip().replace("-", " "),
+                )
+                if part
+            )
+            or title
+        ),
         "condition": _map_condition(str(lower.get("condition") or "Very Good")),
         "year": str(lower.get("year") or ""),
         "finish_color": str(lower.get("finish_color") or lower.get("color") or lower.get("finish") or ""),

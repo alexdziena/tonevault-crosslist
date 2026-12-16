@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from auth import get_active_user_id
-from category_matcher import match_channel_category
+from category_matcher import SWEETWATER_GX_CATEGORIES, match_channel_category
 from db import get_connection, log_sync_event, row_to_dict
 from marketplace_auth import (
     AUTH_SPECS,
@@ -626,21 +626,21 @@ def delete_inventory(
 
 GX_MAX_IMPORT_ROWS = 200
 
-GX_CATEGORY_MAP = {
-    "electric guitars": "Guitars",
-    "acoustic guitars": "Guitars",
-    "guitars": "Guitars",
-    "basses": "Bass",
-    "bass": "Bass",
-    "amplifiers": "Amplifiers",
-    "effects pedals": "Effects & Pedals",
-    "effects & pedals": "Effects & Pedals",
-    "synths & keyboards": "Keyboards & Synthesizers",
-    "keyboards & synthesizers": "Keyboards & Synthesizers",
-    "pro audio / studio": "Studio & Recording Gear",
-    "studio & recording gear": "Studio & Recording Gear",
-    "drums & percussion": "Drum & Percussion",
-    "drum & percussion": "Drum & Percussion",
+GX_CATEGORY_MAP: Dict[str, Tuple[str, str]] = {
+    "electric guitars": ("guitars", "electric-guitars"),
+    "acoustic guitars": ("guitars", "acoustic-guitars"),
+    "guitars": ("guitars", "guitar-other"),
+    "basses": ("bass-gear", "bass-guitars"),
+    "bass": ("bass-gear", "bass-guitars"),
+    "amplifiers": ("amplifiers", "amplifiers-other"),
+    "effects pedals": ("effects-and-pedals", "other-effects"),
+    "effects & pedals": ("effects-and-pedals", "other-effects"),
+    "synths & keyboards": ("keyboards-and-synthesizers", "synthesizers"),
+    "keyboards & synthesizers": ("keyboards-and-synthesizers", "synthesizers"),
+    "pro audio / studio": ("studio-recording-gear", "recording-other"),
+    "studio & recording gear": ("studio-recording-gear", "recording-other"),
+    "drums & percussion": ("drums-and-percussion", "acoustic-drums"),
+    "drum & percussion": ("drums-and-percussion", "acoustic-drums"),
 }
 
 GX_CONDITION_MAP = {
@@ -664,7 +664,8 @@ GX_CSV_COLUMNS = [
     "brand",
     "description",
     "price",
-    "category",
+    "top_category",
+    "sub_category",
     "offers_enabled",
     "delivery_method",
     "shipping_price",
@@ -684,9 +685,14 @@ def _csv_safe_text(val: Any) -> str:
     return text
 
 
-def _map_gx_category(category: str) -> str:
-    raw = (category or "").strip()
-    return GX_CATEGORY_MAP.get(raw.lower(), raw or "Guitars")
+def _map_gx_category(category: str, title: str = "", brand: str = "", model: str = "") -> Tuple[str, str]:
+    matched = match_channel_category("sweetwater", category, title=title, brand=brand, model=model)
+    top = str(matched.get("top_category") or "").strip()
+    sub = str(matched.get("sub_category") or "").strip()
+    if top in SWEETWATER_GX_CATEGORIES and sub in SWEETWATER_GX_CATEGORIES[top]:
+        return top, sub
+    raw = (category or "").strip().lower()
+    return GX_CATEGORY_MAP.get(raw, ("guitars", "guitar-other"))
 
 
 def _map_gx_condition(condition: str) -> str:
@@ -986,13 +992,23 @@ def export_marketplace_listings(
             matched_categories_summary.append(pair_label)
 
         if mp_id == "sweetwater":
+            sw_top = str(cat_match.get("top_category") or "").strip()
+            sw_sub = str(cat_match.get("sub_category") or "").strip()
+            if sw_top not in SWEETWATER_GX_CATEGORIES or sw_sub not in SWEETWATER_GX_CATEGORIES[sw_top]:
+                sw_top, sw_sub = _map_gx_category(
+                    item.get("category", ""),
+                    title=item.get("title", ""),
+                    brand=item.get("brand", ""),
+                    model=item.get("model", ""),
+                )
             rec: Dict[str, Any] = {
                 "title": item["title"],
                 "condition": mapped_cond,
                 "brand": item.get("brand") or "Unbranded",
                 "description": desc,
                 "price": f"{price_val:.2f}",
-                "category": matched_cat_name,
+                "top_category": sw_top,
+                "sub_category": sw_sub,
                 "offers_enabled": "true",
                 "delivery_method": "shipping",
                 "shipping_price": f"{shipping_price:.2f}",

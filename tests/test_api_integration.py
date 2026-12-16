@@ -329,7 +329,8 @@ def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
     assert "text/csv" in csv_resp.headers["Content-Type"]
     assert "attachment; filename=" in csv_resp.headers["Content-Disposition"]
     assert csv_resp.headers["X-Export-Count"] == "1"
-    assert "title,condition,brand,description,price,category,offers_enabled,delivery_method,shipping_price" in csv_resp.text
+    assert "title,condition,brand,description,price,top_category,sub_category,offers_enabled,delivery_method,shipping_price" in csv_resp.text
+    assert ",guitars,electric-guitars," in csv_resp.text
     assert "GTR-FEND-1998-SB" in csv_resp.text
 
     for mp_id in ("mercari", "offerup", "poshmark", "depop"):

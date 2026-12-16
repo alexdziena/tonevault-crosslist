@@ -73,6 +73,7 @@ const state = {
   inventorySearch: '',
   inventoryBanner: null,
   bulkPublishActivate: false,
+  exportChannel: 'facebook_personal',
   offerBannerDismissed: false,
   authConfig: { enabled: false, provider: 'local' },
   supabaseClient: null,
@@ -93,6 +94,10 @@ const state = {
   itemSpellcheckIssues: [],
   bulkSpellcheckTimer: null,
   bulkSpellcheckSeq: 0,
+};
+
+const EXPORT_JSON_UNSUPPORTED_REASONS = {
+  sweetwater: 'Sweetwater Gear Exchange only supports CSV bulk imports — JSON export is not supported.',
 };
 
 const TAB_TITLES = {
@@ -1265,21 +1270,23 @@ function renderInventory() {
         <div class="inv-cmd-group">
           <span class="inv-cmd-label"><span class="material-symbols-rounded" aria-hidden="true" style="font-size:16px;">ios_share</span> Export</span>
           <select id="export-channel-select" aria-label="Marketplace export format" class="inline-input" style="width:auto;min-width:195px;padding:6px 10px;font-size:12.5px;" ${allItems.length ? '' : 'disabled'}>
-            <option value="facebook_personal">Facebook Marketplace (Personal)</option>
-            <option value="mercari">Mercari</option>
-            <option value="offerup">OfferUp (Local Pickup)</option>
-            <option value="poshmark">Poshmark</option>
-            <option value="depop">Depop</option>
-            <option value="sweetwater">Sweetwater Gear Exchange</option>
+            <option value="facebook_personal" ${state.exportChannel === 'facebook_personal' ? 'selected' : ''}>Facebook Marketplace (Personal)</option>
+            <option value="mercari" ${state.exportChannel === 'mercari' ? 'selected' : ''}>Mercari</option>
+            <option value="offerup" ${state.exportChannel === 'offerup' ? 'selected' : ''}>OfferUp (Local Pickup)</option>
+            <option value="poshmark" ${state.exportChannel === 'poshmark' ? 'selected' : ''}>Poshmark</option>
+            <option value="depop" ${state.exportChannel === 'depop' ? 'selected' : ''}>Depop</option>
+            <option value="sweetwater" ${state.exportChannel === 'sweetwater' ? 'selected' : ''}>Sweetwater Gear Exchange</option>
           </select>
           <md-outlined-button id="btn-export-channel-csv" ${allItems.length ? '' : 'disabled'} style="--md-outlined-button-container-height:32px;">
             <md-icon slot="icon">table_view</md-icon>
             ${selectedCount ? `Export CSV (${selectedCount})` : 'Export All CSV'}
           </md-outlined-button>
-          <md-outlined-button id="btn-export-channel-json" ${allItems.length ? '' : 'disabled'} style="--md-outlined-button-container-height:32px;">
-            <md-icon slot="icon">data_object</md-icon>
-            ${selectedCount ? `Export JSON (${selectedCount})` : 'Export All JSON'}
-          </md-outlined-button>
+          <span id="export-json-btn-wrap" class="tooltip-wrap" title="${esc(EXPORT_JSON_UNSUPPORTED_REASONS[state.exportChannel] || '')}" data-tooltip="${esc(EXPORT_JSON_UNSUPPORTED_REASONS[state.exportChannel] || '')}">
+            <md-outlined-button id="btn-export-channel-json" ${(!allItems.length || EXPORT_JSON_UNSUPPORTED_REASONS[state.exportChannel]) ? 'disabled' : ''} title="${esc(EXPORT_JSON_UNSUPPORTED_REASONS[state.exportChannel] || '')}" style="--md-outlined-button-container-height:32px;">
+              <md-icon slot="icon">data_object</md-icon>
+              ${selectedCount ? `Export JSON (${selectedCount})` : 'Export All JSON'}
+            </md-outlined-button>
+          </span>
         </div>
         ${
           mpById.facebook_personal?.enabled
@@ -1647,12 +1654,32 @@ function renderInventory() {
     renderInventory();
   });
 
+  const exportSelect = document.getElementById('export-channel-select');
+  const exportJsonBtn = document.getElementById('btn-export-channel-json');
+  const exportJsonWrap = document.getElementById('export-json-btn-wrap');
+  const syncExportJsonState = () => {
+    const mpId = exportSelect?.value || 'facebook_personal';
+    state.exportChannel = mpId;
+    const unsupportedReason = EXPORT_JSON_UNSUPPORTED_REASONS[mpId] || '';
+    if (exportJsonBtn) {
+      exportJsonBtn.disabled = !allItems.length || Boolean(unsupportedReason);
+      exportJsonBtn.title = unsupportedReason;
+    }
+    if (exportJsonWrap) {
+      exportJsonWrap.title = unsupportedReason;
+      exportJsonWrap.dataset.tooltip = unsupportedReason;
+    }
+  };
+  exportSelect?.addEventListener('change', syncExportJsonState);
+  syncExportJsonState();
+
   document.getElementById('btn-export-channel-csv').addEventListener('click', () => {
     const mpId = document.getElementById('export-channel-select').value;
     exportMarketplaceListings(mpId, 'csv');
   });
   document.getElementById('btn-export-channel-json').addEventListener('click', () => {
     const mpId = document.getElementById('export-channel-select').value;
+    if (EXPORT_JSON_UNSUPPORTED_REASONS[mpId]) return;
     exportMarketplaceListings(mpId, 'json');
   });
   document.getElementById('btn-open-fb-sync')?.addEventListener('click', openFacebookSyncLinksModal);

@@ -164,6 +164,16 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     # Export selected 2 SKUs to Sweetwater Gear Exchange Bulk Imports CSV via unified dropdown
     page.locator("#export-channel-select").select_option("sweetwater")
     expect(page.locator("#btn-export-channel-csv")).to_contain_text("Export CSV (2)")
+    expect(page.locator("#btn-export-channel-json")).to_have_attribute("disabled", "")
+    expect(page.locator("#btn-export-channel-json button")).to_be_disabled()
+    expect(page.locator("#export-json-btn-wrap")).to_have_attribute(
+        "title",
+        "Sweetwater Gear Exchange only supports CSV bulk imports — JSON export is not supported.",
+    )
+    expect(page.locator("#export-json-btn-wrap")).to_have_attribute(
+        "data-tooltip",
+        "Sweetwater Gear Exchange only supports CSV bulk imports — JSON export is not supported.",
+    )
     with page.expect_download() as dl_info:
         page.locator("#btn-export-channel-csv").click()
     dl = dl_info.value
@@ -173,8 +183,11 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     assert len(csv_lines) == 3  # header + 2 selected SKUs
     assert "offers_enabled,delivery_method,shipping_price" in csv_lines[0]
 
-    # Export selected 2 SKUs to Depop JSON via the non-API channel export toolbar
+    # Export selected 2 SKUs to Depop JSON via the non-API channel export toolbar (re-enables JSON button)
     page.locator("#export-channel-select").select_option("depop")
+    expect(page.locator("#btn-export-channel-json")).not_to_have_attribute("disabled", "")
+    expect(page.locator("#btn-export-channel-json button")).to_be_enabled()
+    expect(page.locator("#export-json-btn-wrap")).to_have_attribute("data-tooltip", "")
     with page.expect_download() as dl_json_info:
         page.locator("#btn-export-channel-json").click()
     dl_json = dl_json_info.value

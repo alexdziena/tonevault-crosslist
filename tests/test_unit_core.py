@@ -3658,7 +3658,7 @@ def test_reverb_order_polling_product_id_links_pending_review_and_read_orders_sc
         if method in ("PUT", "POST", "PATCH") and "/ws/api.dll" not in url:
             outbound_urls.append((method, url))
         if "/my/orders/selling/all" in url:
-            # Official Reverb v3.0 payload: uses product_id (NO listing_id, NO sku)
+            # Official Reverb v3.0 payload: uses product_id (NO listing_id, NO sku) + real USPS tracking + _links.web
             return MockHttpResponse(
                 200,
                 {
@@ -3671,6 +3671,8 @@ def test_reverb_order_polling_product_id_links_pending_review_and_read_orders_sc
                             "buyer_name": "Sam Guitarist",
                             "amount_product": {"amount": "45.00"},
                             "shipping": {"amount": "9.50"},
+                            "shipping_provider": "USPS",
+                            "shipping_code": "9205590416480800478251",
                             "shipping_address": {
                                 "name": "Sam Guitarist",
                                 "street_address": "123 Pedal Ln",
@@ -3679,6 +3681,7 @@ def test_reverb_order_polling_product_id_links_pending_review_and_read_orders_sc
                                 "postal_code": "11218",
                             },
                             "_links": {
+                                "web": {"href": "https://reverb.com/my/selling/orders/REV-ORD-JOYO-1"},
                                 "listing": {"href": "https://reverb.com/api/listings/88776655"},
                                 "web_listing": {"href": "https://reverb.com/item/88776655-joyo-r-11-baatsin"},
                             },
@@ -3688,23 +3691,20 @@ def test_reverb_order_polling_product_id_links_pending_review_and_read_orders_sc
             )
         if "/my/orders/selling/awaiting_shipment" in url:
             if awaiting_ship_enabled["enabled"]:
-                return MockHttpResponse(
-                    200,
-                    {
-                        "orders": [
-                            {
-                                "order_number": "REV-ORD-RACK-2",
-                                "status": "paid",
-                                "title": "Alesis MidiVerb 4 Dual Channel Processor",
-                                "buyer_name": "Studio Buyer",
-                                "amount_product": {"amount": "120.00"},
-                                "_links": {
-                                    "web_listing": {"href": "https://reverb.com/item/77665544-alesis-midiverb-4"},
-                                },
-                            }
-                        ]
+                rack_order = {
+                    "order_number": "REV-ORD-RACK-2",
+                    "status": "paid",
+                    "title": "Alesis MidiVerb 4 Dual Channel Processor",
+                    "buyer_name": "Studio Buyer",
+                    "amount_product": {"amount": "120.00"},
+                    "_links": {
+                        "web_listing": {"href": "https://reverb.com/item/77665544-alesis-midiverb-4"},
                     },
-                )
+                }
+                if awaiting_ship_enabled.get("tracking"):
+                    rack_order["shipping_provider"] = "UPS"
+                    rack_order["shipping_code"] = awaiting_ship_enabled["tracking"]
+                return MockHttpResponse(200, {"orders": [rack_order]})
             return MockHttpResponse(200, {"orders": []})
         if "/my/orders/selling/unpaid" in url:
             return MockHttpResponse(200, {"orders": []})
@@ -3733,13 +3733,62 @@ def test_reverb_order_polling_product_id_links_pending_review_and_read_orders_sc
         assert ("REV-88776655", "converted_awaiting_payment_to_sale") in actions
         assert ("RACK-ALESIS-MV4", "committed_live_sale") in actions
 
-    # Verify Joyo order shipping + sold_quantity + Facebook Personal mark_sold pending action
+        # Step 2b: Subsequent poll after label purchase backfills real UPS tracking onto existing MidiVerb order
+        rack_ord_before = conn.execute(
+            "SELECT tracking_is_real, external_order_url FROM orders WHERE item_id = ?", (rack["id"],)
+        ).fetchone()
+        assert int(rack_ord_before["tracking_is_real"]) == 0
+        assert rack_ord_before["external_order_url"] == "https://reverb.com/my/selling/orders/REV-ORD-RACK-2"
+
+        awaiting_ship_enabled["tracking"] = "1Z999AA10123456784"
+        poll_live_marketplace_orders(db_path=db_path, materials_dir=mats_dir)
+        rack_ord_after = conn.execute(
+            "SELECT tracking_number, tracking_is_real, shipping_carrier FROM orders WHERE item_id = ?", (rack["id"],)
+        ).fetchone()
+        assert int(rack_ord_after["tracking_is_real"]) == 1
+        assert rack_ord_after["tracking_number"] == "1Z999AA10123456784"
+        assert rack_ord_after["shipping_carrier"] == "UPS"
+
+    # Verify Joyo order real tracking, official Reverb URL, NOT VALID POSTAGE HTML label, and FB Personal mark_sold
     joyo_row = conn.execute("SELECT sold_quantity, reserved_quantity FROM items WHERE id = ?", (joyo["id"],)).fetchone()
     assert joyo_row["sold_quantity"] == 1
     assert joyo_row["reserved_quantity"] == 0
-    joyo_ord = conn.execute("SELECT buyer_shipping_paid, marketplace_id FROM orders WHERE item_id = ?", (joyo["id"],)).fetchone()
+    joyo_ord = dict(
+        conn.execute(
+            "SELECT * FROM orders WHERE item_id = ?", (joyo["id"],)
+        ).fetchone()
+    )
     assert joyo_ord["marketplace_id"] == "reverb"
     assert joyo_ord["buyer_shipping_paid"] == pytest.approx(9.50, abs=0.01)
+    assert joyo_ord["external_order_id"] == "REV-ORD-JOYO-1"
+    assert joyo_ord["external_order_url"] == "https://reverb.com/my/selling/orders/REV-ORD-JOYO-1"
+    assert joyo_ord["tracking_number"] == "9205590416480800478251"
+    assert int(joyo_ord["tracking_is_real"]) == 1
+    assert joyo_ord["shipping_carrier"] == "USPS"
+
+    from materials import render_printable_html
+    label_html = render_printable_html("label", joyo_ord, joyo, "Reverb")
+    assert "NOT VALID POSTAGE" in label_html
+    assert "https://reverb.com/my/selling/orders/REV-ORD-JOYO-1" in label_html
+    assert "9205590416480800478251" in label_html
+
+    # Verify init_db() non-destructive backfill restores external_order_url and tracking_is_real if cleared
+    conn.execute(
+        "UPDATE orders SET external_order_id = '', external_order_url = '', tracking_is_real = 0, tracking_number = 'REF-OLD' WHERE id = ?",
+        (joyo_ord["id"],),
+    )
+    conn.commit()
+    from db import init_db
+    init_db(db_path)
+    backfilled = conn.execute(
+        "SELECT external_order_id, external_order_url, tracking_number, tracking_is_real FROM orders WHERE id = ?",
+        (joyo_ord["id"],),
+    ).fetchone()
+    assert backfilled["external_order_id"] == "REV-ORD-JOYO-1"
+    assert backfilled["external_order_url"] == "https://reverb.com/my/selling/orders/REV-ORD-JOYO-1"
+    assert backfilled["tracking_number"] == "9205590416480800478251"
+    assert int(backfilled["tracking_is_real"]) == 1
+
     fb_pending = conn.execute(
         "SELECT action, status FROM fb_pending_actions WHERE item_id = ?", (joyo["id"],)
     ).fetchone()

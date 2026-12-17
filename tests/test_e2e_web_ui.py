@@ -355,9 +355,30 @@ def test_e2e_paxos_cart_hold_shipping_offers_and_orders(ui_page: Page) -> None:
     page.locator("#chk-marketplace-id").select_option("reverb")
     page.locator("#btn-chk-submit").click()
     expect(page.locator("#checkout-dialog")).not_to_be_visible()
-    expect(page.locator("#panel-orders")).to_contain_text("Label PDF")
+    expect(page.locator("#panel-orders")).to_contain_text("Ref Label PDF (Not Postage)")
     expect(page.locator("#panel-orders")).to_contain_text("Insert PDF")
     expect(page.locator("#panel-orders")).to_contain_text("Receipt PDF")
+
+    # Verify synced external order renders the 1-click official marketplace label CTA & Verified tracking badge
+    from db import get_connection
+    conn_e2e = get_connection()
+    conn_e2e.execute(
+        """
+        UPDATE orders
+        SET external_order_id = '27068964',
+            external_order_url = 'https://reverb.com/my/selling/orders/27068964',
+            tracking_number = '9205590416480800478251',
+            tracking_is_real = 1,
+            shipping_carrier = 'USPS'
+        """
+    )
+    conn_e2e.commit()
+    page.reload(wait_until="networkidle")
+    page.locator("button.rail-item[data-tab='orders']").click()
+    expect(page.locator("#panel-orders")).to_contain_text("Open Order & Get Label on Reverb")
+    expect(page.locator("#panel-orders")).to_contain_text("9205590416480800478251")
+    expect(page.locator("#panel-orders")).to_contain_text("Verified from Reverb")
+    expect(page.locator("#panel-orders a[href='https://reverb.com/my/selling/orders/27068964']")).to_be_visible()
 
     page.locator(".btn-preview-email").first.click()
     expect(page.locator("#email-preview-dialog")).to_be_visible()

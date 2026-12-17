@@ -1140,9 +1140,21 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
 
     order_id = f"ord-{uuid.uuid4().hex[:10]}"
     order_number = f"TV-{int(time.time()) % 1000000:06d}-{uuid.uuid4().hex[:4].upper()}"
-    tracking_seed = hashlib.sha1(order_number.encode()).hexdigest()[:14].upper()
-    prefix = "1Z999AA1" if best_ship["carrier"] == "UPS" else ("94001118" if best_ship["carrier"] == "USPS" else "7890")
-    tracking_number = f"{prefix}{tracking_seed[:12]}"
+    real_tracking = str(payload.get("tracking_number") or "").strip()
+    if real_tracking:
+        tracking_number = real_tracking
+        tracking_is_real = 1
+    else:
+        tracking_seed = hashlib.sha1(order_number.encode()).hexdigest()[:14].upper()
+        prefix = "1Z999AA1" if best_ship["carrier"] == "UPS" else ("94001118" if best_ship["carrier"] == "USPS" else "7890")
+        tracking_number = f"{prefix}{tracking_seed[:12]}"
+        tracking_is_real = 0
+
+    real_carrier = str(payload.get("shipping_carrier") or "").strip()
+    external_order_id = str(payload.get("external_order_id") or "").strip()
+    external_order_url = str(payload.get("external_order_url") or "").strip()
+    if external_order_url and not external_order_url.startswith(("http://", "https://")):
+        external_order_url = ""
 
     net_payout = round(sale_price + buyer_shipping_paid - fee_calc["total_fees"] - best_ship["cost"], 2)
     now = time.time()
@@ -1164,12 +1176,15 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
         "estimated_tax": fee_calc["estimated_tax"],
         "marketplace_fee_total": fee_calc["total_fees"],
         "marketplace_fee_breakdown": fee_calc,
-        "shipping_carrier": best_ship["carrier"],
+        "shipping_carrier": real_carrier or best_ship["carrier"],
         "shipping_service": best_ship["service"],
         "shipping_provider": best_ship["provider"],
         "shipping_cost": best_ship["cost"],
         "shipping_savings_vs_default": max(0.0, ship_opt["savings_vs_marketplace_default"]),
         "tracking_number": tracking_number,
+        "tracking_is_real": tracking_is_real,
+        "external_order_id": external_order_id,
+        "external_order_url": external_order_url,
         "net_payout": net_payout,
         "created_at": now,
     }
@@ -1186,9 +1201,10 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
             sale_price, buyer_shipping_paid, estimated_tax,
             marketplace_fee_total, marketplace_fee_breakdown_json,
             shipping_carrier, shipping_service, shipping_provider, shipping_cost,
-            shipping_savings_vs_default, tracking_number, net_payout,
+            shipping_savings_vs_default, tracking_number, tracking_is_real,
+            external_order_id, external_order_url, net_payout,
             label_pdf_path, insert_pdf_path, receipt_pdf_path, email_eml_path, email_sent, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             order_id,
@@ -1216,6 +1232,9 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
             order_dict["shipping_cost"],
             order_dict["shipping_savings_vs_default"],
             tracking_number,
+            tracking_is_real,
+            external_order_id,
+            external_order_url,
             net_payout,
             mats["label_pdf_path"],
             mats["insert_pdf_path"],

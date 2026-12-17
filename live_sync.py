@@ -1056,6 +1056,59 @@ def _match_local_item(
     return None
 
 
+def build_marketplace_order_url(
+    marketplace_id: str,
+    external_order_id: str,
+    raw_order: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Return the official marketplace order / shipping-label page URL (strictly http/https)."""
+    mp = str(marketplace_id or "").strip().lower()
+    raw = raw_order or {}
+    ext = str(external_order_id or "").strip()
+
+    if mp == "reverb":
+        links = raw.get("_links") or {}
+        for key in ("purchase_shipping_label", "web"):
+            href = str((links.get(key) or {}).get("href") or "").strip()
+            if href.startswith(("http://", "https://")):
+                return href
+        return f"https://reverb.com/my/selling/orders/{urllib.parse.quote(ext)}" if ext else "https://reverb.com/my/selling/orders"
+
+    if mp == "ebay":
+        base_oid = str(raw.get("orderId") or raw.get("OrderID") or "").strip()
+        if not base_oid and ext:
+            base_oid = ext
+        if base_oid:
+            return f"https://www.ebay.com/sh/ord/details?orderid={urllib.parse.quote(base_oid)}"
+        return "https://www.ebay.com/sh/ord/?filter=status:AWAITING_SHIPMENT"
+
+    if mp == "etsy":
+        receipt_id = str(raw.get("receipt_id") or (ext.split("-", 1)[0] if ext else "")).strip()
+        if receipt_id:
+            return f"https://www.etsy.com/your/orders/sold?order_id={urllib.parse.quote(receipt_id)}"
+        return "https://www.etsy.com/your/orders/sold"
+
+    if mp == "depop":
+        return "https://www.depop.com/sellinghub/sold-items/"
+
+    return ""
+
+
+def _clean_external_order_display_id(
+    marketplace_id: str,
+    external_order_id: str,
+    raw_order: Optional[Dict[str, Any]] = None,
+) -> str:
+    mp = str(marketplace_id or "").strip().lower()
+    raw = raw_order or {}
+    ext = str(external_order_id or "").strip()
+    if mp == "ebay":
+        return str(raw.get("orderId") or raw.get("OrderID") or ext).strip()
+    if mp == "etsy":
+        return str(raw.get("receipt_id") or (ext.split("-", 1)[0] if ext else "")).strip()
+    return ext
+
+
 def _process_external_order_event(
     marketplace_id: str,
     external_order_id: str,
@@ -1083,6 +1136,14 @@ def _process_external_order_event(
     if not item:
         return None
 
+    display_ext_id = _clean_external_order_display_id(marketplace_id, external_order_id, raw_order)
+    order_url = build_marketplace_order_url(marketplace_id, external_order_id, raw_order)
+    enriched_buyer: Dict[str, Any] = {
+        **buyer_info,
+        "external_order_id": display_ext_id,
+        "external_order_url": order_url,
+    }
+
     now = time.time()
     if existing:
         ex = row_to_dict(existing)
@@ -1093,7 +1154,7 @@ def _process_external_order_event(
                     "item_id": item["id"],
                     "marketplace_id": marketplace_id,
                     "reservation_id": ex.get("reservation_id"),
-                    **buyer_info,
+                    **enriched_buyer,
                 },
                 db_path=db_path,
                 materials_dir=materials_dir,
@@ -1114,6 +1175,37 @@ def _process_external_order_event(
                 (now, ex["id"], uid),
             )
             return {"action": "released_cancelled_checkout", "item_sku": item["sku"]}
+
+        # Backfill real carrier/tracking/order URL onto already-paid local order if newly available on marketplace
+        if ex["order_state"] == "paid" and ex.get("local_order_id"):
+            ord_row = conn.execute(
+                "SELECT external_order_id, external_order_url, tracking_number, tracking_is_real, shipping_carrier FROM orders WHERE id = ? AND user_id = ?",
+                (ex["local_order_id"], uid),
+            ).fetchone()
+            if ord_row:
+                upd_cols: List[str] = []
+                upd_vals: List[Any] = []
+                if display_ext_id and not str(ord_row["external_order_id"] or "").strip():
+                    upd_cols.append("external_order_id = ?")
+                    upd_vals.append(display_ext_id)
+                if order_url and order_url != str(ord_row["external_order_url"] or "").strip():
+                    upd_cols.append("external_order_url = ?")
+                    upd_vals.append(order_url)
+                real_trk = str(buyer_info.get("tracking_number") or "").strip()
+                real_car = str(buyer_info.get("shipping_carrier") or "").strip()
+                if real_trk and (not int(ord_row["tracking_is_real"] or 0) or real_trk != str(ord_row["tracking_number"] or "").strip()):
+                    upd_cols.extend(["tracking_number = ?", "tracking_is_real = 1"])
+                    upd_vals.append(real_trk)
+                    if real_car:
+                        upd_cols.append("shipping_carrier = ?")
+                        upd_vals.append(real_car)
+                if upd_cols:
+                    upd_vals.extend([ex["local_order_id"], uid])
+                    conn.execute(f"UPDATE orders SET {', '.join(upd_cols)} WHERE id = ? AND user_id = ?", upd_vals)
+                    conn.execute(
+                        "UPDATE external_orders_processed SET raw_order_json = ?, processed_at = ? WHERE id = ? AND user_id = ?",
+                        (json.dumps(raw_order), now, ex["id"], uid),
+                    )
         return None
 
     # Brand new external order event
@@ -1152,7 +1244,7 @@ def _process_external_order_event(
     if order_state == "paid":
         try:
             order = create_order_and_materials(
-                {"item_id": item["id"], "marketplace_id": marketplace_id, **buyer_info},
+                {"item_id": item["id"], "marketplace_id": marketplace_id, **enriched_buyer},
                 db_path=db_path,
                 materials_dir=materials_dir,
             )
@@ -1251,6 +1343,12 @@ def poll_live_marketplace_orders(
                         buyer_info["buyer_shipping_paid"] = float(ship_amt_raw)
                     except (TypeError, ValueError):
                         pass
+                rev_tracking = str(ord_obj.get("shipping_code") or "").strip()
+                rev_carrier = str(ord_obj.get("shipping_provider") or "").strip()
+                if rev_tracking:
+                    buyer_info["tracking_number"] = rev_tracking
+                if rev_carrier:
+                    buyer_info["shipping_carrier"] = rev_carrier
                 rev_ext_id, rev_sku = _extract_reverb_order_identifiers(ord_obj)
                 res = _process_external_order_event(
                     marketplace_id="reverb",
@@ -1363,7 +1461,15 @@ def poll_live_marketplace_orders(
                 else:
                     continue
                 addr_el = ord_el.find("e:ShippingAddress", namespaces=ns)
-                buyer_info = {
+                eb_tracking = (
+                    ord_el.findtext(".//e:ShippingDetails/e:ShipmentTrackingDetails/e:ShipmentTrackingNumber", default="", namespaces=ns)
+                    or ""
+                ).strip()
+                eb_carrier = (
+                    ord_el.findtext(".//e:ShippingDetails/e:ShipmentTrackingDetails/e:ShippingCarrierUsed", default="", namespaces=ns)
+                    or ""
+                ).strip()
+                buyer_info: Dict[str, Any] = {
                     "buyer_name": (addr_el.findtext("e:Name", default="", namespaces=ns) if addr_el is not None else "") or "eBay Buyer",
                     "buyer_email": ord_el.findtext(".//e:Buyer/e:Email", default="buyer@ebay.local", namespaces=ns) or "buyer@ebay.local",
                     "ship_street": (addr_el.findtext("e:Street1", default="", namespaces=ns) if addr_el is not None else "") or "Pending",
@@ -1371,17 +1477,40 @@ def poll_live_marketplace_orders(
                     "ship_state": (addr_el.findtext("e:StateOrProvince", default="", namespaces=ns) if addr_el is not None else "") or "CA",
                     "ship_zip": (addr_el.findtext("e:PostalCode", default="", namespaces=ns) if addr_el is not None else "") or "90210",
                 }
+                if eb_tracking:
+                    buyer_info["tracking_number"] = eb_tracking
+                if eb_carrier:
+                    buyer_info["shipping_carrier"] = eb_carrier
                 for tx in ord_el.findall(".//e:TransactionArray/e:Transaction", namespaces=ns):
                     item_id_eb = tx.findtext("e:Item/e:ItemID", default="", namespaces=ns)
                     sku_eb = tx.findtext("e:Item/e:SKU", default="", namespaces=ns)
+                    tx_tracking = (
+                        tx.findtext(".//e:ShippingDetails/e:ShipmentTrackingDetails/e:ShipmentTrackingNumber", default="", namespaces=ns)
+                        or eb_tracking
+                    ).strip()
+                    tx_carrier = (
+                        tx.findtext(".//e:ShippingDetails/e:ShipmentTrackingDetails/e:ShippingCarrierUsed", default="", namespaces=ns)
+                        or eb_carrier
+                    ).strip()
+                    tx_buyer = dict(buyer_info)
+                    if tx_tracking:
+                        tx_buyer["tracking_number"] = tx_tracking
+                    if tx_carrier:
+                        tx_buyer["shipping_carrier"] = tx_carrier
                     res = _process_external_order_event(
                         marketplace_id="ebay",
                         external_order_id=oid,
                         external_listing_id=item_id_eb,
                         sku=sku_eb,
                         order_state=norm_state,
-                        buyer_info=buyer_info,
-                        raw_order={"OrderID": oid, "OrderStatus": ostatus, "AmountPaid": paid_amt},
+                        buyer_info=tx_buyer,
+                        raw_order={
+                            "OrderID": oid,
+                            "OrderStatus": ostatus,
+                            "AmountPaid": paid_amt,
+                            "tracking_number": tx_tracking,
+                            "shipping_carrier": tx_carrier,
+                        },
                         db_path=db_path,
                         materials_dir=materials_dir,
                     )
@@ -1414,6 +1543,13 @@ def poll_live_marketplace_orders(
                     norm_state = "awaiting_payment"
                 else:
                     continue
+                et_tracking = ""
+                et_carrier = ""
+                for sh in rec.get("shipments") or []:
+                    if sh.get("tracking_code"):
+                        et_tracking = str(sh["tracking_code"]).strip()
+                        et_carrier = str(sh.get("carrier_name") or "").strip()
+                        break
                 for tx in rec.get("transactions", []):
                     buyer_info = {
                         "buyer_name": rec.get("name") or "Etsy Buyer",
@@ -1423,6 +1559,10 @@ def poll_live_marketplace_orders(
                         "ship_state": rec.get("state") or "NY",
                         "ship_zip": rec.get("zip") or "10001",
                     }
+                    if et_tracking:
+                        buyer_info["tracking_number"] = et_tracking
+                    if et_carrier:
+                        buyer_info["shipping_carrier"] = et_carrier
                     res = _process_external_order_event(
                         marketplace_id="etsy",
                         external_order_id=f"{rec['receipt_id']}-{tx.get('transaction_id', '1')}",
@@ -1463,6 +1603,8 @@ def poll_live_marketplace_orders(
                     continue
                 addr = ord_obj.get("buyer_address") or {}
                 purchase_id = str(ord_obj.get("purchase_id") or "")
+                dp_tracking = str(ord_obj.get("tracking_number") or "").strip()
+                dp_carrier = str(ord_obj.get("shipping_provider") or "").strip()
                 for li in ord_obj.get("line_items") or []:
                     buyer_info = {
                         "buyer_name": addr.get("name") or "Depop Buyer",
@@ -1473,6 +1615,10 @@ def poll_live_marketplace_orders(
                         "ship_zip": addr.get("postal_code") or "90210",
                         "sale_price": float(li.get("sold_price") or 0) or None,
                     }
+                    if dp_tracking:
+                        buyer_info["tracking_number"] = dp_tracking
+                    if dp_carrier:
+                        buyer_info["shipping_carrier"] = dp_carrier
                     res = _process_external_order_event(
                         marketplace_id="depop",
                         external_order_id=f"{purchase_id}-{li.get('purchase_item_id', '1')}",

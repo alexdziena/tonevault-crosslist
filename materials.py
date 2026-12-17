@@ -177,36 +177,42 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
 
     date_str = dt.datetime.fromtimestamp(order["created_at"]).strftime("%Y-%m-%d %H:%M")
 
-    # 1. 4x6" Thermal Shipping Label PDF (288 x 432 pt)
+    # 1. 4x6" Reference Shipping Label PDF (288 x 432 pt) — clearly marked NOT VALID POSTAGE
+    is_real_tracking = bool(order.get("tracking_is_real"))
     label_pdf = SimplePDFBuilder(width=288, height=432)
     label_pdf.rect(10, 10, 268, 412, stroke_rgb=(0.1, 0.1, 0.1), line_width=1.4)
-    label_pdf.rect(10, 362, 268, 60, fill_rgb=(0.07, 0.07, 0.07))
-    label_pdf.text(20, 398, f"{order['shipping_carrier'].upper()} - {order['shipping_service'][:28]}",
-                   size=11, bold=True, rgb=(1, 1, 1))
-    label_pdf.text(20, 376, f"Via {order['shipping_provider']} | Wt: {item['weight_lbs']:.1f} lb | "
+    label_pdf.rect(10, 356, 268, 66, fill_rgb=(0.07, 0.07, 0.07))
+    label_pdf.text(20, 405, "REFERENCE LABEL - NOT VALID POSTAGE", size=9, bold=True, rgb=(0.98, 0.72, 0.25))
+    label_pdf.text(20, 386, f"{order['shipping_carrier'].upper()} - {order['shipping_service'][:28]}",
+                   size=10, bold=True, rgb=(1, 1, 1))
+    label_pdf.text(20, 368, f"Via {order['shipping_provider']} | Wt: {item['weight_lbs']:.1f} lb | "
                             f"{item['length_in']:.0f}x{item['width_in']:.0f}x{item['height_in']:.0f}\"",
                    size=8, rgb=(0.24, 0.81, 0.56))
 
-    label_pdf.text(20, 342, "SHIP FROM:", size=7, bold=True, rgb=(0.35, 0.35, 0.40))
-    label_pdf.text(20, 329, item.get("seller_name", "SellEverything Seller"), size=9, bold=True)
-    label_pdf.text(20, 317, f"Origin ZIP {item.get('origin_zip', '37203')}", size=9)
-    label_pdf.line(16, 305, 272, 305, width=0.8)
+    label_pdf.text(20, 340, "SHIP FROM:", size=7, bold=True, rgb=(0.35, 0.35, 0.40))
+    label_pdf.text(20, 327, item.get("seller_name", "SellEverything Seller"), size=9, bold=True)
+    label_pdf.text(20, 315, f"Origin ZIP {item.get('origin_zip', '37203')}", size=9)
+    label_pdf.line(16, 303, 272, 303, width=0.8)
 
-    label_pdf.text(20, 288, "SHIP TO:", size=8, bold=True, rgb=(0.35, 0.35, 0.40))
-    label_pdf.text(20, 270, order["buyer_name"], size=12, bold=True)
-    label_pdf.text(20, 254, order["ship_street"], size=10)
-    label_pdf.text(20, 238, f"{order['ship_city']}, {order['ship_state']} {order['ship_zip']}", size=11, bold=True)
-    label_pdf.line(16, 222, 272, 222, width=1.2)
+    label_pdf.text(20, 286, "SHIP TO:", size=8, bold=True, rgb=(0.35, 0.35, 0.40))
+    label_pdf.text(20, 268, order["buyer_name"], size=12, bold=True)
+    label_pdf.text(20, 252, order["ship_street"], size=10)
+    label_pdf.text(20, 236, f"{order['ship_city']}, {order['ship_state']} {order['ship_zip']}", size=11, bold=True)
+    label_pdf.line(16, 220, 272, 220, width=1.2)
 
-    label_pdf.text(20, 204, f"ORDER #: {order['order_number']}", size=9, bold=True)
+    ext_ord = str(order.get("external_order_id") or "").strip()
+    ord_hdr = f"ORDER #: {order['order_number']}" + (f" ({ext_ord})" if ext_ord else "")
+    label_pdf.text(20, 204, ord_hdr[:42], size=9, bold=True)
     label_pdf.text(20, 190, f"SKU: {item['sku']}  |  CHANNEL: {marketplace_name}", size=8)
     label_pdf.text(20, 176, f"ITEM: {item['title'][:38]}", size=8)
 
     label_pdf.rect(18, 52, 252, 108, stroke_rgb=(0.15, 0.15, 0.15), line_width=0.9)
-    label_pdf.text(26, 144, "CARRIER TRACKING #", size=8, bold=True)
+    trk_heading = "CARRIER TRACKING #" if is_real_tracking else "REFERENCE # (NOT PAID POSTAGE)"
+    label_pdf.text(26, 144, trk_heading, size=8, bold=True)
     label_pdf.barcode(26, 76, 236, 58, order["tracking_number"])
     label_pdf.text(32, 60, order["tracking_number"], size=10, bold=True)
-    label_pdf.text(20, 24, f"Printed {date_str} | Optimized Shipping Rate: ${order['shipping_cost']:.2f}", size=7)
+    label_pdf.text(20, 32, "Buy official postage on marketplace or carrier before shipping.", size=7, bold=True, rgb=(0.65, 0.18, 0.18))
+    label_pdf.text(20, 20, f"Printed {date_str} | Est. Rate: ${order['shipping_cost']:.2f}", size=7)
 
     label_path = order_dir / "shipping_label.pdf"
     label_path.write_bytes(label_pdf.build())
@@ -347,7 +353,7 @@ def render_email_receipt_html(order: Dict[str, Any], item: Dict[str, Any], marke
     </div>
     <div style="padding:24px 28px;">
       <p style="margin-top:0;">Hi {html.escape(order['buyer_name'])},</p>
-      <p>Thank you for purchasing from <strong>{html.escape(item.get('seller_name', 'ToneVault Used Gear'))}</strong>. Your gear is packed and your shipping label has been generated.</p>
+      <p>Thank you for purchasing from <strong>{html.escape(item.get('seller_name', 'SellEverything Seller'))}</strong>. Your order has been recorded and packing details are below.</p>
       <div style="background:#F7F2FA;border-radius:12px;padding:16px;margin:18px 0;">
         <div style="font-weight:600;font-size:15px;">{html.escape(item['title'])}</div>
         <div style="font-size:13px;color:#49454F;margin-top:4px;">
@@ -372,29 +378,42 @@ def render_email_receipt_html(order: Dict[str, Any], item: Dict[str, Any], marke
 
 
 def render_printable_html(kind: str, order: Dict[str, Any], item: Dict[str, Any], marketplace_name: str) -> str:
-    """Render printable browser HTML for label, packing insert, or receipt."""
+    """Render printable browser HTML for reference label, packing insert, or receipt."""
     date_str = dt.datetime.fromtimestamp(order["created_at"]).strftime("%Y-%m-%d %H:%M")
     if kind == "email":
         return render_email_receipt_html(order, item, marketplace_name, date_str)
     if kind == "label":
+        is_real = bool(order.get("tracking_is_real"))
+        ext_url = str(order.get("external_order_url") or "").strip()
+        official_banner = (
+            f'<a class="no-print" href="{html.escape(ext_url)}" target="_blank" rel="noopener" '
+            f'style="display:inline-block;margin-bottom:12px;margin-left:8px;padding:8px 16px;background:#10b981;color:#052e16;text-decoration:none;border-radius:6px;font-weight:700;">'
+            f'Open Official Order &amp; Buy/Print Postage on {html.escape(marketplace_name)} &rarr;</a>'
+            if ext_url.startswith(("http://", "https://"))
+            else ""
+        )
+        trk_label = "CARRIER TRACKING #" if is_real else "REFERENCE # (NOT PAID POSTAGE)"
         bars = "".join(
             f'<span style="display:inline-block;height:56px;width:{2 if int(h,16)%2 else 4}px;background:#111;margin-right:2px;"></span>'
             for h in hashlib.sha256(order["tracking_number"].encode()).hexdigest()[:36]
         )
-        return f"""<!DOCTYPE html><html><head><title>Label {html.escape(order['order_number'])}</title>
+        return f"""<!DOCTYPE html><html><head><title>Reference Label (Not Postage) {html.escape(order['order_number'])}</title>
 <style>body{{font-family:Roboto,Arial,sans-serif;padding:20px;background:#f4f4f6}}.label{{width:4in;min-height:6in;background:#fff;border:2px solid #111;padding:16px;box-sizing:border-box}}@media print{{body{{padding:0;background:#fff}}.no-print{{display:none}}}}</style>
-</head><body><button class="no-print" onclick="window.print()" style="margin-bottom:12px;padding:8px 16px;">Print 4x6 Label</button>
-<div class="label"><div style="background:#111;color:#fff;padding:10px;font-weight:700">{html.escape(order['shipping_carrier'])} - {html.escape(order['shipping_service'])}</div>
-<p style="font-size:12px"><strong>FROM:</strong> {html.escape(item.get('seller_name','ToneVault Used Gear'))}, Nashville TN {html.escape(item.get('origin_zip','37203'))}</p><hr>
+</head><body><button class="no-print" onclick="window.print()" style="margin-bottom:12px;padding:8px 16px;">Print 4x6 Reference Label</button>{official_banner}
+<div class="label">
+<div style="background:#f59e0b;color:#111;padding:6px 10px;font-weight:800;font-size:11px;text-align:center;letter-spacing:0.5px;">REFERENCE LABEL &mdash; NOT VALID POSTAGE</div>
+<div style="background:#111;color:#fff;padding:10px;font-weight:700">{html.escape(order['shipping_carrier'])} - {html.escape(order['shipping_service'])}</div>
+<p style="font-size:12px"><strong>FROM:</strong> {html.escape(item.get('seller_name','SellEverything Seller'))}, Origin ZIP {html.escape(item.get('origin_zip','37203'))}</p><hr>
 <p style="font-size:16px"><strong>SHIP TO:</strong><br>{html.escape(order['buyer_name'])}<br>{html.escape(order['ship_street'])}<br>{html.escape(order['ship_city'])}, {html.escape(order['ship_state'])} {html.escape(order['ship_zip'])}</p><hr>
 <p style="font-size:12px">Order: {html.escape(order['order_number'])} | SKU: {html.escape(item['sku'])} | Wt: {item['weight_lbs']} lbs</p>
-<div style="border:1px solid #222;padding:12px;text-align:center;margin-top:20px"><div style="font-size:11px;font-weight:700;margin-bottom:6px">TRACKING #</div>{bars}<div style="font-family:monospace;font-weight:700;margin-top:6px">{html.escape(order['tracking_number'])}</div></div>
+<div style="border:1px solid #222;padding:12px;text-align:center;margin-top:14px"><div style="font-size:11px;font-weight:700;margin-bottom:6px">{trk_label}</div>{bars}<div style="font-family:monospace;font-weight:700;margin-top:6px">{html.escape(order['tracking_number'])}</div></div>
+<p style="font-size:10px;color:#991b1b;font-weight:700;margin-top:10px;text-align:center;">Buy official postage on {html.escape(marketplace_name)} or Pirate Ship before mailing.</p>
 </div></body></html>"""
     if kind == "insert":
         return f"""<!DOCTYPE html><html><head><title>Packing Insert {html.escape(order['order_number'])}</title>
 <style>body{{font-family:Roboto,Arial,sans-serif;max-width:720px;margin:24px auto;padding:24px;border:1px solid #ddd}}@media print{{.no-print{{display:none}}}}</style>
 </head><body><button class="no-print" onclick="window.print()" style="margin-bottom:12px;padding:8px 16px;">Print Packing Insert</button>
-<h1>{html.escape(item.get('seller_name','ToneVault Used Gear'))}</h1>
+<h1>{html.escape(item.get('seller_name','SellEverything Seller'))}</h1>
 <p>Order <strong>{html.escape(order['order_number'])}</strong> via {html.escape(marketplace_name)} &bull; {html.escape(date_str)}</p><hr>
 <h2>{html.escape(item['title'])}</h2>
 <p>Condition: <strong>{html.escape(item['condition'])}</strong> &bull; Serial #: <strong>{html.escape(item['serial_number'] or 'N/A')}</strong></p>

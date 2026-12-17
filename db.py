@@ -274,6 +274,9 @@ def init_db(db_path: Optional[Path] = None) -> None:
             shipping_cost REAL NOT NULL,
             shipping_savings_vs_default REAL NOT NULL DEFAULT 0.0,
             tracking_number TEXT NOT NULL,
+            tracking_is_real INTEGER NOT NULL DEFAULT 0,
+            external_order_id TEXT NOT NULL DEFAULT '',
+            external_order_url TEXT NOT NULL DEFAULT '',
             net_payout REAL NOT NULL,
             label_pdf_path TEXT NOT NULL,
             insert_pdf_path TEXT NOT NULL,
@@ -752,6 +755,89 @@ def init_db(db_path: Optional[Path] = None) -> None:
         )
         conn.execute("PRAGMA legacy_alter_table=OFF;")
         conn.execute("PRAGMA foreign_keys=ON;")
+
+    ord_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+    if "tracking_is_real" not in ord_cols:
+        conn.execute("ALTER TABLE orders ADD COLUMN tracking_is_real INTEGER NOT NULL DEFAULT 0")
+    if "external_order_id" not in ord_cols:
+        conn.execute("ALTER TABLE orders ADD COLUMN external_order_id TEXT NOT NULL DEFAULT ''")
+    if "external_order_url" not in ord_cols:
+        conn.execute("ALTER TABLE orders ADD COLUMN external_order_url TEXT NOT NULL DEFAULT ''")
+
+    # Non-destructive backfill for previously synced live marketplace orders
+    ext_linked = conn.execute(
+        """
+        SELECT e.marketplace_id, e.external_order_id, e.local_order_id, e.raw_order_json,
+               o.external_order_id AS ord_ext_id, o.external_order_url AS ord_ext_url, o.tracking_is_real
+        FROM external_orders_processed e
+        JOIN orders o ON o.id = e.local_order_id
+        WHERE e.local_order_id IS NOT NULL
+          AND (COALESCE(o.external_order_id, '') = '' OR COALESCE(o.external_order_url, '') = '' OR COALESCE(o.tracking_is_real, 0) = 0)
+        """
+    ).fetchall()
+    for er in ext_linked:
+        mp_id = str(er["marketplace_id"] or "").lower()
+        raw_ext_id = str(er["external_order_id"] or "").strip()
+        try:
+            raw_obj = json.loads(er["raw_order_json"] or "{}")
+        except Exception:
+            raw_obj = {}
+        clean_ext_id = raw_ext_id
+        ext_url = ""
+        real_trk = ""
+        real_carrier = ""
+        if mp_id == "reverb":
+            links = raw_obj.get("_links") or {}
+            cand_url = str(
+                (links.get("purchase_shipping_label") or {}).get("href")
+                or (links.get("web") or {}).get("href")
+                or ""
+            ).strip()
+            ext_url = cand_url if cand_url.startswith(("http://", "https://")) else (
+                f"https://reverb.com/my/selling/orders/{clean_ext_id}" if clean_ext_id else ""
+            )
+            real_trk = str(raw_obj.get("shipping_code") or "").strip()
+            real_carrier = str(raw_obj.get("shipping_provider") or "").strip()
+        elif mp_id == "ebay":
+            base_oid = str(raw_obj.get("orderId") or raw_obj.get("OrderID") or "").strip()
+            if not base_oid and clean_ext_id:
+                base_oid = clean_ext_id
+            clean_ext_id = base_oid
+            ext_url = f"https://www.ebay.com/sh/ord/details?orderid={base_oid}" if base_oid else "https://www.ebay.com/sh/ord/?filter=status:AWAITING_SHIPMENT"
+            real_trk = str(raw_obj.get("tracking_number") or "").strip()
+            real_carrier = str(raw_obj.get("shipping_carrier") or "").strip()
+        elif mp_id == "etsy":
+            receipt_id = str(raw_obj.get("receipt_id") or clean_ext_id.split("-", 1)[0]).strip()
+            clean_ext_id = receipt_id
+            ext_url = f"https://www.etsy.com/your/orders/sold?order_id={receipt_id}" if receipt_id else "https://www.etsy.com/your/orders/sold"
+            for sh in raw_obj.get("shipments") or []:
+                if sh.get("tracking_code"):
+                    real_trk = str(sh["tracking_code"]).strip()
+                    real_carrier = str(sh.get("carrier_name") or "").strip()
+                    break
+        elif mp_id == "depop":
+            ext_url = "https://www.depop.com/sellinghub/sold-items/"
+            real_trk = str(raw_obj.get("tracking_number") or "").strip()
+            real_carrier = str(raw_obj.get("shipping_provider") or "").strip()
+
+        updates: List[str] = []
+        params: List[Any] = []
+        if clean_ext_id and not str(er["ord_ext_id"] or "").strip():
+            updates.append("external_order_id = ?")
+            params.append(clean_ext_id)
+        if ext_url and not str(er["ord_ext_url"] or "").strip():
+            updates.append("external_order_url = ?")
+            params.append(ext_url)
+        if real_trk and not int(er["tracking_is_real"] or 0):
+            updates.append("tracking_number = ?")
+            params.append(real_trk)
+            updates.append("tracking_is_real = 1")
+            if real_carrier:
+                updates.append("shipping_carrier = ?")
+                params.append(real_carrier)
+        if updates:
+            params.append(er["local_order_id"])
+            conn.execute(f"UPDATE orders SET {', '.join(updates)} WHERE id = ?", params)
 
     # Self-healing repair: SQLite 3.26+ rewrites child FOREIGN KEY clauses to "*_legacy" when
     # a parent table is renamed without PRAGMA legacy_alter_table=ON. Repair any affected tables

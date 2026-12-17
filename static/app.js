@@ -2547,14 +2547,34 @@ function renderOrders() {
   const orders = state.data.orders;
   const cards = orders.length
     ? orders
-        .map(
-          (o) => `
+        .map((o) => {
+          const extId = String(o.external_order_id || '').trim();
+          const extUrl = String(o.external_order_url || '').trim();
+          const hasSafeExtUrl = /^https?:\/\//i.test(extUrl);
+          const isRealTracking = Boolean(o.tracking_is_real);
+          const mpName = o.marketplace_name || o.marketplace_id || 'Marketplace';
+          const extBadge = extId
+            ? `<span class="badge badge-secondary mono">${esc(mpName)} #${esc(extId)}</span>`
+            : '';
+          const trackingHtml = isRealTracking
+            ? `<div class="mono" style="font-size:12px;margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span>Carrier Tracking (${esc(o.shipping_carrier || 'Carrier')}): <strong>${esc(o.tracking_number)}</strong></span>
+                <span class="badge badge-success" style="font-size:10px;">Verified from ${esc(mpName)}</span>
+              </div>`
+            : `<div class="mono" style="font-size:12px;margin-top:4px;color:var(--md-sys-color-on-surface-variant);">
+                Ref #: ${esc(o.tracking_number)} <span style="font-family:inherit;">(No paid carrier label yet — buy official postage on ${esc(mpName)} or Pirate Ship)</span>
+              </div>`;
+          const officialLabelBtn = hasSafeExtUrl
+            ? `<a class="btn-link-pill btn-link-pill-primary" href="${esc(extUrl)}" target="_blank" rel="noopener" style="background:var(--md-sys-color-primary);color:var(--md-sys-color-on-primary);border-color:var(--md-sys-color-primary);font-weight:600;"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Open Order &amp; Get Label on ${esc(mpName)}</a>`
+            : '';
+          return `
           <div class="m3-card">
             <div class="card-top">
               <div>
                 <div class="mp-title-row">
                   <span class="mp-name">${esc(o.order_number)}</span>
-                  <span class="badge badge-primary">${esc(o.marketplace_name)}</span>
+                  <span class="badge badge-primary">${esc(mpName)}</span>
+                  ${extBadge}
                   <span class="badge badge-success">Net Payout: ${money(o.net_payout)}</span>
                 </div>
                 <div style="font-size:13px;margin-top:4px;"><strong>${esc(o.item_title)}</strong> (${esc(o.item_sku)})</div>
@@ -2567,29 +2587,30 @@ function renderOrders() {
             <div class="fee-box">
               <div>Sale: <strong>${money(o.sale_price)}</strong> + Buyer Shipping: <strong>${money(o.buyer_shipping_paid)}</strong> &bull;
               Marketplace Fees: <strong style="color:var(--md-sys-color-error);">-${money(o.marketplace_fee_total)}</strong> &bull;
-              Label (${esc(o.shipping_provider)}): <strong>-${money(o.shipping_cost)}</strong>
+              Est. Shipping (${esc(o.shipping_provider)}): <strong>-${money(o.shipping_cost)}</strong>
               (Saved ${money(o.shipping_savings_vs_default)} vs default)</div>
-              <div class="mono" style="font-size:12px;margin-top:4px;">Tracking #: ${esc(o.tracking_number)}</div>
+              ${trackingHtml}
             </div>
 
             <div class="btn-row">
-              <a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/label.pdf" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">picture_as_pdf</span>Label PDF</a>
-              <a class="btn-link-pill" href="/api/orders/${esc(o.id)}/materials/label.html" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">print</span>Print Label</a>
+              ${officialLabelBtn}
+              <a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/label.pdf" target="_blank" rel="noopener" title="Offline reference label only — not valid paid postage"><span class="material-symbols-rounded" aria-hidden="true">picture_as_pdf</span>Ref Label PDF (Not Postage)</a>
+              <a class="btn-link-pill" href="/api/orders/${esc(o.id)}/materials/label.html" target="_blank" rel="noopener" title="Offline reference label only — not valid paid postage"><span class="material-symbols-rounded" aria-hidden="true">print</span>Print Ref Label</a>
               <a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/insert.pdf" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">description</span>Insert PDF</a>
               <a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/receipt.pdf" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">receipt</span>Receipt PDF</a>
               <md-filled-button class="btn-preview-email" data-order="${esc(o.id)}" style="--md-filled-button-container-height:34px;"><md-icon slot="icon">mail</md-icon>Preview Email Receipt</md-filled-button>
               <a class="btn-link-pill" href="/api/orders/${esc(o.id)}/materials/email.eml" download><span class="material-symbols-rounded" aria-hidden="true">download</span>.EML</a>
             </div>
-          </div>`
-        )
+          </div>`;
+        })
         .join('')
-    : `<div class="m3-card">No orders completed yet. Click <strong>Record Sale &amp; Generate Materials</strong> to complete a sale and generate printable PDF labels, inserts, receipts, and email receipts.</div>`;
+    : `<div class="m3-card">No orders completed yet. Click <strong>Record Sale &amp; Generate Materials</strong> to complete a sale and generate packing inserts, receipts, email receipts, and reference labels.</div>`;
 
   document.getElementById('panel-orders').innerHTML = `
     <div class="section-header">
       <div>
         <h2>Completed Orders &amp; Fulfillment Materials</h2>
-        <div class="section-sub">Every sale automatically generates a 4x6" shipping label PDF, gear care packing insert PDF, itemized receipt PDF, and MIME email receipt.</div>
+        <div class="section-sub">Synced channel orders include a 1-click link to buy/print official postage on Reverb, eBay, or Etsy, alongside real tracking numbers, packing inserts, itemized receipts, and local reference labels (not postage).</div>
       </div>
       <md-filled-button id="btn-new-order">
         <md-icon slot="icon">point_of_sale</md-icon>

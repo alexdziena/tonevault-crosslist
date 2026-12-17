@@ -10,6 +10,12 @@ if [[ "${EUID}" -ne 0 ]]; then
 fi
 
 APP_DIR="/opt/tonevault"
+LOCK_FILE="${LOCK_FILE:-/run/tonevault-deploy.lock}"
+
+if [[ "${TONEVAULT_DEPLOY_LOCK_HELD:-0}" != "1" ]]; then
+  exec 9>"$LOCK_FILE"
+  flock 9
+fi
 
 echo "==> Taking pre-deploy SQLite backup"
 systemctl start tonevault-backup.service
@@ -28,8 +34,13 @@ cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.service" /etc/systemd/system/t
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.timer" /etc/systemd/system/tonevault-backup.timer
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-supabase-ping.service" /etc/systemd/system/tonevault-supabase-ping.service
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-supabase-ping.timer" /etc/systemd/system/tonevault-supabase-ping.timer
+cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-autodeploy.service" /etc/systemd/system/tonevault-autodeploy.service
+cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-autodeploy.timer" /etc/systemd/system/tonevault-autodeploy.timer
 systemctl daemon-reload
 systemctl enable --now tonevault-supabase-ping.timer
+if [[ "${ENABLE_AUTODEPLOY:-1}" == "1" ]]; then
+  systemctl enable --now tonevault-autodeploy.timer
+fi
 systemctl restart tonevault.service
 
 echo "==> Checking /healthz"

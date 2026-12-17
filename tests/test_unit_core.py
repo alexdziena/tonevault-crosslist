@@ -3551,3 +3551,104 @@ def test_init_db_repairs_broken_items_legacy_foreign_keys_non_destructively(tmp_
     close_connections()
 
 
+def test_gcp_autodeploy_script_fast_forward_lock_and_divergence_guard(tmp_path: Path) -> None:
+    """Verify deploy/gcp-e2-micro/auto-deploy.sh polling, fast-forward deploy, flock guard, and divergence refusal."""
+    import fcntl
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    deploy_dir = repo_root / "deploy" / "gcp-e2-micro"
+    auto_script = deploy_dir / "auto-deploy.sh"
+    assert auto_script.exists() and os.access(auto_script, os.X_OK)
+
+    # Syntax-check all shell scripts and verify systemd units exist
+    for script_name in ("auto-deploy.sh", "update.sh", "bootstrap.sh"):
+        chk = subprocess.run(["bash", "-n", str(deploy_dir / script_name)], capture_output=True, text=True)
+        assert chk.returncode == 0, f"bash -n failed for {script_name}: {chk.stderr}"
+    timer_txt = (deploy_dir / "tonevault-autodeploy.timer").read_text(encoding="utf-8")
+    svc_txt = (deploy_dir / "tonevault-autodeploy.service").read_text(encoding="utf-8")
+    assert "OnUnitInactiveSec=60s" in timer_txt
+    assert "ExecStart=/opt/tonevault/deploy/gcp-e2-micro/auto-deploy.sh" in svc_txt
+
+    # Create isolated bare remote + working checkout + secondary pusher clone
+    remote_dir = tmp_path / "origin.git"
+    app_dir = tmp_path / "app"
+    pusher_dir = tmp_path / "pusher"
+    lock_file = tmp_path / "deploy.lock"
+    marker_file = tmp_path / "update_calls.log"
+    fake_update = tmp_path / "fake_update.sh"
+    fake_update.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "called:$TONEVAULT_DEPLOY_LOCK_HELD" >> "{marker_file}"
+git -C "{app_dir}" pull --ff-only origin main >/dev/null
+""",
+        encoding="utf-8",
+    )
+    fake_update.chmod(0o755)
+
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(remote_dir)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(remote_dir), str(pusher_dir)], check=True, capture_output=True)
+    (pusher_dir / "README.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(pusher_dir), "add", "."], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(pusher_dir), "commit", "-m", "init"], check=True, env=git_env, capture_output=True)
+    subprocess.run(["git", "-C", str(pusher_dir), "push", "-u", "origin", "main"], check=True, env=git_env, capture_output=True)
+    subprocess.run(["git", "clone", "-b", "main", str(remote_dir), str(app_dir)], check=True, capture_output=True)
+
+    run_env = {
+        **git_env,
+        "APP_DIR": str(app_dir),
+        "UPDATE_SCRIPT": str(fake_update),
+        "LOCK_FILE": str(lock_file),
+        "RUN_AS_USER": "",
+    }
+
+    # 1. Up-to-date checkout -> silent no-op
+    r1 = subprocess.run(["bash", str(auto_script)], env=run_env, capture_output=True, text=True)
+    assert r1.returncode == 0
+    assert not marker_file.exists()
+
+    # 2. Push new commit -> detects new commit and invokes update.sh with TONEVAULT_DEPLOY_LOCK_HELD=1
+    (pusher_dir / "README.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(pusher_dir), "commit", "-am", "v2"], check=True, env=git_env, capture_output=True)
+    subprocess.run(["git", "-C", str(pusher_dir), "push", "origin", "main"], check=True, env=git_env, capture_output=True)
+
+    r2 = subprocess.run(["bash", str(auto_script)], env=run_env, capture_output=True, text=True)
+    assert r2.returncode == 0, r2.stderr
+    assert marker_file.read_text(encoding="utf-8").strip().splitlines() == ["called:1"]
+    assert (app_dir / "README.txt").read_text(encoding="utf-8") == "v2\n"
+
+    # 3. Subsequent tick with no new commits -> no duplicate deploy
+    r3 = subprocess.run(["bash", str(auto_script)], env=run_env, capture_output=True, text=True)
+    assert r3.returncode == 0
+    assert len(marker_file.read_text(encoding="utf-8").strip().splitlines()) == 1
+
+    # 4. Contended flock -> exits 0 immediately without deploying even when origin/main is ahead
+    (pusher_dir / "README.txt").write_text("v3\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(pusher_dir), "commit", "-am", "v3"], check=True, env=git_env, capture_output=True)
+    subprocess.run(["git", "-C", str(pusher_dir), "push", "origin", "main"], check=True, env=git_env, capture_output=True)
+
+    with open(lock_file, "w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        r4 = subprocess.run(["bash", str(auto_script)], env=run_env, capture_output=True, text=True)
+        assert r4.returncode == 0
+        assert len(marker_file.read_text(encoding="utf-8").strip().splitlines()) == 1
+        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    # 5. Diverged local commit -> refuses non-fast-forward deploy with exit code 1
+    (app_dir / "LOCAL_ONLY.txt").write_text("local\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(app_dir), "add", "LOCAL_ONLY.txt"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(app_dir), "commit", "-m", "local diverge"], check=True, env=git_env, capture_output=True)
+
+    r5 = subprocess.run(["bash", str(auto_script)], env=run_env, capture_output=True, text=True)
+    assert r5.returncode == 1
+    assert "refusing non-fast-forward deploy" in r5.stderr
+    assert len(marker_file.read_text(encoding="utf-8").strip().splitlines()) == 1

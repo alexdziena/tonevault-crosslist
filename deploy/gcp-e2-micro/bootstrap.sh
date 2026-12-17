@@ -57,16 +57,19 @@ else
   echo "==> Preserving existing $CONF_DIR/env"
 fi
 
-echo "==> Installing systemd service, daily SQLite backup timer & Supabase keep-alive timer"
+echo "==> Installing systemd service, backup timer, Supabase keep-alive timer & auto-deploy timer"
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault.service" /etc/systemd/system/tonevault.service
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.service" /etc/systemd/system/tonevault-backup.service
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.timer" /etc/systemd/system/tonevault-backup.timer
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-supabase-ping.service" /etc/systemd/system/tonevault-supabase-ping.service
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-supabase-ping.timer" /etc/systemd/system/tonevault-supabase-ping.timer
+cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-autodeploy.service" /etc/systemd/system/tonevault-autodeploy.service
+cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-autodeploy.timer" /etc/systemd/system/tonevault-autodeploy.timer
 systemctl daemon-reload
 systemctl enable --now tonevault.service
 systemctl enable --now tonevault-backup.timer
 systemctl enable --now tonevault-supabase-ping.timer
+systemctl enable --now tonevault-autodeploy.timer
 
 echo "==> Verifying local health endpoint"
 for _ in $(seq 1 15); do

@@ -119,10 +119,25 @@ sudo systemctl start tonevault
 
 ---
 
-## 7. Updating ToneVault Later
+## 7. Automatic & Manual Updates
 
-Whenever new verified commits are pushed to `main`:
+### Automatic 60-Second Auto-Deploy (Default)
+`bootstrap.sh` and `update.sh` install and enable `tonevault-autodeploy.timer`, which polls `origin/main` every 60 seconds (`auto-deploy.sh`, lock-protected and fast-forward-only). Whenever a new verified commit is pushed to `main`, it automatically runs `update.sh` (SQLite backup, fast-forward pull, systemd refresh, restart, and `/healthz` verification).
+
+Check auto-deploy status & logs:
 ```bash
-gcloud compute ssh tonevault --zone=us-west1-b --command="sudo bash /opt/tonevault/deploy/gcp-e2-micro/update.sh"
+systemctl status tonevault-autodeploy.timer
+journalctl -u tonevault-autodeploy -n 30 --no-pager
 ```
-This automatically runs a SQLite backup, fast-forwards `origin/main`, restarts `tonevault.service`, and verifies `/healthz`.
+
+Pause auto-deploy anytime:
+```bash
+sudo systemctl disable --now tonevault-autodeploy.timer
+```
+
+### Manual Update
+You can still trigger an immediate deploy anytime:
+```bash
+sudo bash /opt/tonevault/deploy/gcp-e2-micro/update.sh
+```
+This automatically runs a SQLite backup, fast-forwards `origin/main`, refreshes systemd timers, restarts `tonevault.service`, and verifies `/healthz`.

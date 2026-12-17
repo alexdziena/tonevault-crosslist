@@ -34,13 +34,13 @@ cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.service" /etc/systemd/system/t
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.timer" /etc/systemd/system/tonevault-backup.timer
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-supabase-ping.service" /etc/systemd/system/tonevault-supabase-ping.service
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-supabase-ping.timer" /etc/systemd/system/tonevault-supabase-ping.timer
-cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-autodeploy.service" /etc/systemd/system/tonevault-autodeploy.service
-cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-autodeploy.timer" /etc/systemd/system/tonevault-autodeploy.timer
+if [[ -f /etc/systemd/system/tonevault-autodeploy.timer || -f /etc/systemd/system/tonevault-autodeploy.service ]]; then
+  systemctl disable --now tonevault-autodeploy.timer 2>/dev/null || true
+  systemctl stop tonevault-autodeploy.service 2>/dev/null || true
+  rm -f /etc/systemd/system/tonevault-autodeploy.timer /etc/systemd/system/tonevault-autodeploy.service
+fi
 systemctl daemon-reload
 systemctl enable --now tonevault-supabase-ping.timer
-if [[ "${ENABLE_AUTODEPLOY:-1}" == "1" ]]; then
-  systemctl enable --now tonevault-autodeploy.timer
-fi
 systemctl restart tonevault.service
 
 echo "==> Checking /healthz"

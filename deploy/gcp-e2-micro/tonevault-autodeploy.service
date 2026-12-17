@@ -1,9 +1,0 @@
-[Unit]
-Description=ToneVault Crosslist Auto-Deploy from origin/main
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/opt/tonevault/deploy/gcp-e2-micro/auto-deploy.sh
-TimeoutStartSec=180

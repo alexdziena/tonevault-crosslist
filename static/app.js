@@ -2798,9 +2798,14 @@ document.getElementById('btn-run-poller').addEventListener('click', async () => 
   state.data = res.state;
   renderAll();
   const liveCount = res.live_orders?.processed?.length || 0;
-  showSnackbar(
-    `Poll complete: ${liveCount} live orders/holds, ${res.attribute_changes.length} attr edits, ${res.expired_holds.length} expired holds.`
-  );
+  const pollErrors = res.live_orders?.errors || [];
+  const summary = `Poll complete: ${liveCount} live orders/holds, ${res.attribute_changes.length} attr edits, ${res.expired_holds.length} expired holds.`;
+  if (pollErrors.length) {
+    const errText = pollErrors.map((e) => `${e.marketplace_id}: ${e.error}`).join(' | ');
+    showSnackbar(`${summary} Errors: ${errText}`, true);
+  } else {
+    showSnackbar(summary);
+  }
 });
 
 document.getElementById('btn-eng-cancel').addEventListener('click', () => document.getElementById('engagement-dialog').close());

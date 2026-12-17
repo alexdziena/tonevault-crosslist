@@ -949,32 +949,110 @@ def push_live_price_to_marketplace(
     return {"pushed": False, "reason": "unsupported"}
 
 
+_POLL_ERROR_LAST_LOGGED: Dict[Tuple[str, str, str], float] = {}
+
+
+def _extract_reverb_order_identifiers(ord_obj: Dict[str, Any]) -> Tuple[str, str]:
+    """Extract Reverb listing ID and SKU from a Selling Order payload.
+
+    Reverb's GET /api/my/orders/selling/* returns the listing ID under ``product_id``
+    (not ``listing_id``) and also exposes it in ``_links.listing.href`` / ``_links.web_listing.href``.
+    Listings without a custom seller SKU omit ``sku``; local Reverb imports synthesize ``REV-<id>``.
+    """
+    ext_id = str(ord_obj.get("product_id") or ord_obj.get("listing_id") or "").strip()
+    links = ord_obj.get("_links") or {}
+    if not ext_id:
+        for link_key, pat in (
+            ("listing", r"/listings/(\d+)"),
+            ("web_listing", r"/item/(\d+)"),
+            ("start_conversation", r"[?&]listing_id=(\d+)"),
+        ):
+            href = str((links.get(link_key) or {}).get("href") or "")
+            if href:
+                m = re.search(pat, href)
+                if m:
+                    ext_id = m.group(1)
+                    break
+    if ext_id and not ext_id.isdigit():
+        m_lead = re.match(r"^(\d+)(?:-|$)", ext_id)
+        if m_lead:
+            ext_id = m_lead.group(1)
+
+    sku = str(ord_obj.get("sku") or "").strip()
+    if not sku and ext_id:
+        sku = f"REV-{ext_id}"
+    return ext_id, sku
+
+
+def _norm_match_title(text: str) -> str:
+    cleaned = re.sub(r"^\s*\[test/demo\]\s*", "", str(text or "").strip().lower())
+    return re.sub(r"[^a-z0-9]+", " ", cleaned).strip()
+
+
 def _match_local_item(
     marketplace_id: str,
     external_listing_id: str,
     sku: str,
+    title: str = "",
     db_path: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
     uid = get_active_user_id()
     conn = get_connection(db_path)
-    if external_listing_id:
+    ext_clean = str(external_listing_id or "").strip()
+    if ext_clean:
         row = conn.execute(
             """
             SELECT i.* FROM items i
             JOIN item_marketplace_listings l ON l.item_id = i.id
             WHERE i.user_id = ? AND l.marketplace_id = ? AND l.external_listing_id = ?
             """,
-            (uid, marketplace_id, str(external_listing_id)),
+            (uid, marketplace_id, ext_clean),
         ).fetchone()
         if row:
             return row_to_dict(row)
-    if sku:
+        # Also handle stored listing IDs with trailing slugs (e.g. "12345-joyo") or listing_url containing the exact ID
+        id_pat = re.compile(rf"(?:^|[/?=&_-]){re.escape(ext_clean)}(?:$|[/?&#_-])")
+        cand_rows = conn.execute(
+            """
+            SELECT i.*, l.external_listing_id AS _ext_id, l.listing_url AS _lurl
+            FROM items i
+            JOIN item_marketplace_listings l ON l.item_id = i.id
+            WHERE i.user_id = ? AND l.marketplace_id = ?
+            """,
+            (uid, marketplace_id),
+        ).fetchall()
+        for cr in cand_rows:
+            d_cr = row_to_dict(cr)
+            stored_ext = str(d_cr.pop("_ext_id", "") or "").strip()
+            stored_url = str(d_cr.pop("_lurl", "") or "").strip()
+            if (stored_ext and id_pat.search(stored_ext)) or (stored_url and id_pat.search(stored_url)):
+                return d_cr
+
+    sku_candidates: List[str] = []
+    if sku and sku.strip():
+        sku_candidates.append(sku.strip())
+    if marketplace_id == "reverb" and ext_clean:
+        rev_synth = f"REV-{ext_clean}"
+        if rev_synth.lower() not in {s.lower() for s in sku_candidates}:
+            sku_candidates.append(rev_synth)
+    for cand_sku in sku_candidates:
         row = conn.execute(
             "SELECT * FROM items WHERE user_id = ? AND LOWER(sku) = LOWER(?)",
-            (uid, sku.strip()),
+            (uid, cand_sku),
         ).fetchone()
         if row:
             return row_to_dict(row)
+
+    # Safe unique normalized-title fallback for non-demo items when channel omits SKU/ID mapping
+    norm_t = _norm_match_title(title)
+    if norm_t:
+        all_items = conn.execute(
+            "SELECT * FROM items WHERE user_id = ? AND COALESCE(is_demo, 0) = 0",
+            (uid,),
+        ).fetchall()
+        title_matches = [row_to_dict(r) for r in all_items if _norm_match_title(r["title"]) == norm_t]
+        if len(title_matches) == 1:
+            return title_matches[0]
     return None
 
 
@@ -986,6 +1064,7 @@ def _process_external_order_event(
     order_state: str,  # 'awaiting_payment' | 'paid' | 'cancelled'
     buyer_info: Dict[str, Any],
     raw_order: Dict[str, Any],
+    title: str = "",
     db_path: Optional[Path] = None,
     materials_dir: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
@@ -1000,7 +1079,7 @@ def _process_external_order_event(
         (uid, marketplace_id, external_order_id),
     ).fetchone()
 
-    item = _match_local_item(marketplace_id, external_listing_id, sku, db_path=db_path)
+    item = _match_local_item(marketplace_id, external_listing_id, sku, title=title, db_path=db_path)
     if not item:
         return None
 
@@ -1113,7 +1192,7 @@ def poll_live_marketplace_orders(
     db_path: Optional[Path] = None,
     materials_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Poll Reverb, eBay, and Etsy for live sales, Awaiting Payment checkouts, and engagement stats."""
+    """Poll Reverb, eBay, Etsy, and Depop for live sales, Awaiting Payment checkouts, and engagement stats."""
     processed: List[Dict[str, Any]] = []
     errors: List[Dict[str, Any]] = []
 
@@ -1122,27 +1201,43 @@ def poll_live_marketplace_orders(
     if rev_cred:
         try:
             base = "https://sandbox.reverb.com/api" if rev_cred.get("use_sandbox") else "https://api.reverb.com/api"
-            _, raw = _http_request(
-                f"{base}/my/orders/selling/all?per_page=25",
-                headers={
-                    "Authorization": f"Bearer {rev_cred['access_token']}",
-                    "Accept-Version": "3.0",
-                    "Accept": "application/hal+json",
-                },
+            rev_headers = {
+                "Authorization": f"Bearer {rev_cred['access_token']}",
+                "Accept-Version": "3.0",
+                "Accept": "application/hal+json",
+            }
+            rev_orders_by_num: Dict[str, Dict[str, Any]] = {}
+            rev_endpoints = (
+                f"{base}/my/orders/selling/all?per_page=50",
+                f"{base}/my/orders/selling/awaiting_shipment",
+                f"{base}/my/orders/selling/unpaid",
             )
-            data = json.loads(raw)
-            for ord_obj in data.get("orders") or (data.get("_embedded") or {}).get("orders") or []:
-                st = (ord_obj.get("status") or "").lower()
-                if st in ("unpaid", "payment_pending", "awaiting_payment"):
+            primary_ok = False
+            for idx_ep, ep_url in enumerate(rev_endpoints):
+                try:
+                    _, raw = _http_request(ep_url, headers=rev_headers)
+                    data = json.loads(raw)
+                    primary_ok = primary_ok or (idx_ep == 0)
+                    for ord_obj in data.get("orders") or (data.get("_embedded") or {}).get("orders") or []:
+                        onum = str(ord_obj.get("order_number") or "").strip()
+                        if onum and onum not in rev_orders_by_num:
+                            rev_orders_by_num[onum] = ord_obj
+                except Exception:
+                    if idx_ep == 0 and not primary_ok:
+                        raise
+            for onum, ord_obj in rev_orders_by_num.items():
+                st = (ord_obj.get("status") or "").lower().strip()
+                if st in ("unpaid", "payment_pending", "awaiting_payment", "pending_review"):
                     norm_state = "awaiting_payment"
-                elif st in ("paid", "awaiting_shipment", "shipped", "picked_up", "received"):
+                elif st in ("paid", "awaiting_shipment", "shipped", "picked_up", "received", "completed"):
                     norm_state = "paid"
-                elif st in ("cancelled", "refunded"):
+                elif st in ("cancelled", "canceled", "refunded", "blocked"):
                     norm_state = "cancelled"
                 else:
                     continue
                 addr = ord_obj.get("shipping_address") or {}
-                buyer_info = {
+                ship_amt_raw = (ord_obj.get("shipping") or {}).get("amount")
+                buyer_info: Dict[str, Any] = {
                     "buyer_name": ord_obj.get("buyer_name") or addr.get("name") or "Reverb Buyer",
                     "buyer_email": ord_obj.get("buyer_email") or "buyer@reverb.local",
                     "ship_street": addr.get("street_address") or "Address Pending",
@@ -1151,21 +1246,34 @@ def poll_live_marketplace_orders(
                     "ship_zip": addr.get("postal_code") or "37203",
                     "sale_price": float((ord_obj.get("amount_product") or {}).get("amount") or 0) or None,
                 }
+                if ship_amt_raw not in (None, ""):
+                    try:
+                        buyer_info["buyer_shipping_paid"] = float(ship_amt_raw)
+                    except (TypeError, ValueError):
+                        pass
+                rev_ext_id, rev_sku = _extract_reverb_order_identifiers(ord_obj)
                 res = _process_external_order_event(
                     marketplace_id="reverb",
-                    external_order_id=str(ord_obj["order_number"]),
-                    external_listing_id=str(ord_obj.get("listing_id") or ""),
-                    sku=str(ord_obj.get("sku") or ""),
+                    external_order_id=onum,
+                    external_listing_id=rev_ext_id,
+                    sku=rev_sku,
                     order_state=norm_state,
                     buyer_info=buyer_info,
                     raw_order=ord_obj,
+                    title=str(ord_obj.get("title") or ""),
                     db_path=db_path,
                     materials_dir=materials_dir,
                 )
                 if res:
                     processed.append(res)
         except Exception as exc:
-            errors.append({"marketplace_id": "reverb", "error": str(exc)})
+            err_msg = str(exc)
+            if "HTTP 401" in err_msg or "HTTP 403" in err_msg:
+                err_msg = (
+                    f"{err_msg} — Ensure your Reverb Personal Access Token includes the "
+                    "'read_orders' scope in Reverb -> Account -> API & Integrations."
+                )
+            errors.append({"marketplace_id": "reverb", "error": err_msg})
 
     # 2. eBay Live Orders (Fulfillment API + Trading API Awaiting Payment)
     eb_cred = _get_live_cred("ebay", db_path=db_path)
@@ -1380,6 +1488,26 @@ def poll_live_marketplace_orders(
                         processed.append(res)
         except Exception as exc:
             errors.append({"marketplace_id": "depop", "error": str(exc)})
+
+    if errors:
+        uid = get_active_user_id()
+        now_err = time.time()
+        for err_entry in errors:
+            mp_key = str(err_entry.get("marketplace_id") or "unknown")
+            err_txt = str(err_entry.get("error") or "")
+            cache_key = (uid, mp_key, err_txt[:160])
+            last_ts = _POLL_ERROR_LAST_LOGGED.get(cache_key, 0.0)
+            if now_err - last_ts >= 600.0:
+                _POLL_ERROR_LAST_LOGGED[cache_key] = now_err
+                base_mp = mp_key.split("_", 1)[0]
+                log_sync_event(
+                    "live_order_poll_error",
+                    f"Live order poll error on {mp_key}: {err_txt}",
+                    marketplace_id=base_mp if base_mp in ("reverb", "ebay", "etsy", "depop") else None,
+                    details={"marketplace_key": mp_key, "error": err_txt},
+                    db_path=db_path,
+                    user_id=uid,
+                )
 
     return {"processed": processed, "errors": errors}
 

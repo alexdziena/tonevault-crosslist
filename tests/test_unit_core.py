@@ -3652,3 +3652,201 @@ git -C "{app_dir}" pull --ff-only origin main >/dev/null
     assert r5.returncode == 1
     assert "refusing non-fast-forward deploy" in r5.stderr
     assert len(marker_file.read_text(encoding="utf-8").strip().splitlines()) == 1
+
+
+def test_reverb_order_polling_product_id_links_pending_review_and_read_orders_scope_error(
+    isolated_env, enable_primary_channels
+) -> None:
+    """Verify Reverb orders match via product_id/_links/REV-SKU/title, poll awaiting_shipment, and log 403 read_orders errors."""
+    import io
+    import urllib.error
+
+    from app import create_item_record
+    from live_sync import _POLL_ERROR_LAST_LOGGED, poll_live_marketplace_orders
+    from marketplaces import toggle_marketplace
+
+    db_path, mats_dir = isolated_env
+    _POLL_ERROR_LAST_LOGGED.clear()
+    enable_primary_channels("reverb", "ebay", "etsy")
+    toggle_marketplace("facebook_personal", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    conn = get_connection(db_path)
+    now = time.time()
+    conn.execute(
+        "INSERT INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('reverb', 'token', 'rev-tok', 'ReverbShop', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('ebay', 'token', 'eb-tok', 'eBayShop', ?)",
+        (now,),
+    )
+
+    # 1. Joyo Baatsin imported from Reverb: synthesized SKU REV-88776655, Reverb external_listing_id = '88776655', no custom SKU on Reverb
+    joyo = create_item_record(
+        {
+            "sku": "REV-88776655",
+            "title": "Joyo R-Series R-11 Baatsin 2020 - Green",
+            "brand": "Joyo",
+            "model": "R-11 Baatsin",
+            "category": "Effects Pedals",
+            "condition": "Very Good",
+            "base_price": 45.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    conn.execute("UPDATE items SET is_demo = 0 WHERE id = ?", (joyo["id"],))
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '88776655', status = 'active' WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (joyo["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '334455667788', status = 'active' WHERE item_id = ? AND marketplace_id = 'ebay'",
+        (joyo["id"],),
+    )
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = 'fb-joyo-1', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/999111/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
+        (joyo["id"],),
+    )
+
+    # 2. Second item only returned via /my/orders/selling/awaiting_shipment with _links.web_listing.href (no product_id/sku)
+    rack = create_item_record(
+        {
+            "sku": "RACK-ALESIS-MV4",
+            "title": "Alesis MidiVerb 4 Dual Channel Processor",
+            "brand": "Alesis",
+            "model": "MidiVerb 4",
+            "category": "Pro Audio / Studio",
+            "condition": "Good",
+            "base_price": 120.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    conn.execute("UPDATE items SET is_demo = 0 WHERE id = ?", (rack["id"],))
+    conn.execute(
+        "UPDATE item_marketplace_listings SET external_listing_id = '77665544', status = 'active' WHERE item_id = ? AND marketplace_id = 'reverb'",
+        (rack["id"],),
+    )
+    conn.commit()
+
+    joyo_status = {"status": "pending_review"}
+    awaiting_ship_enabled = {"enabled": False}
+    outbound_urls = []
+
+    def fake_urlopen(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        method = req.get_method()
+        if method in ("PUT", "POST", "PATCH") and "/ws/api.dll" not in url:
+            outbound_urls.append((method, url))
+        if "/my/orders/selling/all" in url:
+            # Official Reverb v3.0 payload: uses product_id (NO listing_id, NO sku)
+            return MockHttpResponse(
+                200,
+                {
+                    "orders": [
+                        {
+                            "order_number": "REV-ORD-JOYO-1",
+                            "product_id": "88776655",
+                            "status": joyo_status["status"],
+                            "title": "Joyo R-Series R-11 Baatsin 2020 - Green",
+                            "buyer_name": "Sam Guitarist",
+                            "amount_product": {"amount": "45.00"},
+                            "shipping": {"amount": "9.50"},
+                            "shipping_address": {
+                                "name": "Sam Guitarist",
+                                "street_address": "123 Pedal Ln",
+                                "locality": "Brooklyn",
+                                "region": "NY",
+                                "postal_code": "11218",
+                            },
+                            "_links": {
+                                "listing": {"href": "https://reverb.com/api/listings/88776655"},
+                                "web_listing": {"href": "https://reverb.com/item/88776655-joyo-r-11-baatsin"},
+                            },
+                        }
+                    ]
+                },
+            )
+        if "/my/orders/selling/awaiting_shipment" in url:
+            if awaiting_ship_enabled["enabled"]:
+                return MockHttpResponse(
+                    200,
+                    {
+                        "orders": [
+                            {
+                                "order_number": "REV-ORD-RACK-2",
+                                "status": "paid",
+                                "title": "Alesis MidiVerb 4 Dual Channel Processor",
+                                "buyer_name": "Studio Buyer",
+                                "amount_product": {"amount": "120.00"},
+                                "_links": {
+                                    "web_listing": {"href": "https://reverb.com/item/77665544-alesis-midiverb-4"},
+                                },
+                            }
+                        ]
+                    },
+                )
+            return MockHttpResponse(200, {"orders": []})
+        if "/my/orders/selling/unpaid" in url:
+            return MockHttpResponse(200, {"orders": []})
+        if "/sell/fulfillment/v1/order" in url:
+            return MockHttpResponse(200, {"orders": []})
+        if "/ws/api.dll" in url:
+            return MockHttpResponse(
+                200, "<GetOrdersResponse xmlns='urn:ebay:apis:eBLBaseComponents'><OrderArray></OrderArray></GetOrdersResponse>"
+            )
+        return MockHttpResponse(200, {})
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        # Step 1: pending_review -> holds stock via Paxos
+        r1 = poll_live_marketplace_orders(db_path=db_path, materials_dir=mats_dir)
+        assert r1["errors"] == []
+        assert len(r1["processed"]) == 1
+        assert r1["processed"][0]["action"] == "held_awaiting_payment"
+        assert r1["processed"][0]["item_sku"] == "REV-88776655"
+
+        # Step 2: transitions to paid + awaiting_shipment surfaces the MidiVerb order via _links.web_listing.href
+        joyo_status["status"] = "paid"
+        awaiting_ship_enabled["enabled"] = True
+        r2 = poll_live_marketplace_orders(db_path=db_path, materials_dir=mats_dir)
+        assert r2["errors"] == []
+        actions = {(p["item_sku"], p["action"]) for p in r2["processed"]}
+        assert ("REV-88776655", "converted_awaiting_payment_to_sale") in actions
+        assert ("RACK-ALESIS-MV4", "committed_live_sale") in actions
+
+    # Verify Joyo order shipping + sold_quantity + Facebook Personal mark_sold pending action
+    joyo_row = conn.execute("SELECT sold_quantity, reserved_quantity FROM items WHERE id = ?", (joyo["id"],)).fetchone()
+    assert joyo_row["sold_quantity"] == 1
+    assert joyo_row["reserved_quantity"] == 0
+    joyo_ord = conn.execute("SELECT buyer_shipping_paid, marketplace_id FROM orders WHERE item_id = ?", (joyo["id"],)).fetchone()
+    assert joyo_ord["marketplace_id"] == "reverb"
+    assert joyo_ord["buyer_shipping_paid"] == pytest.approx(9.50, abs=0.01)
+    fb_pending = conn.execute(
+        "SELECT action, status FROM fb_pending_actions WHERE item_id = ?", (joyo["id"],)
+    ).fetchone()
+    assert fb_pending is not None and fb_pending["action"] == "mark_sold" and fb_pending["status"] == "pending"
+
+    # Step 3: Reverb HTTP 403 missing read_orders scope returns actionable hint and logs live_order_poll_error
+    def fake_403_urlopen(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        if "/my/orders/selling/all" in url:
+            raise urllib.error.HTTPError(
+                url, 403, "Forbidden", hdrs=None, fp=io.BytesIO(b'{"message":"Missing required scope read_orders"}')
+            )
+        if "/sell/fulfillment/v1/order" in url:
+            return MockHttpResponse(200, {"orders": []})
+        if "/ws/api.dll" in url:
+            return MockHttpResponse(
+                200, "<GetOrdersResponse xmlns='urn:ebay:apis:eBLBaseComponents'><OrderArray></OrderArray></GetOrdersResponse>"
+            )
+        return MockHttpResponse(200, {})
+
+    with patch("urllib.request.urlopen", side_effect=fake_403_urlopen):
+        r3 = poll_live_marketplace_orders(db_path=db_path, materials_dir=mats_dir)
+        assert any(e["marketplace_id"] == "reverb" and "read_orders" in e["error"] for e in r3["errors"])
+
+    err_ev = conn.execute(
+        "SELECT event_type, summary FROM sync_events WHERE event_type = 'live_order_poll_error' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert err_ev is not None and "read_orders" in err_ev["summary"]

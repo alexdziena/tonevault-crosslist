@@ -84,7 +84,7 @@ AUTH_SPECS: Dict[str, Dict[str, Any]] = {
         "title": "Reverb Personal Access Token or OAuth2",
         "instructions": (
             "Generate a Personal Access Token in Reverb -> Account -> API & Integrations "
-            "(scopes: read_listings, write_listings, read_profile), or enter OAuth2 Client credentials."
+            "(scopes: read_listings, write_listings, read_profile, read_orders), or enter OAuth2 Client credentials."
         ),
         "fields": [
             {"key": "access_token", "label": "Reverb Personal Access Token / Bearer Token", "secret": True, "required": True},

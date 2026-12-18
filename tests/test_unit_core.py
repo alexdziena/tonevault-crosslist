@@ -56,7 +56,28 @@ def test_fee_disclosure_required_before_enable_and_hidden_fees_accurate(isolated
 
 @pytest.mark.parametrize(
     "mp_id",
-    ["reverb", "sweetwater", "ebay", "etsy", "mercari", "facebook", "facebook_personal", "bonanza", "poshmark", "offerup", "depop"],
+    [
+        "reverb",
+        "sweetwater",
+        "ebay",
+        "etsy",
+        "mercari",
+        "facebook",
+        "facebook_personal",
+        "facebook_groups",
+        "reddit_bst",
+        "bonanza",
+        "poshmark",
+        "offerup",
+        "depop",
+        "goat",
+        "whatnot",
+        "stockx",
+        "grailed",
+        "thredup",
+        "vinted",
+        "vestiaire",
+    ],
 )
 def test_all_marketplaces_expose_disclosure_and_urls(isolated_env, mp_id: str) -> None:
     db_path, _ = isolated_env
@@ -2440,6 +2461,8 @@ def test_facebook_personal_photo_zip_extension_bundle_and_mark_live(isolated_env
             "https://www.facebook.com/marketplace/you/*",
             "https://www.facebook.com/marketplace/item/*",
             "https://m.facebook.com/marketplace/*",
+            "https://www.facebook.com/groups/*",
+            "https://www.facebook.com/messages/*",
         ]
 
     # 4. Mark live & unlink Facebook Marketplace (Personal) listing URL
@@ -2625,10 +2648,13 @@ def test_bulk_sync_facebook_personal_listings_and_extension_v11(isolated_env) ->
     with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
         manifest = _json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
         content_js = zf.read("tonevault-fb-autofill/content.js").decode("utf-8")
-        assert manifest["version"] == "1.2.0"
+        assert manifest["version"] == "1.3.0"
         assert "https://www.facebook.com/marketplace/you/*" in manifest["host_permissions"]
         assert "https://www.facebook.com/marketplace/item/*" in manifest["host_permissions"]
+        assert "https://www.facebook.com/groups/*" in manifest["host_permissions"]
+        assert "https://www.facebook.com/messages/*" in manifest["host_permissions"]
         assert "TONEVAULT_FB_SCAN_LISTINGS" in content_js
+        assert "TONEVAULT_FB_SCAN_COMMUNITY_MESSAGES" in content_js
 
     it_synth = create_item_record(
         {
@@ -4021,4 +4047,251 @@ def test_mark_order_shipped_and_push_live_tracking_all_channels(isolated_env) ->
         )
         assert res_403["remote_push"]["pushed"] is False
         assert "write_orders" in res_403["remote_push"]["error"]
+
+
+def test_new_marketplaces_fees_exports_and_community_bst_workflow(isolated_env, monkeypatch) -> None:
+    """Verify 7 new marketplaces (GOAT, Whatnot, StockX, Grailed, ThredUp, Vinted, Vestiaire), async BST discovery, custom groups, Reddit inbox sync, and Accept Offer -> 60m Paxos hold + prep."""
+    from app import create_item_record, create_order_and_materials
+    from community_bst import (
+        accept_community_offer,
+        add_custom_community_group,
+        build_community_state,
+        create_or_publish_community_post,
+        decline_community_offer,
+        discover_communities_for_category,
+        ingest_community_message,
+        list_community_groups_for_item,
+        parse_offer_from_message,
+        poll_reddit_bst_messages,
+        trigger_category_discovery_async,
+    )
+    from inventory_ops import export_marketplace_listings
+    from marketplaces import calculate_marketplace_fees, get_user_marketplace, toggle_marketplace
+
+    db_path, mats_dir = isolated_env
+
+    # 1. Verify exact 2026 fee calculators on all 7 new marketplaces + FB/Reddit BST
+    goat_mp = get_user_marketplace("goat", db_path=db_path)
+    goat_fee = calculate_marketplace_fees(goat_mp, item_price=200.0, shipping_charged_to_buyer=15.0)
+    # 9.5% of 200 ($19) + $5 flat + 2.9% of $176 ($5.10) = $29.10
+    assert goat_fee["commission_fee"] == 19.0
+    assert goat_fee["per_order_fee"] == 5.0
+    assert goat_fee["total_fees"] == 29.10
+
+    vinted_mp = get_user_marketplace("vinted", db_path=db_path)
+    vinted_fee = calculate_marketplace_fees(vinted_mp, item_price=150.0, shipping_charged_to_buyer=10.0)
+    assert vinted_fee["total_fees"] == 0.0
+
+    grailed_mp = get_user_marketplace("grailed", db_path=db_path)
+    gr_low = calculate_marketplace_fees(grailed_mp, item_price=80.0, shipping_charged_to_buyer=10.0)
+    gr_high = calculate_marketplace_fees(grailed_mp, item_price=200.0, shipping_charged_to_buyer=10.0)
+    assert gr_low["commission_fee"] == 4.80  # 6% < $120
+    assert gr_high["commission_fee"] == 18.0  # 9% >= $120
+
+    thredup_mp = get_user_marketplace("thredup", db_path=db_path)
+    assert calculate_marketplace_fees(thredup_mp, item_price=60.0, payout_mode="direct_listing")["total_fees"] == 0.0
+    assert calculate_marketplace_fees(thredup_mp, item_price=60.0, payout_mode="clean_out_consignment")["total_fees"] > 30.0
+
+    vest_mp = get_user_marketplace("vestiaire", db_path=db_path)
+    vest_low = calculate_marketplace_fees(vest_mp, item_price=60.0)
+    vest_mid = calculate_marketplace_fees(vest_mp, item_price=500.0)
+    assert vest_low["commission_fee"] == 12.0 and vest_low["processing_fee"] == 3.0
+    assert vest_mid["commission_fee"] == 85.0 and vest_mid["processing_fee"] == 15.0
+
+    wn_mp = get_user_marketplace("whatnot", db_path=db_path)
+    assert calculate_marketplace_fees(wn_mp, item_price=100.0, category="Electronics")["commission_fee"] == 5.0
+    assert calculate_marketplace_fees(wn_mp, item_price=100.0, category="Sneakers")["commission_fee"] == 8.0
+
+    sx_mp = get_user_marketplace("stockx", db_path=db_path)
+    sx_fee = calculate_marketplace_fees(sx_mp, item_price=300.0)
+    assert sx_fee["commission_fee"] == 27.0 and sx_fee["processing_fee"] == 9.0 and sx_fee["per_order_fee"] == 5.0
+
+    # 2. Verify CSV + JSON exports succeed for every new marketplace
+    for mp_id in ("goat", "whatnot", "stockx", "grailed", "thredup", "vinted", "vestiaire", "facebook_groups", "reddit_bst"):
+        csv_exp = export_marketplace_listings(mp_id, fmt="csv", db_path=db_path)
+        json_exp = export_marketplace_listings(mp_id, fmt="json", db_path=db_path)
+        assert csv_exp["exported_count"] >= 1
+        assert json_exp["exported_count"] >= 1
+
+    # 3. Verify live Reddit subreddit discovery + curated BST + async background discovery
+    monkeypatch.delenv("COMMUNITY_DISCOVERY_OFFLINE", raising=False)
+
+    def fake_reddit_search(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        if "reddit.com/subreddits/search.json" in url:
+            return MockHttpResponse(
+                200,
+                {
+                    "data": {
+                        "children": [
+                            {
+                                "data": {
+                                    "display_name": "SneakerSwapLive",
+                                    "title": "Sneaker Buy Sell Trade",
+                                    "public_description": "Buy sell and trade sneakers worldwide",
+                                    "subscribers": 42000,
+                                    "over18": False,
+                                }
+                            }
+                        ]
+                    }
+                },
+            )
+        if "oauth.reddit.com/api/submit" in url:
+            return MockHttpResponse(
+                200,
+                {"json": {"errors": [], "data": {"id": "abc999", "name": "t3_abc999", "url": "https://www.reddit.com/r/sneakermarket/comments/abc999/"}}},
+            )
+        if "oauth.reddit.com/message/inbox" in url:
+            return MockHttpResponse(
+                200,
+                {
+                    "data": {
+                        "children": [
+                            {
+                                "kind": "t1",
+                                "data": {
+                                    "name": "t1_offer777",
+                                    "id": "offer777",
+                                    "author": "kicksbuyer",
+                                    "subject": "comment reply",
+                                    "link_title": "[WTS] [US-NY] [H] Jordan 1 Bred [W] $320",
+                                    "body": "PM'd — would you take $290 shipped to 90210?",
+                                    "context": "/r/sneakermarket/comments/abc999/wts/offer777/",
+                                    "was_comment": True,
+                                    "created_utc": time.time(),
+                                },
+                            }
+                        ]
+                    }
+                },
+            )
+        if "oauth.reddit.com/api/comment" in url:
+            return MockHttpResponse(200, {"json": {"errors": []}})
+        raise AssertionError(f"Unexpected HTTP call: {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_reddit_search):
+        disc = discover_communities_for_category("Sneakers", db_path=db_path)
+        assert disc["status"] == "completed"
+        assert disc["reddit_found"] >= 2  # r/SneakerSwapLive + r/sneakermarket
+        assert disc["facebook_found"] >= 1
+
+        # Trigger async background discovery for a brand-new category and wait briefly
+        async_job = trigger_category_discovery_async("Video Games", db_path=db_path)
+        assert async_job["queued"] is True
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            st = build_community_state(db_path=db_path)
+            if any(g["handle_or_url"] == "r/GameSale" for g in st["groups"]):
+                break
+            time.sleep(0.05)
+        st = build_community_state(db_path=db_path)
+        assert any(g["handle_or_url"] == "r/GameSale" for g in st["groups"])
+
+        # 4. Custom groups attached to category AND to an individual item
+        real_item = create_item_record(
+            {
+                "sku": "SNK-AJ1-BRED",
+                "title": "Air Jordan 1 Retro High Bred",
+                "brand": "Nike",
+                "model": "Air Jordan 1",
+                "category": "Sneakers",
+                "condition": "Excellent",
+                "base_price": 320.0,
+                "total_quantity": 1,
+                "is_demo": False,
+            },
+            db_path=db_path,
+        )
+        cat_grp = add_custom_community_group(
+            {"platform": "facebook_group", "scope_type": "category", "category": "Sneakers", "handle_or_url": "https://www.facebook.com/groups/brooklyn-sneakers-bst/", "name": "Brooklyn Sneakers BST"},
+            db_path=db_path,
+        )
+        item_grp = add_custom_community_group(
+            {"platform": "reddit", "scope_type": "item", "item_id": real_item["id"], "handle_or_url": "r/JordanCollectorsBST"},
+            db_path=db_path,
+        )
+        matched_groups = list_community_groups_for_item(real_item["id"], db_path=db_path)
+        matched_ids = {g["id"] for g in matched_groups}
+        assert cat_grp["id"] in matched_ids
+        assert item_grp["id"] in matched_ids
+
+        # 5. Live Reddit OAuth post submission (real item succeeds; demo item strictly blocked!)
+        toggle_marketplace("reddit_bst", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+        conn = get_connection(db_path)
+        conn.execute(
+            "INSERT INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('reddit_bst', 'oauth', 'red-tok', 'Reddit u/seller', ?)",
+            (time.time(),),
+        )
+        conn.commit()
+
+        reddit_grp = next(g for g in matched_groups if g["handle_or_url"] == "r/sneakermarket")
+        posted = create_or_publish_community_post(real_item["id"], reddit_grp["id"], {"submit_live": True}, db_path=db_path)
+        assert posted["post"]["status"] == "posted"
+        assert posted["post"]["external_post_id"] == "t3_abc999"
+
+        with pytest.raises(PermissionError):
+            create_or_publish_community_post("item-fender-strat-62", reddit_grp["id"], {"submit_live": True}, db_path=db_path)
+
+        # 6. Poll Reddit inbox -> auto-matches post abc999 to real_item and parses $290 offer!
+        polled = poll_reddit_bst_messages(db_path=db_path)
+        assert polled["ingested_count"] == 1
+        offer_msg = polled["messages"][0]
+        assert offer_msg["item_id"] == real_item["id"]
+        assert int(offer_msg["is_offer"]) == 1
+        assert offer_msg["detected_offer_amount"] == 290.0
+
+        # Also test offer parser edge cases directly
+        assert parse_offer_from_message("", "I'll take it!", asking_price=199.0)["detected_offer_amount"] == 199.0
+        assert parse_offer_from_message("", "Just saying cool color!")["is_offer"] is False
+
+        # 7. Accept Offer -> creates 60-min Paxos Cart Hold + payment/shipping prep + sends Reddit reply
+        acc = accept_community_offer(
+            offer_msg["id"],
+            {"accepted_price": 290.0, "buyer_zip": "90210", "send_reddit_reply": True},
+            db_path=db_path,
+        )
+        assert acc["reservation"]["status"] == "active"
+        assert acc["payment_prep"]["accepted_price"] == 290.0
+        assert acc["payment_prep"]["recommended_shipping"]["cost"] > 0
+        assert acc["payment_prep"]["reddit_reply"]["sent"] is True
+        # Item is now held (0 available)
+        it_after = conn.execute("SELECT total_quantity, reserved_quantity FROM items WHERE id = ?", (real_item["id"],)).fetchone()
+        assert int(it_after["reserved_quantity"]) == 1
+
+        # 8. Decline & release hold works cleanly, then re-accept and convert to completed Order!
+        dec = decline_community_offer(offer_msg["id"], db_path=db_path)
+        assert dec["released_hold"] is True
+        it_released = conn.execute("SELECT reserved_quantity FROM items WHERE id = ?", (real_item["id"],)).fetchone()
+        assert int(it_released["reserved_quantity"]) == 0
+
+        acc2 = accept_community_offer(offer_msg["id"], {"accepted_price": 295.0, "buyer_zip": "90210"}, db_path=db_path)
+        ord_res = create_order_and_materials(
+            {
+                **acc2["payment_prep"]["checkout_prefill"],
+                "buyer_email": "kicks@example.com",
+                "ship_street": "100 Main St",
+                "ship_city": "Beverly Hills",
+                "ship_state": "CA",
+            },
+            db_path=db_path,
+            materials_dir=mats_dir,
+        )
+        assert ord_res["sale_price"] == 295.0
+        msg_final = conn.execute("SELECT status FROM community_messages WHERE id = ?", (offer_msg["id"],)).fetchone()
+        assert msg_final["status"] == "converted"
+
+    # Also verify Facebook Group comment ingestion
+    fb_ing = ingest_community_message(
+        {
+            "platform": "facebook_group",
+            "source_type": "group_comment",
+            "sender_handle": "Alex Drummer",
+            "body": "Interested! Offer $1650 for the Fender Strat",
+        },
+        db_path=db_path,
+    )
+    assert fb_ing["ingested"] is True
+    assert fb_ing["message"]["detected_offer_amount"] == 1650.0
+
 

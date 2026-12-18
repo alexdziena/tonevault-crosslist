@@ -370,6 +370,78 @@ def init_db(db_path: Optional[Path] = None) -> None:
             created_at REAL NOT NULL,
             resolved_at REAL
         );
+
+        CREATE TABLE IF NOT EXISTS community_groups (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
+            platform TEXT NOT NULL CHECK(platform IN ('reddit', 'facebook_group')),
+            scope_type TEXT NOT NULL DEFAULT 'category' CHECK(scope_type IN ('category', 'item')),
+            category TEXT NOT NULL DEFAULT '',
+            item_id TEXT REFERENCES items(id) ON DELETE CASCADE,
+            item_id_key TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            handle_or_url TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            member_count INTEGER NOT NULL DEFAULT 0,
+            posting_rules TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'auto_discovered' CHECK(source IN ('auto_discovered', 'curated', 'custom')),
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            UNIQUE(user_id, platform, scope_type, category, item_id_key, handle_or_url)
+        );
+
+        CREATE TABLE IF NOT EXISTS community_discovery_jobs (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
+            category TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued', 'running', 'completed', 'error')),
+            reddit_found INTEGER NOT NULL DEFAULT 0,
+            facebook_found INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            started_at REAL NOT NULL,
+            completed_at REAL
+        );
+
+        CREATE TABLE IF NOT EXISTS community_posts (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
+            item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+            group_id TEXT NOT NULL REFERENCES community_groups(id) ON DELETE CASCADE,
+            platform TEXT NOT NULL CHECK(platform IN ('reddit', 'facebook_group')),
+            external_post_id TEXT NOT NULL DEFAULT '',
+            external_post_url TEXT NOT NULL DEFAULT '',
+            post_title TEXT NOT NULL,
+            post_body TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'posted', 'sold', 'removed')),
+            posted_at REAL,
+            created_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS community_messages (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'default-owner',
+            platform TEXT NOT NULL CHECK(platform IN ('reddit', 'facebook_group')),
+            source_type TEXT NOT NULL DEFAULT 'dm' CHECK(source_type IN ('dm', 'group_comment', 'post_reply')),
+            external_message_id TEXT NOT NULL,
+            group_id TEXT REFERENCES community_groups(id) ON DELETE SET NULL,
+            post_id TEXT REFERENCES community_posts(id) ON DELETE SET NULL,
+            item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
+            sender_handle TEXT NOT NULL,
+            sender_name TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL,
+            thread_url TEXT NOT NULL DEFAULT '',
+            is_offer INTEGER NOT NULL DEFAULT 0,
+            detected_offer_amount REAL,
+            offer_currency TEXT NOT NULL DEFAULT 'USD',
+            status TEXT NOT NULL DEFAULT 'unread' CHECK(status IN ('unread', 'read', 'accepted', 'declined', 'converted')),
+            reservation_id TEXT,
+            accepted_price REAL,
+            payment_prep_json TEXT NOT NULL DEFAULT '{}',
+            received_at REAL NOT NULL,
+            created_at REAL NOT NULL,
+            UNIQUE(user_id, platform, external_message_id)
+        );
         """
     )
 

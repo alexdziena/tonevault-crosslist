@@ -31,7 +31,7 @@ def test_e2e_channels_store_api_links_fee_disclosure_and_theme(ui_page: Page) ->
     expect(page.locator("#page-title")).to_contain_text("Marketplaces")
 
     # All 11 marketplaces appear with Store Homepage & API portal links (including Depop & Facebook Marketplace Personal)
-    expect(page.locator("#panel-marketplaces .m3-card")).to_have_count(11)
+    expect(page.locator("#panel-marketplaces .m3-card")).to_have_count(20)
     expect(page.locator("#panel-marketplaces")).to_contain_text("Depop")
     expect(page.locator("#panel-marketplaces")).to_contain_text("Facebook Marketplace (Personal)")
     reverb_store = page.locator("#panel-marketplaces a[href*='reverb.com/my/selling']")
@@ -51,7 +51,7 @@ def test_e2e_channels_store_api_links_fee_disclosure_and_theme(ui_page: Page) ->
     # Enable Reverb & eBay via switch -> Fee Disclosure acceptance
     _enable_channel_via_ui(page, "reverb")
     _enable_channel_via_ui(page, "ebay")
-    expect(page.locator("#kpi-strip")).to_contain_text("2 / 11")
+    expect(page.locator("#kpi-strip")).to_contain_text("2 / 20")
 
     # Toggle Supabase Studio Dark (default) / Light theme
     expect(page.locator("html")).to_have_attribute("data-theme", "dark")
@@ -1629,3 +1629,71 @@ def test_e2e_listing_create_edit_smart_spellcheck_and_custom_dictionary(ui_page:
     expect(page.locator("#spellcheck-dict-list")).to_contain_text("bizzarogear")
     page.locator("#spellcheck-dict-list .dict-word-remove[data-word='bizzarogear']").click()
     expect(page.locator("#spellcheck-dict-list")).not_to_contain_text("bizzarogear")
+
+
+def test_e2e_new_marketplaces_and_community_bst_offer_accept_workflow(ui_page: Page) -> None:
+    """Verify all 7 new marketplaces + Community BST tab: async discovery, custom category/item groups, inbound offer -> Accept Offer (60m Paxos hold + payment/shipping prep) -> Complete Sale."""
+    page = ui_page
+
+    # 1. Verify all 7 requested marketplaces + Community BST channels appear on Channels tab
+    expect(page.locator("#panel-marketplaces")).to_contain_text("GOAT")
+    expect(page.locator("#panel-marketplaces")).to_contain_text("Whatnot")
+    expect(page.locator("#panel-marketplaces")).to_contain_text("StockX")
+    expect(page.locator("#panel-marketplaces")).to_contain_text("Grailed")
+    expect(page.locator("#panel-marketplaces")).to_contain_text("ThredUp")
+    expect(page.locator("#panel-marketplaces")).to_contain_text("Vinted")
+    expect(page.locator("#panel-marketplaces")).to_contain_text("Vestiaire Collective")
+    expect(page.locator("#panel-marketplaces")).to_contain_text("Facebook Buy/Sell/Trade Groups")
+    expect(page.locator("#panel-marketplaces")).to_contain_text("Reddit Buy/Sell/Trade Subreddits")
+
+    # 2. Switch to Community BST tab & trigger async discovery for Effects Pedals
+    page.locator("button.rail-item[data-tab='community']").click()
+    expect(page.locator("#panel-community")).to_be_visible()
+    page.locator("#comm-discover-cat").fill("Effects Pedals")
+    page.locator("#btn-comm-discover").click()
+    expect(page.locator("#panel-community")).to_contain_text("r/letstradepedals", timeout=8000)
+
+    # 3. Add a custom Facebook BST Group attached to an individual item (SKU)
+    page.locator("#cgrp-platform").select_option("facebook_group")
+    page.locator("#cgrp-scope").select_option("item")
+    page.locator("#cgrp-target").fill("https://www.facebook.com/groups/nyc-gear-bst/")
+    page.locator("#cgrp-name").fill("NYC Gear BST")
+    page.locator("#btn-add-cgroup").click()
+    expect(page.locator("#panel-community")).to_contain_text("NYC Gear BST")
+    expect(page.locator("#panel-community")).to_contain_text("Custom")
+
+    # 4. Log an inbound buyer offer message -> verify offer amount detected
+    page.locator("#btn-open-log-cmsg").click()
+    expect(page.locator("#community-log-msg-dialog")).to_be_visible()
+    page.locator("#cmsg-platform").select_option("reddit")
+    page.locator("#cmsg-source-type").select_option("dm")
+    _fill_md(page, "cmsg-sender", "u/tonehunter42")
+    _fill_md(page, "cmsg-body", "Hey! Would you take $1550 shipped for the Fender Strat?")
+    page.locator("#cmsg-item-id").select_option("item-fender-strat-62")
+    page.locator("#btn-cmsg-submit").click()
+    expect(page.locator("#community-log-msg-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-community")).to_contain_text("u/tonehunter42")
+    expect(page.locator("#panel-community")).to_contain_text("Offer: $1550.00")
+
+    # 5. Accept Offer -> creates 60-min Paxos Cart Hold + Payment & Shipping Prep box
+    page.locator(".btn-accept-offer").first.click()
+    expect(page.locator("#community-accept-offer-dialog")).to_be_visible()
+    page.locator("#btn-cacc-submit").click()
+    expect(page.locator("#community-accept-offer-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-community")).to_contain_text("Offer Accepted")
+    expect(page.locator("#panel-community")).to_contain_text("Payment & Shipping Prep Ready")
+    expect(page.locator("#panel-community")).to_contain_text("Copy Buyer Reply")
+
+    # 6. Verify Paxos & Carts tab reflects the active 60-minute cart hold
+    page.locator("button.rail-item[data-tab='consistency']").click()
+    expect(page.locator("#panel-consistency")).to_contain_text("u/tonehunter42")
+
+    # 7. Return to Community BST and click Payment Received -> Complete Sale & Ship -> creates Order
+    page.locator("button.rail-item[data-tab='community']").click()
+    page.locator(".btn-complete-community-sale").first.click()
+    expect(page.locator("#checkout-dialog")).to_be_visible()
+    page.locator("#btn-chk-submit").click()
+    expect(page.locator("#checkout-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-orders")).to_be_visible()
+    expect(page.locator("#panel-orders")).to_contain_text("$1550.00")
+

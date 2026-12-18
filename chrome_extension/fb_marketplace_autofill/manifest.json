@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "SellEverything -> Facebook Marketplace Sync & Auto-Fill",
-  "version": "1.2.0",
-  "description": "Auto-fills Facebook Marketplace posts, syncs live listing links to SellEverything, and runs 1-click pending Delete & Mark-as-Sold actions on visit.",
+  "name": "SellEverything -> Facebook Marketplace, Groups & Messenger Sync",
+  "version": "1.3.0",
+  "description": "Auto-fills Facebook Marketplace & BST Group posts, syncs live listing links, propagates FB Group comments & Messenger offers to SellEverything, and runs 1-click pending Delete & Mark-as-Sold actions.",
   "background": {
     "service_worker": "background.js"
   },
@@ -16,7 +16,9 @@
     "https://www.facebook.com/marketplace/create/*",
     "https://www.facebook.com/marketplace/you/*",
     "https://www.facebook.com/marketplace/item/*",
-    "https://m.facebook.com/marketplace/*"
+    "https://m.facebook.com/marketplace/*",
+    "https://www.facebook.com/groups/*",
+    "https://www.facebook.com/messages/*"
   ],
   "optional_host_permissions": [
     "https://*/*",
@@ -33,7 +35,9 @@
         "https://www.facebook.com/marketplace/create/*",
         "https://www.facebook.com/marketplace/you/*",
         "https://www.facebook.com/marketplace/item/*",
-        "https://m.facebook.com/marketplace/*"
+        "https://m.facebook.com/marketplace/*",
+        "https://www.facebook.com/groups/*",
+        "https://www.facebook.com/messages/*"
       ],
       "js": [
         "content.js"

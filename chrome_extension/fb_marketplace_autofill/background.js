@@ -154,6 +154,28 @@ async function resolvePendingAction(actionId, status, explicitOrigin) {
   }
 }
 
+async function ingestCommunityMessages(messages, explicitOrigin) {
+  const origin = explicitOrigin ? normalizeOrigin(explicitOrigin) : await getSavedOrigin();
+  const list = Array.isArray(messages) ? messages : [];
+  if (!list.length) return { ok: true, ingested_count: 0 };
+  try {
+    const headers = await buildAuthHeaders({ 'Content-Type': 'application/json' });
+    const resp = await fetch(`${origin}/api/community/messages/ingest`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ messages: list }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return { ok: false, error: data.error || `HTTP ${resp.status}` };
+    }
+    return { ok: true, ingested_count: data.ingested_count || 0 };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'TONEVAULT_FETCH_PENDING_ACTIONS') {
     fetchPendingActions(msg.origin)
@@ -163,6 +185,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.type === 'TONEVAULT_RESOLVE_PENDING_ACTION' && msg.action_id) {
     resolvePendingAction(msg.action_id, msg.status || 'completed', msg.origin)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+  if (msg?.type === 'TONEVAULT_INGEST_COMMUNITY_MESSAGES') {
+    ingestCommunityMessages(msg.messages || [], msg.origin)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

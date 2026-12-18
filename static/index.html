@@ -216,6 +216,11 @@
           <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">local_offer</span></span>
           <span class="rail-label">Offers</span>
         </button>
+        <button class="rail-item" data-tab="community" aria-current="false">
+          <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">forum</span></span>
+          <span class="rail-label">Community BST</span>
+          <span class="rail-count" id="nav-count-community" hidden></span>
+        </button>
 
         <div class="nav-group-divider"></div>
         <div class="nav-group-label">Configuration</div>
@@ -252,6 +257,7 @@
           <section class="tab-panel" id="panel-shipping"></section>
           <section class="tab-panel" id="panel-orders"></section>
           <section class="tab-panel" id="panel-offers"></section>
+          <section class="tab-panel" id="panel-community"></section>
           <section class="tab-panel" id="panel-settings"></section>
         </main>
       </div>
@@ -400,6 +406,7 @@
     <div slot="headline">Complete Order &amp; Generate Fulfillment Materials</div>
     <div slot="content" class="form-grid">
       <input type="hidden" id="chk-reservation-id" />
+      <input type="hidden" id="chk-sale-price" />
       <label class="native-select-wrap span-2">
         <span>Item</span>
         <select id="chk-item-id"></select>
@@ -460,6 +467,74 @@
       <md-filled-button id="btn-ship-submit">
         <md-icon slot="icon">local_shipping</md-icon>
         <span id="ship-submit-label">Mark Shipped &amp; Push Tracking</span>
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Log / Paste Inbound Community Message or Offer Dialog -->
+  <md-dialog id="community-log-msg-dialog" class="wide-dialog">
+    <div slot="headline">Log Inbound Group Comment or Buyer DM</div>
+    <div slot="content" class="form-grid">
+      <label class="native-select-wrap">
+        <span>Platform</span>
+        <select id="cmsg-platform">
+          <option value="reddit">Reddit BST Subreddit / DM</option>
+          <option value="facebook_group">Facebook BST Group / Messenger</option>
+        </select>
+      </label>
+      <label class="native-select-wrap">
+        <span>Message Type</span>
+        <select id="cmsg-source-type">
+          <option value="dm">Direct Message (DM)</option>
+          <option value="group_comment">Group / Post Comment</option>
+          <option value="post_reply">Post Reply</option>
+        </select>
+      </label>
+      <md-outlined-text-field label="Buyer Handle / Name" id="cmsg-sender" placeholder="e.g. u/pedalhead99 or Sam Rivera"></md-outlined-text-field>
+      <label class="native-select-wrap">
+        <span>Related Inventory Item (auto-matched if blank)</span>
+        <select id="cmsg-item-id"></select>
+      </label>
+      <md-outlined-text-field label="Subject / Post Title (Optional)" id="cmsg-subject" class="span-2"></md-outlined-text-field>
+      <md-outlined-text-field label="Message / Offer Text" id="cmsg-body" type="textarea" rows="4" placeholder="Paste buyer DM or comment — e.g. 'Would you take $240 shipped to 90210?'" class="span-2"></md-outlined-text-field>
+    </div>
+    <div slot="actions">
+      <md-text-button id="btn-cmsg-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-cmsg-submit">
+        <md-icon slot="icon">inbox</md-icon>
+        Save &amp; Detect Offer
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
+  <!-- Accept Community Offer -> Auto 60-Min Cart Hold + Payment/Shipping Prep Dialog -->
+  <md-dialog id="community-accept-offer-dialog">
+    <div slot="headline">Accept Offer &amp; Create 60-Min Cart Hold</div>
+    <div slot="content" class="form-stack">
+      <div id="cacc-summary" style="font-size:13px;color:var(--md-sys-color-on-surface-variant);"></div>
+      <label class="native-select-wrap">
+        <span>Inventory Item to Hold</span>
+        <select id="cacc-item-id"></select>
+      </label>
+      <md-outlined-text-field label="Accepted Price ($ USD)" id="cacc-price" type="number" step="0.01"></md-outlined-text-field>
+      <md-outlined-text-field label="Buyer Destination ZIP (for Shipping Prep)" id="cacc-buyer-zip" value="90210"></md-outlined-text-field>
+      <label class="native-select-wrap">
+        <span>Payment / Fulfillment Mode</span>
+        <select id="cacc-payout-mode">
+          <option value="cash">Shipped — PayPal Goods &amp; Services (3.49% + $0.49)</option>
+          <option value="local_cash">Local Pickup — Cash / Venmo / Zelle (0% fee)</option>
+        </select>
+      </label>
+      <label id="cacc-reddit-reply-row" style="display:none;align-items:center;gap:10px;font-size:13px;cursor:pointer;">
+        <input type="checkbox" id="cacc-send-reddit-reply" />
+        <span>Also post acceptance reply directly on Reddit (OAuth)</span>
+      </label>
+    </div>
+    <div slot="actions">
+      <md-text-button id="btn-cacc-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-cacc-submit">
+        <md-icon slot="icon">handshake</md-icon>
+        Accept Offer &amp; Hold Item
       </md-filled-button>
     </div>
   </md-dialog>

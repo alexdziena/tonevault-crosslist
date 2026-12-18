@@ -43,6 +43,21 @@ from auth import (
     update_registered_user,
     user_scope,
 )
+from community_bst import (
+    accept_community_offer,
+    add_custom_community_group,
+    build_community_post_draft,
+    build_community_state,
+    create_or_publish_community_post,
+    decline_community_offer,
+    delete_community_group,
+    discover_communities_for_category,
+    ingest_community_message,
+    list_community_groups_for_item,
+    poll_reddit_bst_messages,
+    trigger_category_discovery_async,
+    update_community_group,
+)
 from db import (
     get_app_settings,
     get_connection,
@@ -1003,6 +1018,7 @@ def build_dashboard_state(
         "orders": orders,
         "offer_recommendations": offer_recs,
         "offer_campaigns": offer_campaigns,
+        "community": build_community_state(db_path=db_path, user_id=uid),
     }
 
 
@@ -1035,6 +1051,7 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             raise ValueError(f"Folder not found: {raw_folder_id}")
         folder_id = raw_folder_id
 
+    item_category = str(payload.get("category") or "Electric Guitars").strip() or "Electric Guitars"
     conn.execute(
         """
         INSERT INTO items (
@@ -1053,7 +1070,7 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             payload.get("description") or f"Used {title} in verified working condition.",
             payload.get("brand") or "Custom",
             payload.get("model") or "Standard",
-            payload.get("category") or "Electric Guitars",
+            item_category,
             payload.get("condition") or "Very Good",
             str(payload.get("year") or ""),
             payload.get("finish_color") or "",
@@ -1076,6 +1093,10 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
     )
     sync_item_across_enabled_marketplaces(item_id, reason="item_created", db_path=db_path, user_id=uid)
     log_sync_event("item_created", f"Created {sku}: {title}", item_id=item_id, db_path=db_path, user_id=uid)
+    try:
+        trigger_category_discovery_async(item_category, db_path=db_path, user_id=uid)
+    except Exception:
+        pass
     return row_to_dict(conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone())
 
 
@@ -1103,6 +1124,11 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
         db_path=db_path,
         user_id=uid,
     )
+    if reservation_id:
+        conn.execute(
+            "UPDATE community_messages SET status = 'converted' WHERE user_id = ? AND reservation_id = ? AND status = 'accepted'",
+            (uid, reservation_id),
+        )
 
     prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
     sale_price = float(payload.get("sale_price") or prices.get(marketplace_id, item["base_price"]))
@@ -1674,6 +1700,34 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/folders":
                 return self._send_json(HTTPStatus.OK, {"folders": list_folders()})
+
+            if path == "/api/community/state":
+                return self._send_json(HTTPStatus.OK, build_community_state())
+
+            m_citem = re.fullmatch(r"/api/community/items/([^/]+)/groups", path)
+            if m_citem:
+                iid = m_citem.group(1)
+                conn = get_connection()
+                irow = conn.execute(
+                    "SELECT * FROM items WHERE id = ? AND user_id = ?",
+                    (iid, get_active_user_id()),
+                ).fetchone()
+                if not irow:
+                    return self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Item {iid} not found."})
+                item = row_to_dict(irow)
+                grps = list_community_groups_for_item(iid)
+                resolved = resolve_all_marketplace_prices(iid)
+                app_cfg = get_app_settings()
+                drafts = [
+                    build_community_post_draft(
+                        item,
+                        g,
+                        float(resolved.get("reddit_bst" if g["platform"] == "reddit" else "facebook_groups") or item["base_price"]),
+                        origin_zip=item.get("origin_zip") or app_cfg.get("origin_zip") or "",
+                    )
+                    for g in grps
+                ]
+                return self._send_json(HTTPStatus.OK, {"item_id": iid, "groups": grps, "drafts": drafts})
 
             if path == "/api/spellcheck/dictionary":
                 return self._send_json(HTTPStatus.OK, {"words": list_user_dictionary_words()})
@@ -2305,6 +2359,49 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 res = mark_order_shipped(m_ship.group(1), body)
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
 
+            if path == "/api/community/discover":
+                cat = str(body.get("category") or "").strip()
+                if not cat:
+                    raise ValueError("category is required.")
+                if bool(body.get("sync", False)):
+                    res = discover_communities_for_category(cat)
+                else:
+                    res = trigger_category_discovery_async(cat, force=bool(body.get("force", True)))
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
+
+            if path == "/api/community/groups":
+                grp = add_custom_community_group(body)
+                return self._send_json(HTTPStatus.CREATED, {"group": grp, "state": build_dashboard_state(current_user=user)})
+
+            if path == "/api/community/posts":
+                res = create_or_publish_community_post(body["item_id"], body["group_id"], body)
+                return self._send_json(HTTPStatus.CREATED, {**res, "state": build_dashboard_state(current_user=user)})
+
+            if path == "/api/community/messages/ingest":
+                if isinstance(body.get("messages"), list):
+                    results = [ingest_community_message(m) for m in body["messages"][:100]]
+                    ingested_cnt = sum(1 for r in results if r.get("ingested"))
+                    return self._send_json(
+                        HTTPStatus.OK,
+                        {"ingested_count": ingested_cnt, "results": results, "state": build_dashboard_state(current_user=user)},
+                    )
+                res = ingest_community_message(body)
+                return self._send_json(HTTPStatus.CREATED, {**res, "state": build_dashboard_state(current_user=user)})
+
+            if path == "/api/community/messages/sync":
+                res = poll_reddit_bst_messages()
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
+
+            m_cacc = re.fullmatch(r"/api/community/messages/([^/]+)/accept-offer", path)
+            if m_cacc:
+                res = accept_community_offer(m_cacc.group(1), body)
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
+
+            m_cdec = re.fullmatch(r"/api/community/messages/([^/]+)/decline-offer", path)
+            if m_cdec:
+                res = decline_community_offer(m_cdec.group(1))
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
+
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
         except AdminRequiredError as exc:
@@ -2357,6 +2454,11 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 res = delete_folder(m_folder.group(1))
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
 
+            m_cgrp = re.fullmatch(r"/api/community/groups/([^/]+)", path)
+            if m_cgrp:
+                res = delete_community_group(m_cgrp.group(1))
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
+
             m_dict = re.fullmatch(r"/api/spellcheck/dictionary/(.+)", path)
             if m_dict:
                 words = remove_user_dictionary_word(unquote(m_dict.group(1)))
@@ -2369,6 +2471,8 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             return self._send_json(HTTPStatus.OK, {"cleared": True, "state": build_dashboard_state(current_user=user)})
         except AdminRequiredError as exc:
             return self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+        except LookupError as exc:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
         except ValueError as exc:
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception as exc:
@@ -2411,12 +2515,23 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 )
                 return self._send_json(HTTPStatus.OK, {"folder": folder, "state": build_dashboard_state(current_user=user)})
 
+            m_cgrp = re.fullmatch(r"/api/community/groups/([^/]+)", path)
+            if m_cgrp:
+                body = self._read_json()
+                grp = update_community_group(m_cgrp.group(1), body)
+                return self._send_json(HTTPStatus.OK, {"group": grp, "state": build_dashboard_state(current_user=user)})
+
             m = re.fullmatch(r"/api/items/([^/]+)", path)
             if not m:
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
             body = self._read_json()
             item_id = m.group(1)
             updated = update_item_attributes(item_id, body, source="app")
+            if body.get("category"):
+                try:
+                    trigger_category_discovery_async(str(body["category"]), user_id=user["id"])
+                except Exception:
+                    pass
             has_non_folder = any(k != "folder_id" for k in body.keys())
             live_sync = sync_item_live_channels(item_id) if has_non_folder else {"synced_count": 0, "error_count": 0, "synced": [], "errors": []}
             return self._send_json(
@@ -2425,6 +2540,8 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             )
         except AdminRequiredError as exc:
             return self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+        except LookupError as exc:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
         except ValueError as exc:
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception as exc:
@@ -2496,6 +2613,7 @@ def start_background_workers(stop_event: threading.Event) -> threading.Thread:
                             try:
                                 poll_marketplaces_for_attribute_changes(user_id=uid)
                                 poll_live_marketplace_orders()
+                                poll_reddit_bst_messages(user_id=uid)
                             except Exception:
                                 pass
                 if tick % 10 == 0:

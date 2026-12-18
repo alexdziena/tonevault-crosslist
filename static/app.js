@@ -94,6 +94,9 @@ const state = {
   itemSpellcheckIssues: [],
   bulkSpellcheckTimer: null,
   bulkSpellcheckSeq: 0,
+  communityInboxFilter: 'all',
+  communityPostItemId: null,
+  communityDraftsCache: {},
 };
 
 const EXPORT_JSON_UNSUPPORTED_REASONS = {
@@ -107,6 +110,7 @@ const TAB_TITLES = {
   shipping: 'Shipping — Rate & Box Optimizer',
   orders: 'Orders — Fulfillment & Receipts',
   offers: 'Offers — Price Drops & Direct Offers',
+  community: 'Community BST — Reddit & Facebook Groups',
   settings: 'Settings — Multiverse & Store Config',
 };
 
@@ -117,6 +121,7 @@ const TAB_BREADCRUMBS = {
   shipping: 'Shipping',
   orders: 'Orders',
   offers: 'Offers',
+  community: 'Community BST',
   settings: 'Settings',
 };
 
@@ -127,6 +132,7 @@ const TAB_SUBTITLES = {
   shipping: 'Compare carrier rates across Pirate Ship, Shippo, EasyPost, and marketplace labels',
   orders: 'Every sale across every timeline — thermal labels, packing inserts, and receipts ready to ship',
   offers: 'Turn watchers into buyers with statistical 7-day price drops and targeted marketplace offers',
+  community: 'Auto-discover & manage Reddit and Facebook Buy/Sell/Trade groups, capture offers, and trigger 60-min cart holds',
   settings: 'Manage origin ZIP, shipping profiles, custom spellcheck dictionary, invites, and API tokens',
 };
 
@@ -390,9 +396,11 @@ function renderSidebarCounts() {
   const enabledMp = (d.marketplaces || []).filter((m) => m.enabled).length;
   const itemCount = (d.items || []).length;
   const orderCount = (d.orders || []).length;
+  const communityUnread = Number(d.community?.unread_offer_count || 0);
   setBadge('nav-count-marketplaces', String(enabledMp), enabledMp > 0);
   setBadge('nav-count-inventory', String(itemCount), itemCount > 0);
   setBadge('nav-count-orders', String(orderCount), orderCount > 0);
+  setBadge('nav-count-community', String(communityUnread), communityUnread > 0);
 }
 
 function renderAll() {
@@ -407,6 +415,7 @@ function renderAll() {
   if (state.activeTab === 'shipping') renderShipping();
   if (state.activeTab === 'orders') renderOrders();
   if (state.activeTab === 'offers') renderOffers();
+  if (state.activeTab === 'community') renderCommunity();
   if (state.activeTab === 'settings') renderSettings();
 }
 
@@ -1271,6 +1280,15 @@ function renderInventory() {
           <span class="inv-cmd-label"><span class="material-symbols-rounded" aria-hidden="true" style="font-size:16px;">ios_share</span> Export</span>
           <select id="export-channel-select" aria-label="Marketplace export format" class="inline-input" style="width:auto;min-width:195px;padding:6px 10px;font-size:12.5px;" ${allItems.length ? '' : 'disabled'}>
             <option value="facebook_personal" ${state.exportChannel === 'facebook_personal' ? 'selected' : ''}>Facebook Marketplace (Personal)</option>
+            <option value="facebook_groups" ${state.exportChannel === 'facebook_groups' ? 'selected' : ''}>Facebook Buy/Sell/Trade Groups</option>
+            <option value="reddit_bst" ${state.exportChannel === 'reddit_bst' ? 'selected' : ''}>Reddit Buy/Sell/Trade Subreddits</option>
+            <option value="goat" ${state.exportChannel === 'goat' ? 'selected' : ''}>GOAT</option>
+            <option value="whatnot" ${state.exportChannel === 'whatnot' ? 'selected' : ''}>Whatnot</option>
+            <option value="stockx" ${state.exportChannel === 'stockx' ? 'selected' : ''}>StockX</option>
+            <option value="grailed" ${state.exportChannel === 'grailed' ? 'selected' : ''}>Grailed</option>
+            <option value="thredup" ${state.exportChannel === 'thredup' ? 'selected' : ''}>ThredUp</option>
+            <option value="vinted" ${state.exportChannel === 'vinted' ? 'selected' : ''}>Vinted</option>
+            <option value="vestiaire" ${state.exportChannel === 'vestiaire' ? 'selected' : ''}>Vestiaire Collective</option>
             <option value="mercari" ${state.exportChannel === 'mercari' ? 'selected' : ''}>Mercari</option>
             <option value="offerup" ${state.exportChannel === 'offerup' ? 'selected' : ''}>OfferUp (Local Pickup)</option>
             <option value="poshmark" ${state.exportChannel === 'poshmark' ? 'selected' : ''}>Poshmark</option>
@@ -2526,18 +2544,33 @@ function renderShipping() {
   };
 }
 
-function openCheckoutDialog(itemId = null, reservationId = null, marketplaceId = null) {
+function openCheckoutDialog(itemId = null, reservationId = null, marketplaceId = null, opts = {}) {
   const items = state.data.items;
   const mps = state.data.marketplaces;
   const activeItems = items.filter((i) => i.available_quantity > 0 || reservationId);
   const targetItem = items.find((i) => i.id === itemId) || activeItems[0] || items[0];
   const enabledMps = mps.filter((m) => m.enabled);
+  const mpPool = enabledMps.length ? [...enabledMps] : [...mps];
+  if (marketplaceId && !mpPool.some((m) => m.id === marketplaceId)) {
+    const extraMp = mps.find((m) => m.id === marketplaceId);
+    if (extraMp) mpPool.unshift(extraMp);
+  }
 
   document.getElementById('chk-reservation-id').value = reservationId || '';
+  const salePriceEl = document.getElementById('chk-sale-price');
+  if (salePriceEl) salePriceEl.value = opts?.salePrice ? String(opts.salePrice) : '';
+  if (opts?.buyerName) {
+    const bn = document.getElementById('chk-buyer-name');
+    if (bn) bn.value = opts.buyerName;
+  }
+  if (opts?.shipZip) {
+    const bz = document.getElementById('chk-zip');
+    if (bz) bz.value = opts.shipZip;
+  }
   document.getElementById('chk-item-id').innerHTML = items
-    .map((i) => `<option value="${esc(i.id)}" ${i.id === targetItem.id ? 'selected' : ''}>${esc(i.title)} (Avail: ${i.available_quantity})</option>`)
+    .map((i) => `<option value="${esc(i.id)}" ${i.id === targetItem?.id ? 'selected' : ''}>${esc(i.title)} (Avail: ${i.available_quantity})</option>`)
     .join('');
-  document.getElementById('chk-marketplace-id').innerHTML = (enabledMps.length ? enabledMps : mps)
+  document.getElementById('chk-marketplace-id').innerHTML = mpPool
     .map((m) => `<option value="${esc(m.id)}" ${m.id === marketplaceId ? 'selected' : ''}>${esc(m.name)}</option>`)
     .join('');
   document.getElementById('checkout-dialog').show();
@@ -4880,6 +4913,7 @@ document.getElementById('btn-ext-submit').addEventListener('click', async () => 
 });
 
 document.getElementById('btn-chk-submit').addEventListener('click', async () => {
+  const rawSalePrice = document.getElementById('chk-sale-price')?.value;
   const payload = {
     item_id: document.getElementById('chk-item-id').value,
     marketplace_id: document.getElementById('chk-marketplace-id').value,
@@ -4891,6 +4925,9 @@ document.getElementById('btn-chk-submit').addEventListener('click', async () => 
     ship_state: document.getElementById('chk-state').value,
     ship_zip: document.getElementById('chk-zip').value,
   };
+  if (rawSalePrice && Number(rawSalePrice) > 0) {
+    payload.sale_price = Number(rawSalePrice);
+  }
   try {
     const res = await api('/api/orders', { method: 'POST', body: JSON.stringify(payload) });
     document.getElementById('checkout-dialog').close();
@@ -4901,6 +4938,614 @@ document.getElementById('btn-chk-submit').addEventListener('click', async () => 
     showSnackbar(err.message, true);
   }
 });
+
+let activeAcceptMsgId = null;
+
+function openCommunityLogMsgDialog(defaultItemId = '') {
+  const items = state.data?.items || [];
+  const itemSel = document.getElementById('cmsg-item-id');
+  if (itemSel) {
+    itemSel.innerHTML =
+      `<option value="">Auto-detect from message / SKU</option>` +
+      items
+        .map(
+          (i) =>
+            `<option value="${esc(i.id)}" ${i.id === defaultItemId ? 'selected' : ''}>${esc(i.title)} (${esc(i.sku)})</option>`
+        )
+        .join('');
+  }
+  const senderEl = document.getElementById('cmsg-sender');
+  const subjEl = document.getElementById('cmsg-subject');
+  const bodyEl = document.getElementById('cmsg-body');
+  if (senderEl) senderEl.value = '';
+  if (subjEl) subjEl.value = '';
+  if (bodyEl) bodyEl.value = '';
+  document.getElementById('community-log-msg-dialog')?.show();
+}
+
+function openCommunityAcceptOfferDialog(msgId) {
+  const msgs = state.data?.community?.messages || [];
+  const msg = msgs.find((m) => m.id === msgId);
+  if (!msg) return;
+  activeAcceptMsgId = msgId;
+
+  const items = state.data?.items || [];
+  const itemSel = document.getElementById('cacc-item-id');
+  if (itemSel) {
+    itemSel.innerHTML = items
+      .map(
+        (i) =>
+          `<option value="${esc(i.id)}" ${i.id === msg.item_id ? 'selected' : ''}>${esc(i.title)} (${esc(i.sku)} &bull; Avail: ${i.available_quantity})</option>`
+      )
+      .join('');
+  }
+  const matchedItem = items.find((i) => i.id === msg.item_id) || items[0];
+  const priceEl = document.getElementById('cacc-price');
+  if (priceEl) {
+    const defPrice = msg.detected_offer_amount || matchedItem?.base_price || 100;
+    priceEl.value = String(defPrice);
+  }
+  const zipEl = document.getElementById('cacc-buyer-zip');
+  if (zipEl) zipEl.value = '90210';
+
+  const sumEl = document.getElementById('cacc-summary');
+  if (sumEl) {
+    sumEl.innerHTML = `From <strong>${esc(msg.sender_handle)}</strong> via <strong>${msg.platform === 'reddit' ? 'Reddit BST' : 'Facebook BST Group'}</strong>:<br/><em>"${esc(String(msg.body || '').slice(0, 180))}"</em>`;
+  }
+  const redditMp = (state.data?.marketplaces || []).find((m) => m.id === 'reddit_bst');
+  const replyRow = document.getElementById('cacc-reddit-reply-row');
+  const replyChk = document.getElementById('cacc-send-reddit-reply');
+  if (replyRow) {
+    const showReply = msg.platform === 'reddit' && Boolean(redditMp?.auth?.authenticated);
+    replyRow.style.display = showReply ? 'flex' : 'none';
+    if (replyChk) replyChk.checked = showReply;
+  }
+  document.getElementById('community-accept-offer-dialog')?.show();
+}
+
+document.getElementById('btn-cmsg-cancel')?.addEventListener('click', () => {
+  document.getElementById('community-log-msg-dialog')?.close();
+});
+document.getElementById('btn-cmsg-submit')?.addEventListener('click', async () => {
+  const bodyTxt = (document.getElementById('cmsg-body')?.value || '').trim();
+  if (!bodyTxt) {
+    showSnackbar('Enter the buyer message or comment text.', true);
+    return;
+  }
+  try {
+    const res = await api('/api/community/messages/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        platform: document.getElementById('cmsg-platform')?.value || 'reddit',
+        source_type: document.getElementById('cmsg-source-type')?.value || 'dm',
+        sender_handle: (document.getElementById('cmsg-sender')?.value || '').trim() || 'Buyer',
+        item_id: document.getElementById('cmsg-item-id')?.value || '',
+        subject: (document.getElementById('cmsg-subject')?.value || '').trim(),
+        body: bodyTxt,
+      }),
+    });
+    document.getElementById('community-log-msg-dialog')?.close();
+    state.data = res.state;
+    renderAll();
+    const m = res.message || {};
+    showSnackbar(
+      m.is_offer && m.detected_offer_amount
+        ? `Logged inbound message & detected ${money(m.detected_offer_amount)} offer from ${m.sender_handle}.`
+        : `Logged inbound message from ${m.sender_handle || 'buyer'}.`
+    );
+  } catch (err) {
+    showSnackbar(err.message, true);
+  }
+});
+
+document.getElementById('btn-cacc-cancel')?.addEventListener('click', () => {
+  document.getElementById('community-accept-offer-dialog')?.close();
+});
+document.getElementById('btn-cacc-submit')?.addEventListener('click', async () => {
+  if (!activeAcceptMsgId) return;
+  const itemId = document.getElementById('cacc-item-id')?.value || '';
+  const acceptedPrice = Number(document.getElementById('cacc-price')?.value || 0);
+  const buyerZip = (document.getElementById('cacc-buyer-zip')?.value || '90210').trim();
+  const payoutMode = document.getElementById('cacc-payout-mode')?.value || 'cash';
+  const sendRedditReply = Boolean(document.getElementById('cacc-send-reddit-reply')?.checked);
+  if (!itemId || !acceptedPrice || acceptedPrice <= 0) {
+    showSnackbar('Select an item and enter a valid accepted price > $0.', true);
+    return;
+  }
+  try {
+    const res = await api(`/api/community/messages/${encodeURIComponent(activeAcceptMsgId)}/accept-offer`, {
+      method: 'POST',
+      body: JSON.stringify({
+        item_id: itemId,
+        accepted_price: acceptedPrice,
+        buyer_zip: buyerZip,
+        payout_mode: payoutMode,
+        send_reddit_reply: sendRedditReply,
+      }),
+    });
+    document.getElementById('community-accept-offer-dialog')?.close();
+    state.data = res.state;
+    renderAll();
+    showSnackbar(
+      `Offer accepted (${money(acceptedPrice)})! Created 60-min Paxos cart hold ${res.reservation?.id || ''} & prepped shipping + buyer reply.`
+    );
+  } catch (err) {
+    showSnackbar(err.message, true);
+  }
+});
+
+async function loadCommunityDraftsForItem(itemId) {
+  if (!itemId) return;
+  try {
+    const res = await api(`/api/community/items/${encodeURIComponent(itemId)}/groups`);
+    state.communityDraftsCache[itemId] = res.drafts || [];
+    if (state.activeTab === 'community') renderCommunity();
+  } catch (_) {}
+}
+
+function renderCommunity() {
+  const panel = document.getElementById('panel-community');
+  if (!panel) return;
+  const comm = state.data?.community || { groups: [], discovery_jobs: [], posts: [], messages: [], categories: [] };
+  const items = state.data?.items || [];
+  const groups = comm.groups || [];
+  const jobs = comm.discovery_jobs || [];
+  const allMsgs = comm.messages || [];
+  const categories = comm.categories || [];
+  const redditMp = (state.data?.marketplaces || []).find((m) => m.id === 'reddit_bst');
+  const redditAuthed = Boolean(redditMp?.auth?.authenticated);
+
+  if (!state.communityPostItemId && items.length) {
+    state.communityPostItemId = items[0].id;
+  }
+  const activePostItemId = state.communityPostItemId || '';
+  if (activePostItemId && !state.communityDraftsCache[activePostItemId]) {
+    state.communityDraftsCache[activePostItemId] = [];
+    loadCommunityDraftsForItem(activePostItemId);
+  }
+
+  const filteredMsgs = allMsgs.filter((m) => {
+    if (state.communityInboxFilter === 'offers') return m.is_offer && m.status !== 'declined';
+    if (state.communityInboxFilter === 'accepted') return m.status === 'accepted' || m.status === 'converted';
+    return true;
+  });
+
+  const msgCardsHtml = filteredMsgs.length
+    ? filteredMsgs
+        .map((m) => {
+          const platLabel = m.platform === 'reddit' ? 'Reddit BST' : 'FB BST Group';
+          const srcLabel = m.source_type === 'group_comment' ? 'Group Comment' : m.source_type === 'post_reply' ? 'Post Reply' : 'DM';
+          const statusBadge =
+            m.status === 'accepted'
+              ? '<span class="badge badge-success">Offer Accepted &bull; 60m Cart Hold Active</span>'
+              : m.status === 'converted'
+                ? '<span class="badge badge-primary">Converted to Order</span>'
+                : m.status === 'declined'
+                  ? '<span class="badge badge-secondary">Declined</span>'
+                  : m.is_offer
+                    ? '<span class="badge badge-warning">Pending Offer</span>'
+                    : '<span class="badge badge-secondary">Message</span>';
+          const offerBadge = m.detected_offer_amount
+            ? `<span class="badge badge-success mono">Offer: ${money(m.detected_offer_amount)}</span>`
+            : '';
+          const prep = m.payment_prep || {};
+          const shipQuote = prep.recommended_shipping;
+          const prepHtml =
+            m.status === 'accepted' && prep.reservation_id
+              ? `<div class="fee-box" style="margin-top:10px;border-color:rgba(62,207,142,0.45);">
+                  <div class="fee-headline">
+                    <span><strong>Payment &amp; Shipping Prep Ready</strong> &bull; Hold <span class="mono">${esc(prep.reservation_id)}</span></span>
+                    <span class="badge badge-success">Est. Net: ${money(prep.estimated_net_payout ?? m.accepted_price)}</span>
+                  </div>
+                  <div style="font-size:12px;margin-top:6px;">
+                    Accepted Price: <strong>${money(m.accepted_price)}</strong>
+                    ${shipQuote ? ` &bull; Best Shipping: <strong>${esc(shipQuote.provider)} ${esc(shipQuote.service)} (${money(shipQuote.cost)})</strong>` : ''}
+                    ${prep.boxed_dimensions ? ` &bull; Box: ${prep.boxed_dimensions.weight_lbs} lbs (${prep.boxed_dimensions.length_in}x${prep.boxed_dimensions.width_in}x${prep.boxed_dimensions.height_in}")` : ''}
+                  </div>
+                  <div style="font-size:12px;margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--md-sys-color-surface);color:var(--md-sys-color-on-surface-variant);white-space:pre-wrap;">${esc(prep.reply_text || '')}</div>
+                  <div class="btn-row" style="margin-top:8px;">
+                    <md-outlined-button class="btn-copy-prep-reply" data-msg="${esc(m.id)}" style="--md-outlined-button-container-height:32px;"><md-icon slot="icon">content_copy</md-icon>Copy Buyer Reply</md-outlined-button>
+                    <md-filled-button class="btn-complete-community-sale" data-msg="${esc(m.id)}" style="--md-filled-button-container-height:32px;"><md-icon slot="icon">point_of_sale</md-icon>Payment Received &rarr; Complete Sale &amp; Ship</md-filled-button>
+                    <md-text-button class="btn-decline-offer" data-msg="${esc(m.id)}">Release Hold &amp; Decline</md-text-button>
+                  </div>
+                </div>`
+              : '';
+          const actionBtns =
+            m.status !== 'accepted' && m.status !== 'converted'
+              ? `<div class="btn-row" style="margin-top:8px;">
+                  <md-filled-button class="btn-accept-offer" data-msg="${esc(m.id)}" style="--md-filled-button-container-height:34px;"><md-icon slot="icon">handshake</md-icon>Accept Offer &amp; Hold Item (60m)</md-filled-button>
+                  ${m.status !== 'declined' ? `<md-outlined-button class="btn-decline-offer" data-msg="${esc(m.id)}" style="--md-outlined-button-container-height:34px;">Decline</md-outlined-button>` : ''}
+                  ${m.thread_url && /^https?:\/\//i.test(m.thread_url) ? `<a class="btn-link-pill" href="${esc(m.thread_url)}" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Open Thread</a>` : ''}
+                </div>`
+              : '';
+          return `
+            <div class="m3-card" style="padding:14px;">
+              <div class="mp-title-row">
+                <span class="mp-name">${esc(m.sender_handle)}</span>
+                <span class="badge badge-primary">${esc(platLabel)} &bull; ${esc(srcLabel)}</span>
+                ${offerBadge}
+                ${statusBadge}
+                ${m.item_title ? `<span class="badge badge-secondary">${esc(m.item_title)} (${esc(m.item_sku || '')})</span>` : '<span class="badge badge-secondary">Unlinked Item</span>'}
+              </div>
+              ${m.subject ? `<div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-top:4px;"><strong>Re:</strong> ${esc(m.subject)}</div>` : ''}
+              <div style="font-size:13px;margin-top:6px;line-height:1.45;">${esc(m.body)}</div>
+              ${actionBtns}
+              ${prepHtml}
+            </div>`;
+        })
+        .join('')
+    : `<div class="m3-card">No community messages or offers in this view yet. Click <strong>Log / Paste Message</strong> to record a buyer DM/comment, connect Reddit OAuth2 on <strong>Channels</strong> for automatic inbox polling, or use the Chrome Extension v1.3.0 to scan Facebook Group comments &amp; Messenger threads.</div>`;
+
+  const jobPills = jobs
+    .slice(0, 5)
+    .map((j) => {
+      const cls = j.status === 'completed' ? 'badge-success' : j.status === 'error' ? 'badge-error' : 'badge-warning';
+      return `<span class="badge ${cls}">${esc(j.category)}: ${esc(j.status)}${j.status === 'completed' ? ` (${j.reddit_found} Reddit, ${j.facebook_found} FB)` : ''}</span>`;
+    })
+    .join('');
+
+  const groupCardsHtml = groups.length
+    ? groups
+        .map((g) => {
+          const isReddit = g.platform === 'reddit';
+          const openUrl = isReddit
+            ? `https://www.reddit.com/${String(g.handle_or_url || '').replace(/^\/+/, '')}`
+            : g.handle_or_url;
+          const scopeLabel =
+            g.scope_type === 'item'
+              ? `Item: ${g.item_sku || g.item_id}`
+              : `Category: ${g.category}`;
+          const srcLabel =
+            g.source === 'custom'
+              ? 'Custom'
+              : g.source === 'auto_discovered'
+                ? 'Auto-Discovered'
+                : 'Curated BST';
+          return `
+            <div class="m3-card" style="padding:12px 14px;">
+              <div class="card-top" style="align-items:center;">
+                <div>
+                  <div class="mp-title-row">
+                    <span class="mp-name" style="font-size:14px;">${esc(g.name)}</span>
+                    <span class="badge ${isReddit ? 'badge-primary' : 'badge-secondary'}">${isReddit ? 'Reddit' : 'Facebook Group'}</span>
+                    <span class="badge badge-secondary">${esc(scopeLabel)}</span>
+                    <span class="badge ${g.source === 'custom' ? 'badge-success' : 'badge-secondary'}">${esc(srcLabel)}</span>
+                    ${g.enabled ? '' : '<span class="badge badge-warning">Disabled</span>'}
+                  </div>
+                  <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-top:4px;">${esc(g.description || g.handle_or_url)}</div>
+                  ${g.posting_rules ? `<div style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);margin-top:3px;"><strong>Rules:</strong> ${esc(g.posting_rules)}</div>` : ''}
+                </div>
+                <div class="btn-row" style="margin-top:0;">
+                  ${/^https?:\/\//i.test(openUrl) ? `<a class="btn-link-pill" href="${esc(openUrl)}" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Open</a>` : ''}
+                  <md-outlined-button class="btn-toggle-cgroup" data-id="${esc(g.id)}" data-enabled="${g.enabled ? '1' : '0'}" style="--md-outlined-button-container-height:30px;">${g.enabled ? 'Disable' : 'Enable'}</md-outlined-button>
+                  <md-text-button class="btn-del-cgroup" data-id="${esc(g.id)}">Remove</md-text-button>
+                </div>
+              </div>
+            </div>`;
+        })
+        .join('')
+    : `<div class="m3-card">No BST groups discovered yet. Enter any category above and click <strong>Discover Groups (Async)</strong>, or add a custom Reddit subreddit / Facebook Group below.</div>`;
+
+  const drafts = state.communityDraftsCache[activePostItemId] || [];
+  const draftCardsHtml = drafts.length
+    ? drafts
+        .map((dr) => {
+          const isReddit = dr.platform === 'reddit';
+          return `
+            <div class="m3-card" style="padding:12px 14px;">
+              <div class="mp-title-row">
+                <span class="mp-name" style="font-size:14px;">${esc(dr.group_name)}</span>
+                <span class="badge ${isReddit ? 'badge-primary' : 'badge-secondary'}">${isReddit ? 'Reddit [WTS]' : 'FB Group Post'}</span>
+                <span class="badge badge-success mono">${money(dr.price)}</span>
+              </div>
+              <div class="mono" style="font-size:12px;margin-top:6px;"><strong>Title:</strong> ${esc(dr.post_title)}</div>
+              <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-top:4px;white-space:pre-wrap;max-height:110px;overflow:auto;">${esc(dr.post_body)}</div>
+              <div class="btn-row" style="margin-top:8px;">
+                <md-outlined-button class="btn-copy-cpost" data-group="${esc(dr.group_id)}" style="--md-outlined-button-container-height:32px;"><md-icon slot="icon">content_copy</md-icon>Copy Post</md-outlined-button>
+                <a class="btn-link-pill btn-link-pill-tonal" href="${esc(dr.submit_url)}" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>${isReddit ? 'Open Prefilled Reddit Submit' : 'Open Facebook Group'}</a>
+                ${isReddit && redditAuthed ? `<md-filled-button class="btn-submit-cpost-live" data-group="${esc(dr.group_id)}" style="--md-filled-button-container-height:32px;"><md-icon slot="icon">send</md-icon>Submit Live to Reddit</md-filled-button>` : ''}
+                <md-filled-tonal-button class="btn-track-cpost" data-group="${esc(dr.group_id)}" style="--md-filled-tonal-button-container-height:32px;"><md-icon slot="icon">bookmark_add</md-icon>Track Post</md-filled-tonal-button>
+              </div>
+            </div>`;
+        })
+        .join('')
+    : `<div class="m3-card">No enabled BST groups match this item yet. Discover groups for its category or add a custom group for this SKU above.</div>`;
+
+  panel.innerHTML = `
+    <div class="section-header">
+      <div>
+        <h2>Inbound Offers &amp; Group Messages</h2>
+        <div class="section-sub">Propagate buyer DMs &amp; comments from Reddit BST subreddits and Facebook Buy/Sell/Trade groups. Accepting an offer atomically creates a 60-minute Multi-Paxos cart hold across all channels and preps payment + shipping.</div>
+      </div>
+      <div class="btn-row" style="margin-top:0;">
+        <md-outlined-button id="btn-sync-reddit-inbox" title="Poll Reddit OAuth2 inbox for new buyer DMs &amp; post replies">
+          <md-icon slot="icon">sync</md-icon>
+          Sync Reddit Inbox
+        </md-outlined-button>
+        <md-filled-button id="btn-open-log-cmsg">
+          <md-icon slot="icon">add_comment</md-icon>
+          Log / Paste Message
+        </md-filled-button>
+      </div>
+    </div>
+
+    <div class="btn-row" style="margin-bottom:12px;">
+      <md-outlined-button class="btn-cmsg-filter ${state.communityInboxFilter === 'all' ? 'active-chip' : ''}" data-filter="all">All (${allMsgs.length})</md-outlined-button>
+      <md-outlined-button class="btn-cmsg-filter ${state.communityInboxFilter === 'offers' ? 'active-chip' : ''}" data-filter="offers">Offers (${allMsgs.filter((m) => m.is_offer && m.status !== 'declined').length})</md-outlined-button>
+      <md-outlined-button class="btn-cmsg-filter ${state.communityInboxFilter === 'accepted' ? 'active-chip' : ''}" data-filter="accepted">Accepted Holds (${allMsgs.filter((m) => m.status === 'accepted' || m.status === 'converted').length})</md-outlined-button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-bottom:24px;">${msgCardsHtml}</div>
+
+    <div class="section-header">
+      <div>
+        <h2>Auto-Discovered &amp; Custom BST Groups</h2>
+        <div class="section-sub">Adding or editing a category triggers background auto-discovery of Reddit BST subreddits &amp; Facebook BST groups. Add custom groups to an entire category or a single SKU.</div>
+      </div>
+    </div>
+
+    <div class="m3-card" style="margin-bottom:14px;">
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
+        <label class="native-select-wrap" style="min-width:220px;flex:1;">
+          <span>Discover BST Groups for Category (Async)</span>
+          <input id="comm-discover-cat" class="inline-input" list="comm-cat-datalist" placeholder="e.g. Effects Pedals, Sneakers, Video Games" value="${esc(categories[0] || 'Effects Pedals')}" />
+          <datalist id="comm-cat-datalist">${categories.map((c) => `<option value="${esc(c)}"></option>`).join('')}</datalist>
+        </label>
+        <md-filled-tonal-button id="btn-comm-discover">
+          <md-icon slot="icon">travel_explore</md-icon>
+          Discover Groups (Async)
+        </md-filled-tonal-button>
+      </div>
+      ${jobPills ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">${jobPills}</div>` : ''}
+    </div>
+
+    <div class="m3-card" style="margin-bottom:14px;">
+      <div style="font-weight:600;margin-bottom:8px;">Add Custom Reddit Subreddit or Facebook BST Group</div>
+      <div class="form-grid">
+        <label class="native-select-wrap">
+          <span>Platform</span>
+          <select id="cgrp-platform">
+            <option value="reddit">Reddit Subreddit (r/...)</option>
+            <option value="facebook_group">Facebook Buy/Sell/Trade Group</option>
+          </select>
+        </label>
+        <label class="native-select-wrap">
+          <span>Attach Scope</span>
+          <select id="cgrp-scope">
+            <option value="category">Entire Category</option>
+            <option value="item">Individual Item (SKU)</option>
+          </select>
+        </label>
+        <label class="native-select-wrap" id="cgrp-cat-wrap">
+          <span>Category</span>
+          <input id="cgrp-category" class="inline-input" list="comm-cat-datalist" placeholder="e.g. Effects Pedals" value="${esc(categories[0] || 'Effects Pedals')}" />
+        </label>
+        <label class="native-select-wrap" id="cgrp-item-wrap" style="display:none;">
+          <span>Item (SKU)</span>
+          <select id="cgrp-item-id">
+            ${items.map((i) => `<option value="${esc(i.id)}">${esc(i.title)} (${esc(i.sku)})</option>`).join('')}
+          </select>
+        </label>
+        <label class="native-select-wrap">
+          <span>Subreddit (r/...) or Facebook Group URL</span>
+          <input id="cgrp-target" class="inline-input" placeholder="r/Gear4Sale or https://www.facebook.com/groups/..." />
+        </label>
+        <label class="native-select-wrap">
+          <span>Display Name (Optional)</span>
+          <input id="cgrp-name" class="inline-input" placeholder="e.g. Brooklyn Guitar BST" />
+        </label>
+      </div>
+      <div style="display:flex;justify-content:flex-end;margin-top:10px;">
+        <md-filled-button id="btn-add-cgroup">
+          <md-icon slot="icon">group_add</md-icon>
+          Add Custom Group
+        </md-filled-button>
+      </div>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:24px;">${groupCardsHtml}</div>
+
+    <div class="section-header">
+      <div>
+        <h2>Post Item to Matching Community Groups</h2>
+        <div class="section-sub">Formatted [WTS] Reddit posts and Facebook BST Group posts for all enabled groups matching the selected item's category or SKU.</div>
+      </div>
+      <label class="native-select-wrap" style="min-width:260px;">
+        <span>Select Item to Post</span>
+        <select id="comm-post-item-select">
+          ${items.map((i) => `<option value="${esc(i.id)}" ${i.id === activePostItemId ? 'selected' : ''}>${esc(i.title)} (${esc(i.sku)})</option>`).join('')}
+        </select>
+      </label>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:10px;">${draftCardsHtml}</div>
+  `;
+
+  document.getElementById('btn-open-log-cmsg')?.addEventListener('click', () => openCommunityLogMsgDialog(activePostItemId));
+  document.getElementById('btn-sync-reddit-inbox')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/community/messages/sync', { method: 'POST', body: '{}' });
+      state.data = res.state;
+      renderAll();
+      if (!res.polled && res.reason === 'reddit_not_authenticated') {
+        showSnackbar('Connect Reddit BST (OAuth2) on the Channels tab to auto-poll Reddit DMs & comments.', true);
+      } else {
+        showSnackbar(`Synced Reddit inbox: ${res.ingested_count || 0} new message(s) ingested.`);
+      }
+    } catch (err) {
+      showSnackbar(err.message, true);
+    }
+  });
+
+  document.querySelectorAll('.btn-cmsg-filter').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.communityInboxFilter = b.dataset.filter || 'all';
+      renderCommunity();
+    });
+  });
+
+  document.querySelectorAll('.btn-accept-offer').forEach((b) => {
+    b.addEventListener('click', () => openCommunityAcceptOfferDialog(b.dataset.msg));
+  });
+  document.querySelectorAll('.btn-decline-offer').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/community/messages/${encodeURIComponent(b.dataset.msg)}/decline-offer`, { method: 'POST', body: '{}' });
+        state.data = res.state;
+        renderAll();
+        showSnackbar(res.released_hold ? 'Offer declined & 60-minute cart hold released.' : 'Offer marked declined.');
+      } catch (err) {
+        showSnackbar(err.message, true);
+      }
+    });
+  });
+  document.querySelectorAll('.btn-copy-prep-reply').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const m = allMsgs.find((x) => x.id === b.dataset.msg);
+      if (!m?.payment_prep?.reply_text) return;
+      try {
+        await copyTextToClipboard(m.payment_prep.reply_text);
+        showSnackbar('Copied buyer acceptance & payment instructions reply to clipboard.');
+      } catch (err) {
+        showSnackbar(err.message, true);
+      }
+    });
+  });
+  document.querySelectorAll('.btn-complete-community-sale').forEach((b) => {
+    b.addEventListener('click', () => {
+      const m = allMsgs.find((x) => x.id === b.dataset.msg);
+      const pf = m?.payment_prep?.checkout_prefill;
+      if (!pf) return;
+      openCheckoutDialog(pf.item_id, pf.reservation_id, pf.marketplace_id, {
+        salePrice: pf.sale_price,
+        buyerName: pf.buyer_name,
+        shipZip: pf.ship_zip,
+      });
+    });
+  });
+
+  document.getElementById('btn-comm-discover')?.addEventListener('click', async () => {
+    const cat = (document.getElementById('comm-discover-cat')?.value || '').trim();
+    if (!cat) {
+      showSnackbar('Enter a category name to discover BST groups.', true);
+      return;
+    }
+    try {
+      const res = await api('/api/community/discover', {
+        method: 'POST',
+        body: JSON.stringify({ category: cat, force: true }),
+      });
+      state.data = res.state;
+      state.communityDraftsCache = {};
+      renderAll();
+      showSnackbar(`Background BST discovery queued for "${cat}". Refreshing results automatically...`);
+      setTimeout(() => refreshState().catch(() => {}), 1500);
+    } catch (err) {
+      showSnackbar(err.message, true);
+    }
+  });
+
+  const scopeSel = document.getElementById('cgrp-scope');
+  const catWrap = document.getElementById('cgrp-cat-wrap');
+  const itemWrap = document.getElementById('cgrp-item-wrap');
+  scopeSel?.addEventListener('change', () => {
+    const isItem = scopeSel.value === 'item';
+    if (catWrap) catWrap.style.display = isItem ? 'none' : '';
+    if (itemWrap) itemWrap.style.display = isItem ? '' : 'none';
+  });
+
+  document.getElementById('btn-add-cgroup')?.addEventListener('click', async () => {
+    const scopeType = document.getElementById('cgrp-scope')?.value || 'category';
+    const payload = {
+      platform: document.getElementById('cgrp-platform')?.value || 'reddit',
+      scope_type: scopeType,
+      category: scopeType === 'category' ? (document.getElementById('cgrp-category')?.value || '').trim() : '',
+      item_id: scopeType === 'item' ? document.getElementById('cgrp-item-id')?.value || '' : '',
+      handle_or_url: (document.getElementById('cgrp-target')?.value || '').trim(),
+      name: (document.getElementById('cgrp-name')?.value || '').trim(),
+    };
+    try {
+      const res = await api('/api/community/groups', { method: 'POST', body: JSON.stringify(payload) });
+      state.data = res.state;
+      state.communityDraftsCache = {};
+      renderAll();
+      showSnackbar(`Added custom group "${res.group?.name || payload.handle_or_url}".`);
+    } catch (err) {
+      showSnackbar(err.message, true);
+    }
+  });
+
+  document.querySelectorAll('.btn-toggle-cgroup').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/community/groups/${encodeURIComponent(b.dataset.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: b.dataset.enabled !== '1' }),
+        });
+        state.data = res.state;
+        state.communityDraftsCache = {};
+        renderAll();
+      } catch (err) {
+        showSnackbar(err.message, true);
+      }
+    });
+  });
+
+  document.querySelectorAll('.btn-del-cgroup').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/community/groups/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' });
+        state.data = res.state;
+        state.communityDraftsCache = {};
+        renderAll();
+        showSnackbar('Removed community group.');
+      } catch (err) {
+        showSnackbar(err.message, true);
+      }
+    });
+  });
+
+  document.getElementById('comm-post-item-select')?.addEventListener('change', (e) => {
+    state.communityPostItemId = e.target.value;
+    loadCommunityDraftsForItem(state.communityPostItemId);
+  });
+
+  document.querySelectorAll('.btn-copy-cpost').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const dr = drafts.find((d) => d.group_id === b.dataset.group);
+      if (!dr) return;
+      try {
+        await copyTextToClipboard(`${dr.post_title}\n\n${dr.post_body}`);
+        showSnackbar(`Copied formatted post for ${dr.group_name}.`);
+      } catch (err) {
+        showSnackbar(err.message, true);
+      }
+    });
+  });
+
+  document.querySelectorAll('.btn-track-cpost, .btn-submit-cpost-live').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const submitLive = b.classList.contains('btn-submit-cpost-live');
+      try {
+        const res = await api('/api/community/posts', {
+          method: 'POST',
+          body: JSON.stringify({
+            item_id: activePostItemId,
+            group_id: b.dataset.group,
+            submit_live: submitLive,
+          }),
+        });
+        state.data = res.state;
+        renderAll();
+        showSnackbar(
+          submitLive
+            ? `Submitted live Reddit post! ${res.post?.external_post_url || ''}`
+            : `Saved tracked community post for ${res.draft?.group_name || 'group'}.`
+        );
+      } catch (err) {
+        showSnackbar(err.message, true);
+      }
+    });
+  });
+}
 
 async function loadEtsyProfiles(showToast = false) {
   try {

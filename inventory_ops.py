@@ -815,6 +815,60 @@ EXPORT_CHANNEL_SPECS: Dict[str, Dict[str, Any]] = {
             "quantity",
         ],
     },
+    "goat": {
+        "label": "GOAT",
+        "filename_prefix": "goat-listings",
+        "max_rows": 500,
+        "columns": ["title", "brand", "model", "sku", "category", "condition", "price", "size", "colorway", "description", "quantity"],
+    },
+    "whatnot": {
+        "label": "Whatnot",
+        "filename_prefix": "whatnot-listings",
+        "max_rows": 500,
+        "columns": ["Category", "Sub Category", "Title", "Description", "Quantity", "Type", "Price", "Shipping Profile", "SKU", "Condition", "Brand"],
+    },
+    "stockx": {
+        "label": "StockX",
+        "filename_prefix": "stockx-listings",
+        "max_rows": 500,
+        "columns": ["title", "brand", "model", "style_sku", "category", "condition", "ask_price", "size", "description", "quantity"],
+    },
+    "grailed": {
+        "label": "Grailed",
+        "filename_prefix": "grailed-listings",
+        "max_rows": 500,
+        "columns": ["title", "designer_brand", "category", "size", "color", "condition", "price", "shipping_price", "description", "sku", "quantity"],
+    },
+    "thredup": {
+        "label": "ThredUp",
+        "filename_prefix": "thredup-listings",
+        "max_rows": 500,
+        "columns": ["title", "brand", "category", "condition", "listing_type", "price", "color", "description", "sku", "quantity"],
+    },
+    "vinted": {
+        "label": "Vinted",
+        "filename_prefix": "vinted-listings",
+        "max_rows": 500,
+        "columns": ["title", "brand", "category", "condition", "color", "price", "package_size", "description", "sku", "quantity"],
+    },
+    "vestiaire": {
+        "label": "Vestiaire Collective",
+        "filename_prefix": "vestiaire-collective-listings",
+        "max_rows": 500,
+        "columns": ["title", "brand", "model", "category", "condition", "color", "price", "description", "serial_number", "sku", "quantity"],
+    },
+    "facebook_groups": {
+        "label": "Facebook Buy/Sell/Trade Groups",
+        "filename_prefix": "facebook-bst-groups",
+        "max_rows": 500,
+        "columns": ["title", "price", "category", "condition", "brand", "model", "description", "location_zip", "shipping_price", "sku", "quantity"],
+    },
+    "reddit_bst": {
+        "label": "Reddit Buy/Sell/Trade Subreddits",
+        "filename_prefix": "reddit-bst-posts",
+        "max_rows": 500,
+        "columns": ["reddit_title", "price", "category", "condition", "brand", "model", "reddit_body", "location_zip", "shipping_price", "sku", "quantity"],
+    },
 }
 
 
@@ -871,6 +925,40 @@ def _map_channel_condition(marketplace_id: str, condition: str) -> str:
         if "very good" in low or "good" in low:
             return "Used - Good"
         return "Used - Fair"
+    if marketplace_id in ("goat", "stockx"):
+        if "brand new" in low or low == "new" or "deadstock" in low or "mint" in low:
+            return "New"
+        return "Used"
+    if marketplace_id == "grailed":
+        if "brand new" in low or low == "new":
+            return "New/Never Worn"
+        if "mint" in low or "excellent" in low or "like new" in low:
+            return "Gently Used"
+        if "very good" in low or "good" in low:
+            return "Used"
+        return "Very Worn"
+    if marketplace_id == "vinted":
+        if "brand new" in low or low == "new":
+            return "New with tags"
+        if "mint" in low or "excellent" in low:
+            return "Very good"
+        if "very good" in low or "good" in low:
+            return "Good"
+        return "Satisfactory"
+    if marketplace_id == "vestiaire":
+        if "brand new" in low or low == "new":
+            return "Never worn"
+        if "mint" in low or "excellent" in low:
+            return "Very good condition"
+        if "very good" in low or "good" in low:
+            return "Good condition"
+        return "Fair condition"
+    if marketplace_id == "thredup":
+        if "brand new" in low or low == "new":
+            return "New with tags"
+        if "mint" in low or "excellent" in low:
+            return "Excellent"
+        return "Very Good"
     return (condition or "Very Good").strip()
 
 
@@ -1102,6 +1190,140 @@ def export_marketplace_listings(
                 "sku": item.get("sku") or "",
                 "quantity": str(qty_int),
             }
+        elif mp_id == "goat":
+            rec = {
+                "title": item["title"],
+                "brand": item.get("brand") or "Other",
+                "model": item.get("model") or "",
+                "sku": item.get("sku") or "",
+                "category": matched_cat_name,
+                "condition": mapped_cond,
+                "price": f"{price_val:.2f}",
+                "size": item.get("size") or "OS",
+                "colorway": item.get("finish_color") or "",
+                "description": _strip_html_plain(desc),
+                "quantity": str(qty_int),
+            }
+        elif mp_id == "whatnot":
+            cat_parts = [p.strip() for p in matched_cat_name.split(">")]
+            rec = {
+                "Category": cat_parts[0] if cat_parts else "Electronics",
+                "Sub Category": cat_parts[1] if len(cat_parts) > 1 else cat_parts[0],
+                "Title": str(item["title"])[:120],
+                "Description": _strip_html_plain(desc),
+                "Quantity": str(qty_int),
+                "Type": "Buy It Now",
+                "Price": f"{price_val:.2f}",
+                "Shipping Profile": f"{weight_lbs:.1f} lbs ({boxed['length_in']}x{boxed['width_in']}x{boxed['height_in']} in)",
+                "SKU": item.get("sku") or "",
+                "Condition": mapped_cond,
+                "Brand": item.get("brand") or "",
+            }
+        elif mp_id == "stockx":
+            rec = {
+                "title": item["title"],
+                "brand": item.get("brand") or "",
+                "model": item.get("model") or "",
+                "style_sku": item.get("sku") or "",
+                "category": matched_cat_name,
+                "condition": mapped_cond,
+                "ask_price": f"{price_val:.2f}",
+                "size": item.get("size") or "OS",
+                "description": _strip_html_plain(desc),
+                "quantity": str(qty_int),
+            }
+        elif mp_id == "grailed":
+            rec = {
+                "title": str(item["title"])[:80],
+                "designer_brand": item.get("brand") or "Vintage",
+                "category": matched_cat_name,
+                "size": item.get("size") or "OS",
+                "color": item.get("finish_color") or "Multi",
+                "condition": mapped_cond,
+                "price": f"{price_val:.2f}",
+                "shipping_price": f"{shipping_price:.2f}",
+                "description": _strip_html_plain(desc),
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
+        elif mp_id == "thredup":
+            rec = {
+                "title": item["title"],
+                "brand": item.get("brand") or "Unbranded",
+                "category": matched_cat_name,
+                "condition": mapped_cond,
+                "listing_type": "Direct Listing" if price_val >= 20.0 else "Clean Out Kit",
+                "price": f"{price_val:.2f}",
+                "color": item.get("finish_color") or "",
+                "description": _strip_html_plain(desc),
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
+        elif mp_id == "vinted":
+            pkg_size = "Small" if weight_lbs <= 2.0 else ("Medium" if weight_lbs <= 6.0 else "Large")
+            rec = {
+                "title": item["title"],
+                "brand": item.get("brand") or "",
+                "category": matched_cat_name,
+                "condition": mapped_cond,
+                "color": item.get("finish_color") or "",
+                "price": f"{price_val:.2f}",
+                "package_size": pkg_size,
+                "description": _strip_html_plain(desc),
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
+        elif mp_id == "vestiaire":
+            rec = {
+                "title": item["title"],
+                "brand": item.get("brand") or "",
+                "model": item.get("model") or "",
+                "category": matched_cat_name,
+                "condition": mapped_cond,
+                "color": item.get("finish_color") or "",
+                "price": f"{price_val:.2f}",
+                "description": _strip_html_plain(desc),
+                "serial_number": item.get("serial_number") or "",
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
+        elif mp_id == "facebook_groups":
+            rec = {
+                "title": item["title"],
+                "price": f"{price_val:.2f}",
+                "category": matched_cat_name,
+                "condition": mapped_cond,
+                "brand": item.get("brand") or "",
+                "model": item.get("model") or "",
+                "description": _strip_html_plain(desc),
+                "location_zip": item_origin_zip,
+                "shipping_price": f"{shipping_price:.2f}",
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
+        elif mp_id == "reddit_bst":
+            reddit_title = f"[WTS] [US] [H] {item['title']} [W] ${price_val:.0f} PayPal G&S"
+            reddit_body = (
+                f"**{item['title']}**\n\n"
+                f"- **Condition:** {mapped_cond}\n"
+                f"- **Price:** ${price_val:.2f} (+ ${shipping_price:.2f} est. shipping from {item_origin_zip})\n"
+                f"- **SKU:** {item.get('sku') or ''}\n\n"
+                f"{_strip_html_plain(desc)}\n\n"
+                "Comment before PM/chat. PayPal Goods & Services."
+            )
+            rec = {
+                "reddit_title": reddit_title,
+                "price": f"{price_val:.2f}",
+                "category": matched_cat_name,
+                "condition": mapped_cond,
+                "brand": item.get("brand") or "",
+                "model": item.get("model") or "",
+                "reddit_body": reddit_body,
+                "location_zip": item_origin_zip,
+                "shipping_price": f"{shipping_price:.2f}",
+                "sku": item.get("sku") or "",
+                "quantity": str(qty_int),
+            }
         else:  # depop
             rec = {
                 "title": item["title"],
@@ -1131,7 +1353,7 @@ def export_marketplace_listings(
         writer.writeheader()
         for rec in records:
             safe_row = {
-                k: (rec[k] if k in ("price", "original_price", "shipping_price", "weight_lbs", "quantity", "offers_enabled") else _csv_safe_text(rec[k]))
+                k: (rec[k] if k in ("price", "original_price", "shipping_price", "weight_lbs", "quantity", "offers_enabled", "Price", "Quantity", "ask_price") else _csv_safe_text(rec[k]))
                 for k in spec["columns"]
             }
             writer.writerow(safe_row)

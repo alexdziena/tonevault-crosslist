@@ -354,6 +354,10 @@ def claim_legacy_default_owner_data(
             "offer_campaigns",
             "fb_pending_actions",
             "oauth_states",
+            "community_groups",
+            "community_discovery_jobs",
+            "community_posts",
+            "community_messages",
         ):
             conn.execute(
                 f"UPDATE {table} SET user_id = ? WHERE user_id = ?",

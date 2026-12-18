@@ -825,6 +825,52 @@ if (!window.__tonevaultFbAutofillLoaded) {
     } catch (_) {}
   }
 
+  function scanFacebookCommunityMessages() {
+    const path = String(window.location.pathname || '');
+    const isMessenger = /\/messages\//i.test(path);
+    const isGroup = /\/groups\//i.test(path);
+    if (!isMessenger && !isGroup) {
+      return { ok: false, messages: [], error: 'Open a Facebook Group post or Facebook Messenger thread to scan buyer messages.' };
+    }
+    const nodes = Array.from(
+      document.querySelectorAll('[role="article"], [role="row"], [data-testid="message-container"]')
+    ).filter(isVisible);
+    const seen = new Set();
+    const messages = [];
+    const pageTitle = normalizeText(document.title || '');
+    const pageUrl = String(window.location.href || '');
+
+    for (const el of nodes) {
+      const txt = normalizeText(el.innerText || el.textContent || '');
+      if (!txt || txt.length < 4 || txt.length > 1500) continue;
+      // Only capture messages that look relevant to a sale or offer ($ amount or buy/offer language)
+      if (!/(\$\s*\d|\boffer\b|\btake\b|\bavailable\b|\binterested\b|\bship\b|\bpaypal\b|\bvenmo\b|\bzelle\b|\bprice\b|\bdibs\b)/i.test(txt)) {
+        continue;
+      }
+      const authorEl = el.querySelector('a[role="link"] span, h3, strong');
+      const sender = normalizeText(authorEl?.textContent || '') || 'Facebook User';
+      const sig = `${sender.slice(0, 40)}::${txt.slice(0, 120)}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      let hash = 0;
+      for (let i = 0; i < sig.length; i++) {
+        hash = ((hash << 5) - hash + sig.charCodeAt(i)) | 0;
+      }
+      messages.push({
+        platform: 'facebook_group',
+        source_type: isMessenger ? 'dm' : 'group_comment',
+        external_message_id: `fbext-${Math.abs(hash).toString(36)}`,
+        sender_handle: sender,
+        sender_name: sender,
+        subject: pageTitle.slice(0, 160),
+        body: txt.slice(0, 1000),
+        thread_url: pageUrl,
+      });
+      if (messages.length >= 25) break;
+    }
+    return { ok: true, source: isMessenger ? 'messenger' : 'group', messages };
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'TONEVAULT_FB_AUTOFILL' && msg.payload) {
       applyAutofill(msg.payload)
@@ -837,6 +883,22 @@ if (!window.__tonevaultFbAutofillLoaded) {
         sendResponse(scanFacebookListings());
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || String(err), listings: [] });
+      }
+      return true;
+    }
+    if (msg?.type === 'TONEVAULT_FB_SCAN_COMMUNITY_MESSAGES') {
+      try {
+        const scanned = scanFacebookCommunityMessages();
+        if (msg.push && scanned.ok && scanned.messages.length && chrome?.runtime?.sendMessage) {
+          chrome.runtime.sendMessage(
+            { type: 'TONEVAULT_INGEST_COMMUNITY_MESSAGES', messages: scanned.messages, origin: msg.origin },
+            (ingestRes) => sendResponse({ ...scanned, ingest: ingestRes })
+          );
+          return true;
+        }
+        sendResponse(scanned);
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || String(err), messages: [] });
       }
       return true;
     }

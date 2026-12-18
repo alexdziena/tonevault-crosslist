@@ -323,6 +323,249 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
         ],
         "extra_config": {"boosted_listing_fee_pct": 12.0},
     },
+    {
+        "id": "goat",
+        "name": "GOAT",
+        "domain": "goat.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 9.5,
+        "payment_processing_pct": 2.9,  # 2.9% cash-out fee on payout
+        "payment_processing_flat": 0.00,
+        "per_order_fee": 5.00,  # $5 US flat seller fee
+        "commission_cap": None,
+        "fee_on_shipping": False,
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "GOAT / Alias does not expose a public buyer-cart webhook. Crosslist via CSV/JSON export and update inventory upon sale."
+        ),
+        "hidden_fees": [
+            "9.5% base commission at Seller Rating 90+ (rises to 15%–25% if rating drops due to cancellations).",
+            "$5.00 flat US seller fee per item (higher for international locations, $0 for approved drop-off).",
+            "2.9% cash-out fee applies when transferring GOAT/Alias earnings to bank or PayPal.",
+        ],
+        "extra_config": {"seller_rating_tier": "90+", "cashout_fee_pct": 2.9},
+    },
+    {
+        "id": "whatnot",
+        "name": "Whatnot",
+        "domain": "whatnot.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 8.0,  # 8% standard US (5% electronics; tiered lower for high-volume sellers)
+        "payment_processing_pct": 2.9,
+        "payment_processing_flat": 0.30,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": False,
+        "fee_on_tax": True,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Whatnot supports bulk CSV inventory upload for Buy-It-Now & live show listings, with no public buyer-cart webhook."
+        ),
+        "hidden_fees": [
+            "8% commission on sold item price for most categories (5% for Electronics; 2026 volume tiers drop as low as 3%).",
+            "2.9% + $0.30 payment processing fee applies to total order INCLUDING shipping and buyer sales tax.",
+            "Optional show/listing Promote Tools charge additional ad fees if enabled.",
+        ],
+        "extra_config": {"electronics_commission_pct": 5.0},
+    },
+    {
+        "id": "stockx",
+        "name": "StockX",
+        "domain": "stockx.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 9.0,  # Level 1 seller transaction fee (min $5)
+        "payment_processing_pct": 3.0,
+        "payment_processing_flat": 0.00,
+        "per_order_fee": 5.00,  # ~$5 US single-item seller shipping deduction
+        "commission_cap": None,
+        "fee_on_shipping": False,
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "StockX operates a live Bid/Ask exchange via official Public API v2 (OAuth2 + x-api-key) with batch listings & order tracking (no buyer cart hold)."
+        ),
+        "hidden_fees": [
+            "9% Level 1 transaction fee (minimum $5.00 per item; decreases at higher seller levels).",
+            "3% payment processing fee applies to every sale.",
+            "~$5.00 US seller shipping deduction per single-item shipment to StockX verification center.",
+        ],
+        "extra_config": {"min_commission": 5.0, "seller_level": 1},
+    },
+    {
+        "id": "grailed",
+        "name": "Grailed",
+        "domain": "grailed.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 9.0,  # 9% >= $120; 6% (min $1.99) < $120 (May 2026 tiered schedule)
+        "payment_processing_pct": 3.49,
+        "payment_processing_flat": 0.49,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": True,
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Grailed does not publish a public seller REST or cart webhook API; use CSV/JSON export & Guided Copy."
+        ),
+        "hidden_fees": [
+            "Tiered commission (May 2026): 9% on sales $120+, or 6% (min $1.99) on sales under $120.",
+            "3.49% + $0.49 domestic Stripe/PayPal payment processing applies to item price + shipping (4.99% + $0.49 international).",
+            "Payouts release ~3 days after carrier delivery confirmation.",
+        ],
+        "extra_config": {"low_tier_threshold": 120.0, "low_tier_pct": 6.0, "low_tier_min": 1.99},
+    },
+    {
+        "id": "thredup",
+        "name": "ThredUp",
+        "domain": "thredup.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 0.0,  # 0% on Direct Listing ($20+); Clean Out consignment uses sliding scale
+        "payment_processing_pct": 0.0,
+        "payment_processing_flat": 0.00,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": False,
+        "fee_on_tax": False,
+        "default_payout_mode": "direct_listing",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "ThredUp supports Direct Listings (0% seller fee on items $20+) and Clean Out consignment bags; no public seller API."
+        ),
+        "hidden_fees": [
+            "Direct Listing ($20 minimum): 0% seller fee — buyer pays ThredUp service fee instead.",
+            "Clean Out Kit Consignment: sliding consignment commission takes 20%–85% depending on sale price PLUS $14.99 Standard ($34.99 Premium) bag processing fee.",
+            "Optional Clean Out Return Assurance costs $10.99 if you want unaccepted/unsold items returned.",
+        ],
+        "extra_config": {"clean_out_bag_fee": 14.99, "direct_listing_min_price": 20.0},
+    },
+    {
+        "id": "vinted",
+        "name": "Vinted",
+        "domain": "vinted.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 0.0,
+        "payment_processing_pct": 0.0,
+        "payment_processing_flat": 0.00,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": False,
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Vinted charges 0% seller fees (buyer pays Buyer Protection & shipping) and does not expose a public seller API."
+        ),
+        "hidden_fees": [
+            "0% selling fee and 0% payment processing fee for sellers — you keep 100% of the sold item price.",
+            "Buyer pays Vinted's Buyer Protection fee and prepaid shipping label directly at checkout.",
+            "Optional Bump / Wardrobe Spotlight promotions cost extra only if manually purchased.",
+        ],
+        "extra_config": {},
+    },
+    {
+        "id": "vestiaire",
+        "name": "Vestiaire Collective",
+        "domain": "vestiairecollective.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": False,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 17.0,  # Oct 15, 2026 US schedule: 17% ($75-$15,000), $12 flat <$75, $2,500 flat >$15,000
+        "payment_processing_pct": 3.0,  # 3% min $3
+        "payment_processing_flat": 0.00,
+        "per_order_fee": 0.00,
+        "commission_cap": 2500.00,
+        "fee_on_shipping": False,
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Vestiaire Collective restricts API integration to Professional Sellers; individual sellers crosslist via CSV/JSON export."
+        ),
+        "hidden_fees": [
+            "US Selling Fee (Oct 2026): 17% on items $75–$15,000, flat $12 under $75, flat $2,500 above $15,000 (minimum listing price $18 USD).",
+            "3% payment processing fee (minimum $3.00) applies to every sale.",
+            "Items failing physical authentication may be returned at seller's expense.",
+        ],
+        "extra_config": {"flat_below_75": 12.0, "flat_above_15000": 2500.0, "min_processing_fee": 3.0},
+    },
+    {
+        "id": "facebook_groups",
+        "name": "Facebook Buy/Sell/Trade Groups",
+        "domain": "facebook.com/groups",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": True,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 0.0,
+        "payment_processing_pct": 3.49,  # PayPal G&S when shipped (0% for local cash)
+        "payment_processing_flat": 0.49,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": True,
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Meta deprecated public Groups posting APIs; post via SellEverything's Community BST tab & Chrome Extension, then accept offers to trigger a 60-minute Paxos cart hold."
+        ),
+        "hidden_fees": [
+            "0% platform commission — Facebook Groups charge no selling fees.",
+            "Shipped sales paid via PayPal Goods & Services incur 3.49% + $0.49 buyer-protection processing fee (0% for local cash/Zelle).",
+            "Always ship to the verified PayPal address and keep tracking via SellEverything Orders.",
+        ],
+        "extra_config": {"local_fee_pct": 0.0},
+    },
+    {
+        "id": "reddit_bst",
+        "name": "Reddit Buy/Sell/Trade Subreddits",
+        "domain": "reddit.com",
+        "is_primary": False,
+        "supports_shipping": True,
+        "supports_local_pickup": True,
+        "listing_fee_flat": 0.00,
+        "commission_pct": 0.0,
+        "payment_processing_pct": 3.49,  # PayPal Goods & Services (standard requirement on BST subreddits)
+        "payment_processing_flat": 0.49,
+        "per_order_fee": 0.00,
+        "commission_cap": None,
+        "fee_on_shipping": True,
+        "fee_on_tax": False,
+        "default_payout_mode": "cash",
+        "cart_feasibility": "unsupported_by_public_api",
+        "cart_feasibility_note": (
+            "Reddit OAuth2 supports live [WTS] post submission & automated inbox/comment offer polling; accepting an offer in SellEverything automatically creates a 60-minute Paxos cart hold."
+        ),
+        "hidden_fees": [
+            "0% Reddit platform fee — BST subreddits (r/Gear4Sale, r/hardwareswap, r/GameSale, r/sneakermarket, etc.) are community-run.",
+            "Most BST subreddits require PayPal Goods & Services (3.49% + $0.49) for buyer/seller protection on shipped sales (0% for local cash).",
+            "Check each subreddit's timestamp photo and karma/account-age posting rules before submitting.",
+        ],
+        "extra_config": {"local_fee_pct": 0.0},
+    },
 ]
 
 
@@ -379,13 +622,17 @@ def calculate_marketplace_fees(
             "notes": notes,
         }
 
-    if mp_id in ("offerup",) or (mp_id == "facebook" and mode == "local_cash"):
-        notes.append("Local cash pickup selected: 0% marketplace commission.")
+    if mp_id in ("offerup", "vinted") or (mp_id in ("facebook", "facebook_personal", "facebook_groups", "reddit_bst") and mode == "local_cash"):
+        notes.append(
+            "Vinted charges 0% seller fees (buyer covers Buyer Protection & shipping)."
+            if mp_id == "vinted"
+            else "Local cash pickup selected: 0% marketplace commission."
+        )
         return {
             "marketplace_id": mp_id,
-            "payout_mode": "local_cash",
+            "payout_mode": "cash" if mp_id == "vinted" else "local_cash",
             "item_price": round(item_price, 2),
-            "shipping_charged": 0.0,
+            "shipping_charged": round(shipping_charged, 2) if mp_id == "vinted" else 0.0,
             "estimated_tax": 0.0,
             "listing_fee": 0.0,
             "commission_fee": 0.0,
@@ -394,12 +641,81 @@ def calculate_marketplace_fees(
             "optional_ad_fee": 0.0,
             "total_fees": 0.0,
             "effective_fee_pct": 0.0,
-            "net_before_shipping_cost": round(item_price, 2),
+            "net_before_shipping_cost": round(item_price + (shipping_charged if mp_id == "vinted" else 0.0), 2),
             "hidden_fees": catalog.get("hidden_fees", []),
             "notes": notes,
         }
 
-    if mp_id == "ebay":
+    if mp_id == "thredup":
+        if mode == "clean_out_consignment":
+            if item_price < 20.0:
+                consign_pct = 85.0
+            elif item_price < 50.0:
+                consign_pct = 70.0
+            elif item_price < 100.0:
+                consign_pct = 50.0
+            elif item_price < 200.0:
+                consign_pct = 35.0
+            else:
+                consign_pct = 20.0
+            commission_fee = item_price * (consign_pct / 100.0)
+            per_order_fee = float(extra.get("clean_out_bag_fee", 14.99))
+            notes.append(
+                f"ThredUp Clean Out consignment (~{consign_pct:.0f}% commission tier) + ${per_order_fee:.2f} standard bag service fee."
+            )
+        else:
+            commission_fee = 0.0
+            per_order_fee = 0.0
+            notes.append("ThredUp Direct Listing ($20+ items): 0% seller fee (buyer covers service fee).")
+    elif mp_id == "goat":
+        commission_fee = item_price * (float(marketplace_row["commission_pct"]) / 100.0)
+        per_order_fee = float(marketplace_row.get("per_order_fee", 5.0))
+        cashout_base = max(0.0, item_price - commission_fee - per_order_fee)
+        processing_fee = cashout_base * (float(extra.get("cashout_fee_pct", 2.9)) / 100.0)
+        notes.append("GOAT 9.5% commission (90+ rating) + $5.00 US seller fee + 2.9% payout cash-out fee.")
+    elif mp_id == "whatnot":
+        cat_low = (category or "").lower()
+        is_elec = any(k in cat_low for k in ("electronic", "gaming", "video game", "console", "computer", "camera", "audio", "synth", "pedal", "dj"))
+        rate = float(extra.get("electronics_commission_pct", 5.0) if is_elec else marketplace_row.get("commission_pct", 8.0))
+        commission_fee = item_price * (rate / 100.0)
+        proc_base = item_price + shipping_charged + est_tax
+        processing_fee = proc_base * (float(marketplace_row["payment_processing_pct"]) / 100.0) + float(
+            marketplace_row["payment_processing_flat"]
+        )
+        notes.append(f"Whatnot {rate:.0f}% commission on item price + 2.9%+$0.30 processing on tax-inclusive total.")
+    elif mp_id == "stockx":
+        commission_fee = max(
+            float(extra.get("min_commission", 5.0)),
+            item_price * (float(marketplace_row["commission_pct"]) / 100.0),
+        )
+        processing_fee = item_price * (float(marketplace_row["payment_processing_pct"]) / 100.0)
+        per_order_fee = float(marketplace_row.get("per_order_fee", 5.0))
+        notes.append("StockX Level 1: 9% transaction fee ($5 min) + 3% processing + ~$5 US verification shipping deduction.")
+    elif mp_id == "grailed":
+        low_thr = float(extra.get("low_tier_threshold", 120.0))
+        if item_price < low_thr:
+            commission_fee = max(float(extra.get("low_tier_min", 1.99)), item_price * (float(extra.get("low_tier_pct", 6.0)) / 100.0))
+            notes.append("Grailed <$120 tier: 6% commission ($1.99 min) + 3.49%+$0.49 domestic processing.")
+        else:
+            commission_fee = item_price * (float(marketplace_row["commission_pct"]) / 100.0)
+            notes.append("Grailed $120+ tier: 9% commission + 3.49%+$0.49 domestic processing.")
+        proc_base = item_price + shipping_charged
+        processing_fee = proc_base * (float(marketplace_row["payment_processing_pct"]) / 100.0) + float(
+            marketplace_row["payment_processing_flat"]
+        )
+    elif mp_id == "vestiaire":
+        if item_price < 75.0:
+            commission_fee = float(extra.get("flat_below_75", 12.0))
+        elif item_price > 15000.0:
+            commission_fee = float(extra.get("flat_above_15000", 2500.0))
+        else:
+            commission_fee = item_price * (float(marketplace_row["commission_pct"]) / 100.0)
+        processing_fee = max(
+            float(extra.get("min_processing_fee", 3.0)),
+            item_price * (float(marketplace_row["payment_processing_pct"]) / 100.0),
+        )
+        notes.append("Vestiaire Collective US (Oct 2026): 17% selling fee ($12 flat <$75, $2,500 >$15k) + 3% processing ($3 min).")
+    elif mp_id == "ebay":
         # Guitars & Basses get discounted 6.7% up to $7,500; other gear pays 13.6%
         is_guitar = category in ("Electric Guitars", "Acoustic Guitars", "Basses", "Guitars & Basses")
         rate = float(extra.get("guitar_fvf_pct", 6.7) if is_guitar else extra.get("other_gear_fvf_pct", 13.6))
@@ -461,6 +777,8 @@ def calculate_marketplace_fees(
             if include_optional_ad_risk:
                 optional_ad_fee = (item_price + shipping_charged) * 0.12
                 notes.append("Includes 12% optional Depop Boosted Listings fee.")
+        elif mp_id in ("facebook_groups", "reddit_bst"):
+            notes.append("0% platform fee; PayPal Goods & Services (3.49% + $0.49) estimated for shipped buyer protection.")
 
     commission_fee = round(commission_fee, 2)
     processing_fee = round(processing_fee, 2)
@@ -605,6 +923,30 @@ def get_marketplace_fee_disclosure(
             payout_mode="cash",
             include_optional_ad_risk=True,
         )
+    elif marketplace_id == "thredup":
+        alt_calc = calculate_marketplace_fees(
+            mp,
+            item_price=sample_price,
+            shipping_charged_to_buyer=sample_shipping,
+            category=category,
+            payout_mode="clean_out_consignment",
+        )
+    elif marketplace_id == "whatnot":
+        alt_calc = calculate_marketplace_fees(
+            mp,
+            item_price=sample_price,
+            shipping_charged_to_buyer=sample_shipping,
+            category="Electronics",
+            payout_mode="cash",
+        )
+    elif marketplace_id in ("facebook_groups", "reddit_bst"):
+        alt_calc = calculate_marketplace_fees(
+            mp,
+            item_price=sample_price,
+            shipping_charged_to_buyer=0.0,
+            category=category,
+            payout_mode="local_cash",
+        )
 
     return {
         "marketplace": mp,
@@ -678,10 +1020,19 @@ def build_marketplace_listing_url(
         "mercari": f"https://www.mercari.com/us/item/{ext}/",
         "facebook": f"https://www.facebook.com/marketplace/item/{ext}/",
         "facebook_personal": "https://www.facebook.com/marketplace/you/selling",
+        "facebook_groups": "https://www.facebook.com/groups/feed/",
+        "reddit_bst": f"https://www.reddit.com/comments/{ext}/",
         "bonanza": f"https://www.bonanza.com/listings/{ext}",
         "poshmark": f"https://poshmark.com/listing/{ext}",
         "offerup": f"https://offerup.com/item/detail/{ext}",
         "depop": f"https://www.depop.com/products/{ext}/",
+        "goat": f"https://www.goat.com/sneakers/{ext}",
+        "whatnot": f"https://www.whatnot.com/listing/{ext}",
+        "stockx": f"https://stockx.com/{ext}",
+        "grailed": f"https://www.grailed.com/listings/{ext}",
+        "thredup": f"https://www.thredup.com/product/{ext}",
+        "vinted": f"https://www.vinted.com/items/{ext}",
+        "vestiaire": f"https://www.vestiairecollective.com/items/{ext}.shtml",
     }
     return templates.get(marketplace_id, "")
 

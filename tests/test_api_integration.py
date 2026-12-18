@@ -26,9 +26,10 @@ def test_state_and_fee_disclosure_gate(api_client: requests.Session, live_server
     state_resp = api_client.get(f"{live_server_url}/api/state")
     assert state_resp.status_code == 200
     data = state_resp.json()
-    assert len(data["marketplaces"]) == 11
-    assert any(m["id"] == "depop" for m in data["marketplaces"])
-    assert any(m["id"] == "facebook_personal" for m in data["marketplaces"])
+    assert len(data["marketplaces"]) == 20
+    mp_ids = {m["id"] for m in data["marketplaces"]}
+    for expected_mp in ("depop", "facebook_personal", "goat", "whatnot", "stockx", "grailed", "thredup", "vinted", "vestiaire", "facebook_groups", "reddit_bst"):
+        assert expected_mp in mp_ids
     fbp_csv = api_client.get(f"{live_server_url}/api/export/facebook_personal.csv")
     assert fbp_csv.status_code == 200
     assert "boxed_dimensions" in fbp_csv.text
@@ -1137,7 +1138,7 @@ def test_fb_pending_actions_api_and_extension_v12_zip(
         names = set(zf.namelist())
         assert "tonevault-fb-autofill/background.js" in names
         manifest = _json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
-        assert manifest["version"] == "1.2.0"
+        assert manifest["version"] == "1.3.0"
         assert manifest["background"]["service_worker"] == "background.js"
 
     # 2. Enable reverb & facebook_personal, create 2 SKUs with live FB links
@@ -1411,3 +1412,102 @@ def test_spellcheck_and_custom_dictionary_api(live_server_url: str, api_client: 
     r_del = api_client.delete(f"{live_server_url}/api/spellcheck/dictionary/qzmodz")
     assert r_del.status_code == 200
     assert "qzmodz" not in r_del.json()["words"]
+
+
+def test_new_marketplaces_exports_and_community_bst_api_workflow(
+    api_client: requests.Session, live_server_url: str
+) -> None:
+    """End-to-end REST API test for 7 new marketplaces + Community BST discovery, custom groups, message ingest, Accept Offer (Paxos hold), and order conversion."""
+    # 1. CSV/JSON export works for all 7 new marketplaces
+    for mp_id in ("goat", "whatnot", "stockx", "grailed", "thredup", "vinted", "vestiaire", "facebook_groups", "reddit_bst"):
+        r_csv = api_client.get(f"{live_server_url}/api/export/{mp_id}.csv")
+        assert r_csv.status_code == 200
+        r_json = api_client.get(f"{live_server_url}/api/export/{mp_id}.json")
+        assert r_json.status_code == 200
+        assert r_json.json()["marketplace_id"] == mp_id
+
+    # 2. Trigger synchronous & async discovery for a category
+    r_disc = api_client.post(f"{live_server_url}/api/community/discover", json={"category": "Effects Pedals", "sync": True})
+    assert r_disc.status_code == 200
+    assert r_disc.json()["reddit_found"] >= 1
+    assert r_disc.json()["facebook_found"] >= 1
+
+    # 3. Add custom category-level Reddit group & custom item-level Facebook BST group
+    r_cg1 = api_client.post(
+        f"{live_server_url}/api/community/groups",
+        json={"platform": "reddit", "scope_type": "category", "category": "Electric Guitars", "handle_or_url": "r/CustomGuitarBST"},
+    )
+    assert r_cg1.status_code == 201
+    assert r_cg1.json()["group"]["handle_or_url"] == "r/CustomGuitarBST"
+
+    r_cg2 = api_client.post(
+        f"{live_server_url}/api/community/groups",
+        json={
+            "platform": "facebook_group",
+            "scope_type": "item",
+            "item_id": "item-fender-strat-62",
+            "handle_or_url": "https://www.facebook.com/groups/vintage-fender-bst/",
+            "name": "Vintage Fender BST",
+        },
+    )
+    assert r_cg2.status_code == 201
+    g2_id = r_cg2.json()["group"]["id"]
+
+    # Per-item groups + formatted post drafts
+    r_ig = api_client.get(f"{live_server_url}/api/community/items/item-fender-strat-62/groups")
+    assert r_ig.status_code == 200
+    assert any(g["id"] == g2_id for g in r_ig.json()["groups"])
+    assert len(r_ig.json()["drafts"]) >= 2
+
+    # 4. Ingest batch of FB Group comments (Chrome extension v1.3.0 payload format)
+    r_ing = api_client.post(
+        f"{live_server_url}/api/community/messages/ingest",
+        json={
+            "messages": [
+                {
+                    "platform": "facebook_group",
+                    "source_type": "group_comment",
+                    "external_message_id": "fbext-strat-offer-1",
+                    "item_id": "item-fender-strat-62",
+                    "sender_handle": "Sam Tone",
+                    "body": "Would you take $1525 shipped to 10001?",
+                }
+            ]
+        },
+    )
+    assert r_ing.status_code == 200
+    assert r_ing.json()["ingested_count"] == 1
+    msg_id = r_ing.json()["results"][0]["message"]["id"]
+    assert r_ing.json()["results"][0]["message"]["detected_offer_amount"] == 1525.0
+
+    # 5. Accept Offer -> creates 60-min Paxos Cart Hold + Payment/Shipping Prep
+    r_acc = api_client.post(
+        f"{live_server_url}/api/community/messages/{msg_id}/accept-offer",
+        json={"accepted_price": 1525.0, "buyer_zip": "10001"},
+    )
+    assert r_acc.status_code == 200
+    acc_data = r_acc.json()
+    assert acc_data["reservation"]["status"] == "active"
+    assert acc_data["payment_prep"]["recommended_shipping"]["cost"] > 0
+    assert "$1525.00" in acc_data["payment_prep"]["reply_text"]
+
+    # 6. Convert accepted hold into completed order
+    r_ord = api_client.post(
+        f"{live_server_url}/api/orders",
+        json={
+            **acc_data["payment_prep"]["checkout_prefill"],
+            "buyer_email": "sam@example.com",
+            "ship_street": "500 5th Ave",
+            "ship_city": "New York",
+            "ship_state": "NY",
+        },
+    )
+    assert r_ord.status_code == 201
+    assert r_ord.json()["order"]["sale_price"] == 1525.0
+    st_comm = api_client.get(f"{live_server_url}/api/community/state").json()
+    assert next(m for m in st_comm["messages"] if m["id"] == msg_id)["status"] == "converted"
+
+    # Toggle & Delete custom group
+    assert api_client.patch(f"{live_server_url}/api/community/groups/{g2_id}", json={"enabled": False}).status_code == 200
+    assert api_client.delete(f"{live_server_url}/api/community/groups/{g2_id}").status_code == 200
+

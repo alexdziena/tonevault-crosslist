@@ -31,6 +31,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[T
 
     monkeypatch.setattr(db_module, "DEFAULT_DB_PATH", test_db)
     monkeypatch.setattr(materials_module, "MATERIALS_DIR", test_mats)
+    monkeypatch.setenv("COMMUNITY_DISCOVERY_OFFLINE", "1")
     db_module.init_db(db_path=test_db)
     try:
         yield test_db, test_mats
@@ -100,10 +101,18 @@ def ui_page(page, live_server_url: str, request: pytest.FixtureRequest):
     page.on("pageerror", _on_pageerror)
     page.on("requestfailed", _on_requestfailed)
     page.set_viewport_size({"width": 1366, "height": 900})
-    page.goto(live_server_url, wait_until="networkidle")
+    page.goto(live_server_url, wait_until="load", timeout=45000)
     page.wait_for_function(
-        "() => Boolean(customElements.get('md-dialog') && customElements.get('md-outlined-text-field') && customElements.get('md-switch'))",
-        timeout=15000,
+        """() => Boolean(
+            customElements.get('md-dialog')
+            && customElements.get('md-outlined-text-field')
+            && customElements.get('md-switch')
+            && (
+                document.querySelector('#panel-marketplaces .m3-card')
+                || document.querySelector('#auth-screen:not([hidden])')
+            )
+        )""",
+        timeout=30000,
     )
 
     yield page

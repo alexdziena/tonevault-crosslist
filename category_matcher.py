@@ -857,6 +857,58 @@ def _build_sweetwater_candidates() -> List[Dict[str, Any]]:
 
 
 CHANNEL_TAXONOMIES["sweetwater"] = _build_sweetwater_candidates()
+CHANNEL_TAXONOMIES["goat"] = [
+    {"id": "goat-sneakers", "name": "Sneakers", "keywords": ("sneakers", "shoes", "jordan", "nike", "adidas", "yeezy", "dunk", "footwear", "new balance")},
+    {"id": "goat-apparel", "name": "Apparel", "keywords": ("apparel", "clothing", "hoodie", "jacket", "shirt", "tee", "pants", "streetwear", "supreme")},
+    {"id": "goat-accessories", "name": "Accessories", "keywords": ("accessories", "bag", "hat", "cap", "backpack", "sunglasses", "watch", "jewelry")},
+    {"id": "goat-collectibles", "name": "Collectibles", "keywords": ("collectibles", "toys", "figures", "art", "vinyl", "gear", "electronics")},
+]
+CHANNEL_TAXONOMIES["whatnot"] = [
+    {"id": "wn-electronics", "name": "Electronics > Audio & Music Gear", "keywords": ("guitar", "pedal", "amp", "synth", "audio", "electronics", "camera", "dj", "studio", "headphones")},
+    {"id": "wn-video-games", "name": "Video Games > Consoles & Games", "keywords": ("video games", "gaming", "console", "nintendo", "playstation", "xbox", "retro")},
+    {"id": "wn-sneakers", "name": "Sneakers & Streetwear > Sneakers", "keywords": ("sneakers", "shoes", "jordan", "nike", "streetwear", "hoodie", "apparel")},
+    {"id": "wn-cards", "name": "Trading Card Games > Singles & Sealed", "keywords": ("cards", "pokemon", "magic", "mtg", "sports cards", "collectibles", "graded")},
+    {"id": "wn-fashion", "name": "Fashion > Designer & Vintage", "keywords": ("fashion", "clothing", "vintage", "designer", "bag", "handbag", "watch", "jewelry")},
+    {"id": "wn-fitness", "name": "Sporting Goods > Fitness & Outdoor", "keywords": ("fitness", "weights", "bike", "cycling", "golf", "outdoor", "sports")},
+]
+CHANNEL_TAXONOMIES["stockx"] = [
+    {"id": "sx-sneakers", "name": "Sneakers", "keywords": ("sneakers", "shoes", "jordan", "nike", "adidas", "yeezy", "new balance", "asics")},
+    {"id": "sx-apparel", "name": "Apparel", "keywords": ("apparel", "streetwear", "supreme", "hoodie", "jacket", "shirt", "clothing")},
+    {"id": "sx-electronics", "name": "Electronics", "keywords": ("electronics", "gpu", "console", "playstation", "xbox", "nintendo", "audio", "headphones", "camera", "synth")},
+    {"id": "sx-collectibles", "name": "Collectibles", "keywords": ("collectibles", "kaws", "lego", "bearbrick", "pokemon", "trading cards", "figures")},
+    {"id": "sx-handbags-watches", "name": "Accessories & Luxury", "keywords": ("handbag", "bag", "watch", "wallet", "accessories", "luxury", "designer")},
+]
+CHANNEL_TAXONOMIES["grailed"] = [
+    {"id": "gr-tops", "name": "Tops", "keywords": ("shirt", "tee", "t-shirt", "hoodie", "sweatshirt", "sweater", "knit", "polo", "apparel")},
+    {"id": "gr-outerwear", "name": "Outerwear", "keywords": ("jacket", "coat", "bomber", "parka", "blazer", "vest", "leather jacket")},
+    {"id": "gr-bottoms", "name": "Bottoms", "keywords": ("pants", "jeans", "denim", "trousers", "shorts", "sweatpants")},
+    {"id": "gr-footwear", "name": "Footwear", "keywords": ("shoes", "sneakers", "boots", "loafers", "sandals", "footwear", "jordan", "nike")},
+    {"id": "gr-accessories", "name": "Accessories", "keywords": ("accessories", "bag", "backpack", "belt", "hat", "watch", "jewelry", "sunglasses", "gear")},
+]
+CHANNEL_TAXONOMIES["thredup"] = [
+    {"id": "tu-tops", "name": "Women > Tops", "keywords": ("top", "shirt", "blouse", "sweater", "tee", "hoodie", "cardigan", "apparel", "clothing")},
+    {"id": "tu-dresses", "name": "Women > Dresses", "keywords": ("dress", "gown", "jumpsuit", "romper")},
+    {"id": "tu-outerwear", "name": "Women > Coats & Jackets", "keywords": ("jacket", "coat", "blazer", "trench", "parka", "outerwear")},
+    {"id": "tu-bottoms", "name": "Women > Pants & Denim", "keywords": ("jeans", "denim", "pants", "trousers", "skirt", "shorts", "leggings")},
+    {"id": "tu-shoes", "name": "Women > Shoes", "keywords": ("shoes", "sneakers", "boots", "heels", "flats", "sandals", "footwear")},
+    {"id": "tu-handbags", "name": "Women > Handbags & Accessories", "keywords": ("handbag", "purse", "tote", "bag", "wallet", "scarf", "accessories")},
+]
+CHANNEL_TAXONOMIES["vinted"] = [
+    {"id": "vi-clothing", "name": "Clothing > Tops & Outerwear", "keywords": ("clothing", "apparel", "shirt", "hoodie", "jacket", "coat", "jeans", "dress", "vintage")},
+    {"id": "vi-shoes", "name": "Shoes > Sneakers & Footwear", "keywords": ("shoes", "sneakers", "boots", "footwear", "nike", "adidas")},
+    {"id": "vi-bags", "name": "Bags & Accessories", "keywords": ("bag", "handbag", "backpack", "watch", "jewelry", "accessories")},
+    {"id": "vi-electronics", "name": "Electronics > Audio, Gaming & Tech", "keywords": ("electronics", "audio", "guitar", "pedal", "synth", "video games", "console", "camera", "headphones")},
+    {"id": "vi-home-sports", "name": "Home & Sports > Fitness & Hobby", "keywords": ("fitness", "sports", "home", "collectibles", "vinyl", "books")},
+]
+CHANNEL_TAXONOMIES["vestiaire"] = [
+    {"id": "vc-bags", "name": "Bags > Designer Handbags", "keywords": ("bag", "handbag", "tote", "clutch", "crossbody", "backpack", "louis vuitton", "chanel", "hermes", "gucci")},
+    {"id": "vc-clothing", "name": "Clothing > Ready-to-Wear", "keywords": ("clothing", "apparel", "jacket", "coat", "dress", "sweater", "shirt", "jeans", "designer")},
+    {"id": "vc-shoes", "name": "Shoes > Designer Footwear", "keywords": ("shoes", "sneakers", "boots", "heels", "loafers", "footwear")},
+    {"id": "vc-watches-jewelry", "name": "Watches & Jewellery", "keywords": ("watch", "rolex", "omega", "jewelry", "ring", "necklace", "bracelet", "accessories")},
+    {"id": "vc-accessories", "name": "Accessories > Luxury Small Goods", "keywords": ("belt", "scarf", "sunglasses", "wallet", "hat", "accessories")},
+]
+CHANNEL_TAXONOMIES["facebook_groups"] = FACEBOOK_PRODUCT_CATEGORIES
+CHANNEL_TAXONOMIES["reddit_bst"] = FACEBOOK_PRODUCT_CATEGORIES
 
 _STOP_WORDS = {"and", "or", "the", "of", "for", "with", "in", "on", "a", "an", "to", "by", "other"}
 

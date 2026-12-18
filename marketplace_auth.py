@@ -38,6 +38,7 @@ _DEFAULT_TOKEN_TTL_SECONDS: Dict[str, int] = {
     "etsy": 3600,  # Etsy OAuth access tokens expire after 1 hour; refresh tokens rotate (90d)
     "ebay": 7200,  # eBay OAuth user access tokens expire after 2 hours; refresh tokens last ~18m
     "depop": 3600,  # Depop OAuth access tokens expire after 1 hour; refresh tokens rotate (1y)
+    "reddit_bst": 3600,  # Reddit OAuth access tokens expire after 1 hour; permanent refresh token rotates automatically
 }
 _EBAY_OAUTH_SCOPES_BASE = (
     "https://api.ebay.com/oauth/api_scope/sell.inventory "
@@ -261,6 +262,150 @@ AUTH_SPECS: Dict[str, Dict[str, Any]] = {
             {"key": "use_sandbox", "label": "Use Depop Staging (partnerapi-staging.depop.com)", "type": "boolean"},
         ],
     },
+    "goat": {
+        "supports_live_api": False,
+        "supports_oauth": False,
+        "supports_sandbox": False,
+        "auth_type": "csv_only",
+        "default_store_url": "https://www.goat.com/selling",
+        "api_portal_url": "https://www.alias.org/",
+        "api_portal_label": "GOAT / Alias Seller Portal",
+        "title": "GOAT / Alias (CSV/JSON Export)",
+        "instructions": (
+            "GOAT / Alias restricts API access to enterprise partners. Use SellEverything's Export Channel CSV/JSON "
+            "or paste/upload an inventory CSV/JSON to sync listings."
+        ),
+        "fields": [],
+    },
+    "whatnot": {
+        "supports_live_api": False,
+        "supports_oauth": False,
+        "supports_sandbox": False,
+        "auth_type": "csv_only",
+        "default_store_url": "https://www.whatnot.com/dashboard",
+        "api_portal_url": "https://www.whatnot.com/seller",
+        "api_portal_label": "Whatnot Seller Hub",
+        "title": "Whatnot (Bulk CSV Upload & JSON Export)",
+        "instructions": (
+            "Whatnot supports bulk CSV import directly in Seller Hub for Buy-It-Now and live show inventory. "
+            "Export Whatnot CSV from the Inventory tab to upload in seconds."
+        ),
+        "fields": [],
+    },
+    "stockx": {
+        "supports_live_api": True,
+        "supports_oauth": False,
+        "supports_sandbox": False,
+        "auth_type": "api_key_and_token",
+        "default_store_url": "https://stockx.com/selling",
+        "api_portal_url": "https://developer.stockx.com/portal/api-introduction",
+        "api_portal_label": "StockX Developer Portal",
+        "title": "StockX Public API v2 (API Key + OAuth2 Bearer Token)",
+        "instructions": (
+            "Enter your StockX x-api-key and OAuth2 Bearer access token from the StockX Developer Portal "
+            "to verify your seller account, or use Export Channel CSV/JSON."
+        ),
+        "fields": [
+            {"key": "api_key", "label": "StockX x-api-key", "secret": False, "required": True},
+            {"key": "access_token", "label": "StockX OAuth2 Bearer Access Token", "secret": True, "required": True},
+        ],
+    },
+    "grailed": {
+        "supports_live_api": False,
+        "supports_oauth": False,
+        "supports_sandbox": False,
+        "auth_type": "csv_only",
+        "default_store_url": "https://www.grailed.com/sell",
+        "api_portal_url": "https://www.grailed.com/sell",
+        "api_portal_label": "Grailed Seller Dashboard",
+        "title": "Grailed (CSV/JSON Export)",
+        "instructions": (
+            "Grailed does not publish a public seller REST API. Export formatted CSV/JSON listings from Inventory "
+            "or upload an existing catalog export."
+        ),
+        "fields": [],
+    },
+    "thredup": {
+        "supports_live_api": False,
+        "supports_oauth": False,
+        "supports_sandbox": False,
+        "auth_type": "csv_only",
+        "default_store_url": "https://www.thredup.com/cleanout",
+        "api_portal_url": "https://www.thredup.com/cleanout",
+        "api_portal_label": "ThredUp Selling Portal",
+        "title": "ThredUp (Direct Listings & Clean Out Export)",
+        "instructions": (
+            "ThredUp does not expose a public seller API. Export formatted CSV/JSON inventory lists for Direct Listings "
+            "($20+ at 0% seller fee) or Clean Out tracking."
+        ),
+        "fields": [],
+    },
+    "vinted": {
+        "supports_live_api": False,
+        "supports_oauth": False,
+        "supports_sandbox": False,
+        "auth_type": "csv_only",
+        "default_store_url": "https://www.vinted.com/items/new",
+        "api_portal_url": "https://www.vinted.com/items/new",
+        "api_portal_label": "Vinted Sell Item",
+        "title": "Vinted (0% Seller Fee — CSV/JSON Export)",
+        "instructions": (
+            "Vinted does not provide a public seller API. Use SellEverything's Export Channel CSV/JSON to manage "
+            "your 0%-commission Vinted listings."
+        ),
+        "fields": [],
+    },
+    "vestiaire": {
+        "supports_live_api": False,
+        "supports_oauth": False,
+        "supports_sandbox": False,
+        "auth_type": "csv_only",
+        "default_store_url": "https://www.vestiairecollective.com/sell/",
+        "api_portal_url": "https://www.vestiairecollective.com/sell/",
+        "api_portal_label": "Vestiaire Collective Sell",
+        "title": "Vestiaire Collective (CSV/JSON Export)",
+        "instructions": (
+            "Vestiaire Collective limits API access to approved Professional Sellers. Use Export Channel CSV/JSON "
+            "to prepare designer listings with accurate 2026 fee calculations."
+        ),
+        "fields": [],
+    },
+    "facebook_groups": {
+        "supports_live_api": False,
+        "supports_oauth": False,
+        "supports_sandbox": False,
+        "auth_type": "csv_only",
+        "default_store_url": "https://www.facebook.com/groups/feed/",
+        "api_portal_url": "https://www.facebook.com/groups/feed/",
+        "api_portal_label": "Facebook Groups Feed",
+        "title": "Facebook Buy/Sell/Trade Groups (Community BST Tab & Extension)",
+        "instructions": (
+            "Meta deprecated public Groups posting APIs. Manage auto-discovered & custom Facebook BST groups, "
+            "post templates, and inbound buyer offers directly on SellEverything's Community BST & Inbox tab "
+            "(with Chrome Extension v1.3.0 comment/Messenger offer sync)."
+        ),
+        "fields": [],
+    },
+    "reddit_bst": {
+        "supports_live_api": True,
+        "supports_oauth": True,
+        "supports_sandbox": False,
+        "auth_type": "oauth2_or_token",
+        "default_store_url": "https://www.reddit.com/message/inbox/",
+        "api_portal_url": "https://www.reddit.com/prefs/apps",
+        "api_portal_label": "Reddit Apps & OAuth2",
+        "title": "Reddit Buy/Sell/Trade OAuth2 (Auto-Post [WTS] + Live DM/Comment Offer Sync)",
+        "instructions": (
+            "Create a 'web app' at reddit.com/prefs/apps with the Callback URL below, enter your Client ID & Client Secret, "
+            "and click Sign in via Reddit OAuth Browser (scopes: identity, read, submit, privatemessages) to auto-post [WTS] "
+            "listings and pull buyer offers into SellEverything's Inbox automatically. (Or use 1-click prefilled Reddit Submit links without OAuth.)"
+        ),
+        "fields": [
+            {"key": "api_key", "label": "Reddit App Client ID", "secret": False, "required": False},
+            {"key": "api_secret", "label": "Reddit App Client Secret", "secret": True, "required": False},
+            {"key": "access_token", "label": "Reddit OAuth2 Bearer Access Token (auto-filled by OAuth)", "secret": True, "required": False},
+        ],
+    },
 }
 
 
@@ -383,6 +528,9 @@ def _resolve_store_and_api_urls(
     elif marketplace_id == "depop":
         if profile.get("username"):
             store_url = f"https://www.depop.com/{urllib.parse.quote(str(profile['username']))}/"
+    elif marketplace_id == "reddit_bst":
+        if profile.get("name"):
+            store_url = f"https://www.reddit.com/user/{urllib.parse.quote(str(profile['name']))}/"
     return store_url, api_url
 
 
@@ -650,6 +798,34 @@ def save_and_verify_credentials(
             else:
                 raise
 
+    elif marketplace_id == "stockx":
+        if not access_token or not api_key:
+            raise MarketplaceAuthError("StockX requires both x-api-key and OAuth2 Bearer access_token.")
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "x-api-key": api_key,
+            "Accept": "application/json",
+        }
+        _, raw = _http_request("https://api.stockx.com/v2/selling/listings?pageSize=1", headers=headers)
+        profile = json.loads(raw) if raw.strip().startswith("{") else {}
+        account_label = "StockX Seller (API v2 Verified)"
+
+    elif marketplace_id == "reddit_bst":
+        if not access_token:
+            raise MarketplaceAuthError(
+                "Reddit OAuth2 access_token is required (click 'Sign in via Reddit OAuth Browser' using Client ID + Secret)."
+            )
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+            "User-Agent": "SellEverything-Crosslist/2.0 (by /u/selleverything)",
+        }
+        _, raw = _http_request("https://oauth.reddit.com/api/v1/me", headers=headers)
+        profile = json.loads(raw)
+        r_name = str(profile.get("name") or "").strip()
+        shop_or_user_id = str(profile.get("id") or shop_or_user_id or r_name)
+        account_label = f"Reddit u/{r_name}" if r_name else "Reddit Seller (Verified)"
+
     now = time.time()
     token_expires_at: Optional[float] = None
     if payload.get("token_expires_at") not in (None, ""):
@@ -838,6 +1014,24 @@ def build_oauth_authorize_url(
         )
         return f"https://www.depop.com/settings/oauth/apps/?{q}"
 
+    if marketplace_id == "reddit_bst":
+        if not stored_client_id or not stored_client_secret:
+            raise MarketplaceAuthError(
+                "Reddit OAuth requires both Client ID and Client Secret (create a 'web app' at reddit.com/prefs/apps)."
+            )
+        q = urllib.parse.urlencode(
+            {
+                "client_id": stored_client_id,
+                "response_type": "code",
+                "state": state_tok,
+                "redirect_uri": redirect_uri,
+                "duration": "permanent",
+                "scope": "identity read submit privatemessages",
+            },
+            quote_via=urllib.parse.quote,
+        )
+        return f"https://www.reddit.com/api/v1/authorize?{q}"
+
     raise ValueError(f"OAuth2 redirect flow is not configured for {marketplace_id}")
 
 
@@ -1005,6 +1199,41 @@ def _exchange_oauth_code_scoped(sess: Dict[str, Any], code: str, db_path: Option
             db_path=db_path,
         )
 
+    if mp_id == "reddit_bst":
+        basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+        body = urllib.parse.urlencode(
+            {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+            }
+        ).encode()
+        _, raw = _http_request(
+            "https://www.reddit.com/api/v1/access_token",
+            method="POST",
+            headers={
+                "Authorization": f"Basic {basic}",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+                "User-Agent": "SellEverything-Crosslist/2.0 (by /u/selleverything)",
+            },
+            body=body,
+        )
+        tok = json.loads(raw)
+        if not tok.get("access_token"):
+            raise MarketplaceAuthError(f"Reddit OAuth token exchange failed: {tok}")
+        return save_and_verify_credentials(
+            mp_id,
+            {
+                "access_token": tok["access_token"],
+                "refresh_token": tok.get("refresh_token", ""),
+                "api_key": client_id,
+                "api_secret": client_secret,
+                "expires_in": tok.get("expires_in", _DEFAULT_TOKEN_TTL_SECONDS["reddit_bst"]),
+            },
+            db_path=db_path,
+        )
+
     raise ValueError(f"Unsupported OAuth marketplace: {mp_id}")
 
 
@@ -1160,6 +1389,34 @@ def refresh_marketplace_token(
             if tok.get("refresh_token"):
                 new_refresh = str(tok["refresh_token"]).strip()
             new_expires_in = float(tok.get("expires_in") or _DEFAULT_TOKEN_TTL_SECONDS["depop"])
+        elif marketplace_id == "reddit_bst":
+            client_id = (cred.get("api_key") or "").strip()
+            client_secret = (cred.get("api_secret") or "").strip()
+            if not client_id or not client_secret:
+                return cred
+            basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+            body = urllib.parse.urlencode(
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_tok,
+                }
+            ).encode()
+            _, raw = _http_request(
+                "https://www.reddit.com/api/v1/access_token",
+                method="POST",
+                headers={
+                    "Authorization": f"Basic {basic}",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                    "User-Agent": "SellEverything-Crosslist/2.0 (by /u/selleverything)",
+                },
+                body=body,
+            )
+            tok = json.loads(raw)
+            new_access = str(tok.get("access_token") or "").strip()
+            if tok.get("refresh_token"):
+                new_refresh = str(tok["refresh_token"]).strip()
+            new_expires_in = float(tok.get("expires_in") or _DEFAULT_TOKEN_TTL_SECONDS["reddit_bst"])
         else:
             return cred
 

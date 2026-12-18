@@ -152,13 +152,13 @@
       </div>
 
       <div class="top-actions">
-        <div class="status-pill" id="quorum-pill" title="Multi-Paxos distributed lock prevents double-selling across parallel channels">
+        <div class="status-pill" id="quorum-pill" hidden title="QA/Debug Mode: Multi-Paxos lock status">
           <span class="dot"></span>
-          <span id="quorum-pill-text">Paxos 3/3 Quorum Active</span>
+          <span id="quorum-pill-text">QA Mode &bull; Paxos 3/3 Quorum</span>
         </div>
-        <md-filled-tonal-button id="btn-run-poller" title="Poll connected marketplaces and sweep expired cart holds">
+        <md-filled-tonal-button id="btn-run-poller" title="Sync orders, refresh tokens, and sweep expired holds">
           <md-icon slot="icon">sync</md-icon>
-          Poll &amp; Sweep
+          Sync Now
         </md-filled-tonal-button>
         <md-filled-button id="btn-open-new-item" title="Add a new item to your catalog (Shortcut: N)">
           <md-icon slot="icon">add</md-icon>
@@ -204,9 +204,9 @@
 
         <div class="nav-group-divider"></div>
         <div class="nav-group-label">Automation</div>
-        <button class="rail-item" data-tab="consistency" aria-current="false">
+        <button class="rail-item" data-tab="consistency" id="nav-tab-consistency" hidden aria-current="false" title="Administrator QA / Testing / Debug Mode">
           <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">sync_lock</span></span>
-          <span class="rail-label">Paxos &amp; Carts</span>
+          <span class="rail-label">Paxos &amp; Carts (QA)</span>
         </button>
         <button class="rail-item" data-tab="shipping" aria-current="false">
           <span class="rail-pill"><span class="material-symbols-rounded" aria-hidden="true">local_shipping</span></span>
@@ -232,7 +232,7 @@
         <div class="rail-spacer"></div>
         <div class="nav-footer-meta" title="List everything. Everywhere. All at once.">
           <span class="nav-footer-dot"></span>
-          <span>All at once &bull; Multi-Paxos</span>
+          <span id="nav-footer-text">SellEverything &bull; Live Sync</span>
         </div>
       </aside>
 
@@ -246,8 +246,7 @@
         <!-- KPI Strip -->
         <section class="kpi-strip" id="kpi-strip"></section>
 
-        <!-- Proactive Gross-Sales Offer / Price-Drop Prompt Banner -->
-        <div id="offer-prompt-banner" class="offer-prompt-banner"></div>
+        <div id="offer-prompt-banner" class="offer-prompt-banner" hidden></div>
 
         <!-- Tab Panels -->
         <main class="workspace">
@@ -415,12 +414,12 @@
         <span>Marketplace</span>
         <select id="chk-marketplace-id"></select>
       </label>
-      <md-outlined-text-field label="Buyer Name" id="chk-buyer-name" value="Alex Mercer"></md-outlined-text-field>
-      <md-outlined-text-field label="Buyer Email" id="chk-buyer-email" value="alex.mercer@example.com"></md-outlined-text-field>
-      <md-outlined-text-field label="Street Address" id="chk-street" value="742 Sunset Blvd" class="span-2"></md-outlined-text-field>
-      <md-outlined-text-field label="City" id="chk-city" value="Los Angeles"></md-outlined-text-field>
-      <md-outlined-text-field label="State" id="chk-state" value="CA"></md-outlined-text-field>
-      <md-outlined-text-field label="Destination ZIP" id="chk-zip" value="90210"></md-outlined-text-field>
+      <md-outlined-text-field label="Buyer Name" id="chk-buyer-name" placeholder="Buyer name or handle"></md-outlined-text-field>
+      <md-outlined-text-field label="Buyer Email (optional)" id="chk-buyer-email" placeholder="buyer@domain.com"></md-outlined-text-field>
+      <md-outlined-text-field label="Street Address (optional)" id="chk-street" placeholder="123 Main St" class="span-2"></md-outlined-text-field>
+      <md-outlined-text-field label="City (optional)" id="chk-city" placeholder="City"></md-outlined-text-field>
+      <md-outlined-text-field label="State (optional)" id="chk-state" placeholder="NY"></md-outlined-text-field>
+      <md-outlined-text-field label="Destination ZIP (optional)" id="chk-zip" placeholder="11218"></md-outlined-text-field>
     </div>
     <div slot="actions">
       <md-text-button id="btn-chk-cancel">Cancel</md-text-button>

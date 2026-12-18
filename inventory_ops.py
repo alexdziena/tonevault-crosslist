@@ -705,54 +705,30 @@ EXPORT_CHANNEL_SPECS: Dict[str, Dict[str, Any]] = {
         "label": "Sweetwater Gear Exchange",
         "filename_prefix": "sweetwater-gx-drafts",
         "max_rows": GX_MAX_IMPORT_ROWS,
+        "supports_bulk_upload": True,
+        "supported_formats": ["csv"],
+        "json_disabled_reason": "Sweetwater Gear Exchange only supports CSV bulk imports — JSON export is not supported.",
+        "upload_disabled_reason": "",
         "columns": GX_CSV_COLUMNS,
     },
-    "mercari": {
-        "label": "Mercari",
-        "filename_prefix": "mercari-listings",
+    "whatnot": {
+        "label": "Whatnot",
+        "filename_prefix": "whatnot-listings",
         "max_rows": 500,
-        "columns": [
-            "title",
-            "description",
-            "brand",
-            "category",
-            "condition",
-            "price",
-            "shipping_payer",
-            "shipping_price",
-            "weight_lbs",
-            "origin_zip",
-            "model",
-            "year",
-            "finish",
-            "sku",
-            "quantity",
-        ],
-    },
-    "offerup": {
-        "label": "OfferUp (Local Pickup)",
-        "filename_prefix": "offerup-listings",
-        "max_rows": 500,
-        "columns": [
-            "title",
-            "description",
-            "brand",
-            "category",
-            "condition",
-            "price",
-            "delivery_method",
-            "origin_zip",
-            "model",
-            "year",
-            "finish",
-            "sku",
-            "quantity",
-        ],
+        "supports_bulk_upload": True,
+        "supported_formats": ["csv"],
+        "json_disabled_reason": "Whatnot Seller Hub only supports CSV bulk upload — JSON export is not supported.",
+        "upload_disabled_reason": "",
+        "columns": ["Category", "Sub Category", "Title", "Description", "Quantity", "Type", "Price", "Shipping Profile", "SKU", "Condition", "Brand"],
     },
     "poshmark": {
         "label": "Poshmark",
         "filename_prefix": "poshmark-listings",
         "max_rows": 500,
+        "supports_bulk_upload": True,
+        "supported_formats": ["csv"],
+        "json_disabled_reason": "Poshmark Bulk Upload Template only supports CSV — JSON export is not supported.",
+        "upload_disabled_reason": "",
         "columns": [
             "title",
             "description",
@@ -770,106 +746,187 @@ EXPORT_CHANNEL_SPECS: Dict[str, Dict[str, Any]] = {
             "quantity",
         ],
     },
+    "generic": {
+        "label": "Generic Inventory Backup (CSV / JSON)",
+        "filename_prefix": "selleverything-inventory-backup",
+        "max_rows": 2000,
+        "supports_bulk_upload": True,
+        "supported_formats": ["csv", "json"],
+        "json_disabled_reason": "",
+        "upload_disabled_reason": "",
+        "columns": [
+            "sku",
+            "title",
+            "brand",
+            "model",
+            "category",
+            "condition",
+            "year",
+            "finish_color",
+            "base_price",
+            "quantity",
+            "weight_lbs",
+            "boxed_dimensions",
+            "origin_zip",
+            "description",
+            "photo_urls",
+        ],
+    },
+    "mercari": {
+        "label": "Mercari",
+        "filename_prefix": "mercari-listings",
+        "max_rows": 500,
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "Mercari does not provide a bulk CSV/JSON file uploader. Use Mercari's web importer or Generic Inventory Backup.",
+        "columns": ["title", "description", "brand", "category", "condition", "price", "sku", "quantity"],
+    },
+    "offerup": {
+        "label": "OfferUp (Local Pickup)",
+        "filename_prefix": "offerup-listings",
+        "max_rows": 500,
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "OfferUp is mobile-app only and has no CSV/JSON bulk listing uploader.",
+        "columns": ["title", "description", "brand", "category", "condition", "price", "sku", "quantity"],
+    },
     "depop": {
         "label": "Depop",
         "filename_prefix": "depop-listings",
         "max_rows": 500,
-        "columns": [
-            "title",
-            "description",
-            "brand",
-            "category",
-            "condition",
-            "price",
-            "shipping_price",
-            "weight_lbs",
-            "origin_zip",
-            "model",
-            "year",
-            "finish",
-            "sku",
-            "quantity",
-        ],
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "Depop does not support CSV/JSON bulk file uploads — connect the Depop Partner Selling API on the Channels tab.",
+        "columns": ["title", "description", "brand", "category", "condition", "price", "sku", "quantity"],
     },
     "facebook_personal": {
         "label": "Facebook Marketplace (Personal)",
         "filename_prefix": "facebook-marketplace-personal",
         "max_rows": 500,
-        "columns": [
-            "title",
-            "price",
-            "category",
-            "condition",
-            "brand",
-            "model",
-            "year",
-            "finish",
-            "description",
-            "location_zip",
-            "delivery_method",
-            "shipping_price",
-            "weight_lbs",
-            "boxed_dimensions",
-            "photo_urls",
-            "sku",
-            "quantity",
-        ],
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "Personal Facebook Marketplace has no CSV/JSON uploader — use the Chrome Extension Auto-Fill & 1-click Copy Listing helper.",
+        "columns": ["title", "price", "category", "condition", "description", "sku", "quantity"],
     },
     "goat": {
         "label": "GOAT",
         "filename_prefix": "goat-listings",
         "max_rows": 500,
-        "columns": ["title", "brand", "model", "sku", "category", "condition", "price", "size", "colorway", "description", "quantity"],
-    },
-    "whatnot": {
-        "label": "Whatnot",
-        "filename_prefix": "whatnot-listings",
-        "max_rows": 500,
-        "columns": ["Category", "Sub Category", "Title", "Description", "Quantity", "Type", "Price", "Shipping Profile", "SKU", "Condition", "Brand"],
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "GOAT Alias has no public CSV/JSON listing uploader — list directly in the Alias app by sneaker SKU/size.",
+        "columns": ["title", "brand", "model", "sku", "category", "condition", "price", "quantity"],
     },
     "stockx": {
         "label": "StockX",
         "filename_prefix": "stockx-listings",
         "max_rows": 500,
-        "columns": ["title", "brand", "model", "style_sku", "category", "condition", "ask_price", "size", "description", "quantity"],
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "StockX has no public CSV/JSON listing uploader — connect the StockX Public API v2 on the Channels tab.",
+        "columns": ["title", "brand", "model", "style_sku", "ask_price", "quantity"],
     },
     "grailed": {
         "label": "Grailed",
         "filename_prefix": "grailed-listings",
         "max_rows": 500,
-        "columns": ["title", "designer_brand", "category", "size", "color", "condition", "price", "shipping_price", "description", "sku", "quantity"],
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "Grailed does not offer a CSV/JSON bulk listing uploader.",
+        "columns": ["title", "designer_brand", "category", "condition", "price", "sku", "quantity"],
     },
     "thredup": {
         "label": "ThredUp",
         "filename_prefix": "thredup-listings",
         "max_rows": 500,
-        "columns": ["title", "brand", "category", "condition", "listing_type", "price", "color", "description", "sku", "quantity"],
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "ThredUp is a mail-in Clean Out consignment / direct mobile workflow and has no CSV/JSON bulk uploader.",
+        "columns": ["title", "brand", "category", "condition", "price", "sku", "quantity"],
     },
     "vinted": {
         "label": "Vinted",
         "filename_prefix": "vinted-listings",
         "max_rows": 500,
-        "columns": ["title", "brand", "category", "condition", "color", "price", "package_size", "description", "sku", "quantity"],
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "Vinted does not support CSV/JSON bulk listing uploads.",
+        "columns": ["title", "brand", "category", "condition", "price", "sku", "quantity"],
     },
     "vestiaire": {
         "label": "Vestiaire Collective",
         "filename_prefix": "vestiaire-collective-listings",
         "max_rows": 500,
-        "columns": ["title", "brand", "model", "category", "condition", "color", "price", "description", "serial_number", "sku", "quantity"],
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "Vestiaire Collective individual accounts do not support CSV/JSON bulk uploads.",
+        "columns": ["title", "brand", "model", "category", "condition", "price", "sku", "quantity"],
     },
     "facebook_groups": {
         "label": "Facebook Buy/Sell/Trade Groups",
         "filename_prefix": "facebook-bst-groups",
         "max_rows": 500,
-        "columns": ["title", "price", "category", "condition", "brand", "model", "description", "location_zip", "shipping_price", "sku", "quantity"],
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "Facebook Groups have no CSV/JSON uploader — use the Community BST tab to generate and copy group posts.",
+        "columns": ["title", "price", "category", "condition", "description", "sku", "quantity"],
     },
     "reddit_bst": {
         "label": "Reddit Buy/Sell/Trade Subreddits",
         "filename_prefix": "reddit-bst-posts",
         "max_rows": 500,
-        "columns": ["reddit_title", "price", "category", "condition", "brand", "model", "reddit_body", "location_zip", "shipping_price", "sku", "quantity"],
+        "supports_bulk_upload": False,
+        "supported_formats": [],
+        "upload_disabled_reason": "Reddit has no CSV/JSON uploader — use the Community BST tab to generate [WTS] posts or submit via Reddit OAuth2.",
+        "columns": ["reddit_title", "price", "reddit_body", "sku", "quantity"],
     },
 }
+
+
+def get_export_channel_capabilities() -> List[Dict[str, Any]]:
+    """Return export channel metadata so the UI enables only channels/formats backed by real uploaders or backup."""
+    out: List[Dict[str, Any]] = []
+    for mp_id, spec in EXPORT_CHANNEL_SPECS.items():
+        fmts = list(spec.get("supported_formats") or [])
+        out.append(
+            {
+                "id": mp_id,
+                "label": spec["label"],
+                "supports_bulk_upload": bool(spec.get("supports_bulk_upload")),
+                "supported_formats": fmts,
+                "csv_enabled": "csv" in fmts,
+                "json_enabled": "json" in fmts,
+                "upload_disabled_reason": str(spec.get("upload_disabled_reason") or ""),
+                "json_disabled_reason": str(spec.get("json_disabled_reason") or spec.get("upload_disabled_reason") or ""),
+            }
+        )
+    return out
+
+
+def _whatnot_shipping_profile(weight_lbs: float) -> str:
+    """Map boxed weight in lbs to a valid Whatnot Seller Hub CSV Shipping Profile tier."""
+    w = max(0.1, float(weight_lbs or 1.0))
+    if w <= 0.25:
+        return "0-1 oz"
+    if w <= 0.5:
+        return "4-7 oz"
+    if w <= 0.75:
+        return "8-11 oz"
+    if w <= 1.0:
+        return "12-15 oz"
+    if w <= 2.0:
+        return "1-2 lbs"
+    if w <= 3.0:
+        return "2-3 lbs"
+    if w <= 4.0:
+        return "3-4 lbs"
+    if w <= 5.0:
+        return "4-5 lbs"
+    if w <= 10.0:
+        return "5-10 lbs"
+    if w <= 20.0:
+        return "10-20 lbs"
+    return "20+ lbs"
 
 
 def _strip_html_plain(text: str) -> str:
@@ -996,6 +1053,18 @@ def export_marketplace_listings(
 
     uid = get_active_user_id()
     spec = EXPORT_CHANNEL_SPECS[mp_id]
+    supported_fmts = list(spec.get("supported_formats") or [])
+    if not spec.get("supports_bulk_upload") or not supported_fmts:
+        raise ValueError(
+            str(spec.get("upload_disabled_reason") or f"{spec['label']} does not provide a bulk CSV/JSON listing uploader.")
+        )
+    if fmt_clean not in supported_fmts:
+        reason = (
+            spec.get("json_disabled_reason")
+            if fmt_clean == "json"
+            else spec.get("upload_disabled_reason")
+        )
+        raise ValueError(str(reason or f"{spec['label']} does not support {fmt_clean.upper()} export."))
     conn = get_connection(db_path)
     clean_ids = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
     if clean_ids:
@@ -1050,7 +1119,7 @@ def export_marketplace_listings(
         item_origin_zip = str(item.get("origin_zip") or default_origin_zip)
 
         shipping_price = 0.0
-        if mp_id != "offerup":
+        if mp_id not in ("offerup", "generic"):
             ship_cmp = compare_shipping_options(
                 weight_lbs=boxed["weight_lbs"],
                 length_in=boxed["length_in"],
@@ -1066,18 +1135,22 @@ def export_marketplace_listings(
         mapped_cond = _map_channel_condition(mp_id, item.get("condition", ""))
         desc = _fallback_description(item, mapped_cond)
         qty_int = max(1, int(item["_available_qty"]))
-        cat_match = match_channel_category(
-            mp_id,
-            item.get("category", ""),
-            title=item.get("title", ""),
-            brand=item.get("brand", ""),
-            model=item.get("model", ""),
-        )
-        matched_cat_name = cat_match["category_name"]
-        pair_label = f"{cat_match['source_category']} -> {matched_cat_name} ({cat_match['confidence']}%)"
-        if pair_label not in seen_cat_pairs:
-            seen_cat_pairs.add(pair_label)
-            matched_categories_summary.append(pair_label)
+        if mp_id == "generic":
+            matched_cat_name = str(item.get("category") or "General")
+            cat_match = {"source_category": matched_cat_name, "category_name": matched_cat_name, "confidence": 100}
+        else:
+            cat_match = match_channel_category(
+                mp_id,
+                item.get("category", ""),
+                title=item.get("title", ""),
+                brand=item.get("brand", ""),
+                model=item.get("model", ""),
+            )
+            matched_cat_name = cat_match["category_name"]
+            pair_label = f"{cat_match['source_category']} -> {matched_cat_name} ({cat_match['confidence']}%)"
+            if pair_label not in seen_cat_pairs:
+                seen_cat_pairs.add(pair_label)
+                matched_categories_summary.append(pair_label)
 
         if mp_id == "sweetwater":
             sw_top = str(cat_match.get("top_category") or "").strip()
@@ -1214,10 +1287,29 @@ def export_marketplace_listings(
                 "Quantity": str(qty_int),
                 "Type": "Buy It Now",
                 "Price": f"{price_val:.2f}",
-                "Shipping Profile": f"{weight_lbs:.1f} lbs ({boxed['length_in']}x{boxed['width_in']}x{boxed['height_in']} in)",
+                "Shipping Profile": _whatnot_shipping_profile(weight_lbs),
                 "SKU": item.get("sku") or "",
                 "Condition": mapped_cond,
                 "Brand": item.get("brand") or "",
+            }
+        elif mp_id == "generic":
+            photos = [str(u).strip() for u in json.loads(item.get("image_urls_json") or "[]") if str(u).strip()]
+            rec = {
+                "sku": item.get("sku") or "",
+                "title": item["title"],
+                "brand": item.get("brand") or "",
+                "model": item.get("model") or "",
+                "category": matched_cat_name,
+                "condition": item.get("condition") or "",
+                "year": item.get("year") or "",
+                "finish_color": item.get("finish_color") or "",
+                "base_price": f"{float(item['base_price']):.2f}",
+                "quantity": str(qty_int),
+                "weight_lbs": f"{weight_lbs:g}",
+                "boxed_dimensions": f"{boxed['length_in']}x{boxed['width_in']}x{boxed['height_in']} in",
+                "origin_zip": item_origin_zip,
+                "description": _strip_html_plain(desc),
+                "photo_urls": " | ".join(photos),
             }
         elif mp_id == "stockx":
             rec = {

@@ -251,8 +251,7 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
     insert_path = order_dir / "shipping_insert.pdf"
     insert_path.write_bytes(insert_pdf.build())
 
-    # 3. Itemized Sales Receipt PDF (Letter 612 x 792)
-    fee_bd = order["marketplace_fee_breakdown"]
+    # 3. Itemized Buyer Sales Receipt PDF (Letter 612 x 792) — buyer-facing only (never leaks seller fees/net payout)
     receipt_pdf = SimplePDFBuilder(width=612, height=792)
     receipt_pdf.rect(36, 690, 540, 66, fill_rgb=(0.07, 0.07, 0.07))
     receipt_pdf.text(56, 728, "OFFICIAL SALES RECEIPT", size=18, bold=True, rgb=(1, 1, 1))
@@ -260,16 +259,17 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
                      size=10, rgb=(0.24, 0.81, 0.56))
 
     receipt_pdf.text(40, 660, f"Order Date: {date_str}", size=10)
-    receipt_pdf.text(320, 660, f"Marketplace: {marketplace_name}", size=10, bold=True)
-    receipt_pdf.text(40, 642, f"Buyer: {order['buyer_name']} ({order['buyer_email']})", size=10)
-    receipt_pdf.text(40, 624, f"Ship To: {order['ship_street']}, {order['ship_city']}, {order['ship_state']} {order['ship_zip']}",
-                     size=10)
+    receipt_pdf.text(320, 660, f"Channel: {marketplace_name}", size=10, bold=True)
+    buyer_line = order["buyer_name"] + (f" ({order['buyer_email']})" if order.get("buyer_email") else "")
+    receipt_pdf.text(40, 642, f"Buyer: {buyer_line}", size=10)
+    ship_parts = [p for p in (order.get("ship_street"), order.get("ship_city"), order.get("ship_state"), order.get("ship_zip")) if str(p or "").strip()]
+    receipt_pdf.text(40, 624, f"Ship To: {', '.join(ship_parts) if ship_parts else 'Local Pickup / TBD'}", size=10)
     receipt_pdf.line(40, 608, 572, 608)
 
     receipt_pdf.text(40, 586, "ITEMIZED CHARGES", size=11, bold=True)
     receipt_pdf.text(40, 562, item["title"][:62], size=10, bold=True)
     receipt_pdf.text(490, 562, f"${order['sale_price']:,.2f}", size=10, bold=True)
-    receipt_pdf.text(40, 542, f"Buyer Shipping Paid ({order['shipping_carrier']} {order['shipping_service']})", size=10)
+    receipt_pdf.text(40, 542, f"Shipping ({order['shipping_carrier']} {order['shipping_service']})", size=10)
     receipt_pdf.text(490, 542, f"${order['buyer_shipping_paid']:,.2f}", size=10)
     receipt_pdf.text(40, 522, "Estimated Marketplace Collected Sales Tax (pass-through)", size=10)
     receipt_pdf.text(490, 522, f"${order['estimated_tax']:,.2f}", size=10)
@@ -279,30 +279,18 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
     receipt_pdf.text(40, 484, "TOTAL BUYER PAYMENT", size=11, bold=True)
     receipt_pdf.text(490, 484, f"${total_buyer_paid:,.2f}", size=11, bold=True)
 
-    receipt_pdf.rect(40, 260, 532, 198, fill_rgb=(0.96, 0.96, 0.98), stroke_rgb=(0.82, 0.82, 0.88))
-    receipt_pdf.text(56, 434, "SELLER ACCOUNTING & FEE TRANSPARENCY", size=11, bold=True, rgb=(0.24, 0.20, 0.42))
-    receipt_pdf.text(56, 410, f"Listing Fee:", size=10)
-    receipt_pdf.text(470, 410, f"-${fee_bd.get('listing_fee', 0.0):,.2f}", size=10)
-    receipt_pdf.text(56, 390, f"Marketplace Commission ({marketplace_name}):", size=10)
-    receipt_pdf.text(470, 390, f"-${fee_bd.get('commission_fee', 0.0):,.2f}", size=10)
-    receipt_pdf.text(56, 370, "Payment Processing + Per-Order Fee:", size=10)
-    proc_total = fee_bd.get("processing_fee", 0.0) + fee_bd.get("per_order_fee", 0.0)
-    receipt_pdf.text(470, 370, f"-${proc_total:,.2f}", size=10)
-    receipt_pdf.text(56, 350, f"Optimized Shipping Label ({order['shipping_provider']}):", size=10)
-    receipt_pdf.text(470, 350, f"-${order['shipping_cost']:,.2f}", size=10)
-    receipt_pdf.text(56, 330, "Shipping Savings vs Marketplace Default:", size=9, rgb=(0.08, 0.45, 0.22))
-    receipt_pdf.text(470, 330, f"+${order['shipping_savings_vs_default']:,.2f}", size=9, rgb=(0.08, 0.45, 0.22))
-    receipt_pdf.line(56, 312, 556, 312)
-    receipt_pdf.text(56, 286, "NET SELLER PAYOUT", size=12, bold=True)
-    receipt_pdf.text(465, 286, f"${order['net_payout']:,.2f}", size=12, bold=True)
-
-    receipt_pdf.text(40, 224, f"Tracking Number: {order['tracking_number']}", size=10)
-    receipt_pdf.text(40, 206, f"Serial Number: {item['serial_number'] or 'N/A'} | SKU: {item['sku']}", size=10)
+    receipt_pdf.rect(40, 332, 532, 126, fill_rgb=(0.96, 0.96, 0.98), stroke_rgb=(0.82, 0.82, 0.88))
+    receipt_pdf.text(56, 434, "ITEM & FULFILLMENT DETAILS", size=11, bold=True, rgb=(0.12, 0.16, 0.22))
+    receipt_pdf.text(56, 410, f"Condition: {item.get('condition') or 'Used'} | Category: {item.get('category') or 'General'}", size=10)
+    receipt_pdf.text(56, 390, f"SKU: {item['sku']} | Serial Number: {item.get('serial_number') or 'N/A'}", size=10)
+    trk_display = order["tracking_number"] if order.get("tracking_is_real") else f"{order['tracking_number']} (Pending carrier scan)"
+    receipt_pdf.text(56, 370, f"Tracking / Ref #: {trk_display}", size=10)
+    receipt_pdf.text(56, 350, f"Questions? Contact {item.get('seller_email', 'orders@selleverything.local')}", size=9, rgb=(0.35, 0.38, 0.42))
 
     receipt_path = order_dir / "receipt.pdf"
     receipt_path.write_bytes(receipt_pdf.build())
 
-    # 4. Email Receipt (.eml MIME multipart + optional SMTP delivery)
+    # 4. Email Receipt (.eml MIME multipart + optional SMTP delivery) — buyer-facing only
     email_html = render_email_receipt_html(order, item, marketplace_name, date_str)
     email_text = (
         f"Receipt for Order {order['order_number']} ({marketplace_name})\n"
@@ -313,15 +301,13 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
         f"Shipping ({order['shipping_carrier']} {order['shipping_service']}): ${order['buyer_shipping_paid']:,.2f}\n"
         f"Estimated Tax: ${order['estimated_tax']:,.2f}\n"
         f"Total Paid: ${total_buyer_paid:,.2f}\n"
-        f"Tracking Number: {order['tracking_number']}\n\n"
-        f"Seller Net Payout: ${order['net_payout']:,.2f} "
-        f"(Marketplace fees: ${order['marketplace_fee_total']:,.2f}, Label cost: ${order['shipping_cost']:,.2f})\n"
+        f"Tracking Number: {order['tracking_number']}\n"
     )
 
     msg = EmailMessage()
     msg["Subject"] = f"Order Receipt {order['order_number']} - {item['title'][:50]}"
-    msg["From"] = item.get("seller_email", "orders@tonevaultgear.local")
-    msg["To"] = order["buyer_email"]
+    msg["From"] = item.get("seller_email", "orders@selleverything.local")
+    msg["To"] = order.get("buyer_email") or ""
     msg.set_content(email_text)
     msg.add_alternative(email_html, subtype="html")
 
@@ -343,12 +329,14 @@ def render_email_receipt_html(order: Dict[str, Any], item: Dict[str, Any], marke
     if date_str is None:
         date_str = dt.datetime.fromtimestamp(order["created_at"]).strftime("%Y-%m-%d %H:%M")
     total_paid = order["sale_price"] + order["buyer_shipping_paid"] + order["estimated_tax"]
+    ship_parts = [p for p in (order.get("ship_street"), order.get("ship_city"), order.get("ship_state"), order.get("ship_zip")) if str(p or "").strip()]
+    ship_display = ", ".join(ship_parts) if ship_parts else "Local Pickup / TBD"
     return f"""<!DOCTYPE html>
 <html>
 <body style="margin:0;padding:24px;background:#F5F3FA;font-family:Roboto,Arial,sans-serif;color:#1D1B20;">
   <div style="max-width:600px;margin:0 auto;background:#FFFFFF;border-radius:16px;overflow:hidden;border:1px solid #E6E0E9;">
-    <div style="background:#4F378B;color:#FFFFFF;padding:24px 28px;">
-      <div style="font-size:12px;letter-spacing:0.8px;text-transform:uppercase;opacity:0.85;">{html.escape(marketplace_name)} Order Confirmation</div>
+    <div style="background:#121212;color:#FFFFFF;padding:24px 28px;">
+      <div style="font-size:12px;letter-spacing:0.8px;text-transform:uppercase;color:#3ECF8E;">{html.escape(marketplace_name)} Order Confirmation</div>
       <h1 style="margin:6px 0 0;font-size:22px;font-weight:600;">Receipt #{html.escape(order['order_number'])}</h1>
     </div>
     <div style="padding:24px 28px;">
@@ -368,7 +356,7 @@ def render_email_receipt_html(order: Dict[str, Any], item: Dict[str, Any], marke
       </table>
       <div style="margin-top:18px;padding:14px;border:1px solid #CAC4D0;border-radius:12px;font-size:13px;">
         <strong>Tracking Number:</strong> {html.escape(order['tracking_number'])}<br>
-        <strong>Ship To:</strong> {html.escape(order['ship_street'])}, {html.escape(order['ship_city'])}, {html.escape(order['ship_state'])} {html.escape(order['ship_zip'])}<br>
+        <strong>Ship To:</strong> {html.escape(ship_display)}<br>
         <strong>Order Date:</strong> {html.escape(date_str)}
       </div>
     </div>
@@ -424,7 +412,7 @@ def render_printable_html(kind: str, order: Dict[str, Any], item: Dict[str, Any]
 
 
 def try_send_smtp_email(eml_path: str) -> Dict[str, Any]:
-    """Send stored .eml via SMTP if SMTP_HOST is configured; otherwise report local EML ready."""
+    """Send stored .eml via SMTP if SMTP_HOST is configured and recipient is valid; never crashes callers."""
     host = os.environ.get("SMTP_HOST", "").strip()
     if not host:
         return {
@@ -436,9 +424,27 @@ def try_send_smtp_email(eml_path: str) -> Dict[str, Any]:
     user = os.environ.get("SMTP_USER", "").strip()
     password = os.environ.get("SMTP_PASS", "").strip()
     raw = Path(eml_path).read_bytes()
-    with smtplib.SMTP(host, port, timeout=10) as server:
-        server.starttls()
-        if user and password:
-            server.login(user, password)
-        server.sendmail(user or "orders@tonevaultgear.local", [], raw)
-    return {"sent": True, "mode": "smtp", "message": f"Dispatched via {host}:{port}"}
+    from email.parser import BytesParser
+    from email.policy import default as email_default_policy
+    from email.utils import parseaddr
+
+    parsed = BytesParser(policy=email_default_policy).parsebytes(raw)
+    _, to_addr = parseaddr(str(parsed.get("To") or ""))
+    to_addr = to_addr.strip()
+    if not to_addr or "@" not in to_addr or to_addr.lower().endswith((".local", "@example.com")):
+        return {
+            "sent": False,
+            "mode": "skipped_invalid_recipient",
+            "message": "No deliverable buyer email address; skipped SMTP delivery.",
+        }
+    _, from_addr = parseaddr(str(parsed.get("From") or ""))
+    sender = user or from_addr or "orders@selleverything.local"
+    try:
+        with smtplib.SMTP(host, port, timeout=10) as server:
+            server.starttls()
+            if user and password:
+                server.login(user, password)
+            server.sendmail(sender, [to_addr], raw)
+        return {"sent": True, "mode": "smtp", "message": f"Dispatched to {to_addr} via {host}:{port}"}
+    except Exception as exc:
+        return {"sent": False, "mode": "smtp_error", "message": f"SMTP delivery failed ({exc}); receipt saved locally."}

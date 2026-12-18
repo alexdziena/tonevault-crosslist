@@ -129,6 +129,10 @@
   --tv-shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
 }
 
+[hidden] {
+  display: none !important;
+}
+
 /* Global Material Web → Supabase Studio Sharp Compact Styling */
 md-filled-button {
   --md-filled-button-container-shape: 6px;

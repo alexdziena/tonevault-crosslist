@@ -26,6 +26,62 @@ def _enable_channel_via_ui(page: Page, mp_id: str) -> None:
     expect(dialog).not_to_be_visible()
 
 
+def _toggle_qa_mode_via_ui(page: Page, enabled: bool) -> None:
+    """Toggle Administrator QA / Testing / Debug Mode via Settings UI."""
+    page.locator("button.rail-item[data-tab='settings']").click()
+    expect(page.locator("#admin-qa-mode-card")).to_be_visible()
+    cb = page.locator("#set-qa-debug-mode")
+    if enabled and not cb.is_checked():
+        cb.check()
+    elif not enabled and cb.is_checked():
+        cb.uncheck()
+    if enabled:
+        expect(page.locator("#nav-tab-consistency")).to_be_visible()
+    else:
+        expect(page.locator("#nav-tab-consistency")).to_be_hidden()
+
+
+def _attach_remote_listing(
+    conn,
+    item_id: str,
+    marketplace_id: str,
+    external_listing_id: str,
+    status: str = "active",
+    listing_url: str = "",
+) -> None:
+    """Attach a real remote listing row in item_marketplace_listings."""
+    row = conn.execute("SELECT base_price, attribute_revision FROM items WHERE id = ?", (item_id,)).fetchone()
+    base_price = float(row["base_price"]) if row else 100.0
+    attr_rev = int(row["attribute_revision"]) if row else 1
+    now = time.time()
+    conn.execute(
+        """
+        INSERT INTO item_marketplace_listings (
+            id, item_id, marketplace_id, external_listing_id, listing_url, status,
+            pricing_mode, resolved_price, synced_quantity, synced_attribute_revision,
+            last_fencing_token, remote_snapshot_json, last_synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'match_base', ?, 1, ?, 0, '{}', ?)
+        ON CONFLICT(item_id, marketplace_id) DO UPDATE SET
+            external_listing_id = excluded.external_listing_id,
+            listing_url = excluded.listing_url,
+            status = excluded.status,
+            last_synced_at = excluded.last_synced_at
+        """,
+        (
+            f"lst-{item_id[:8]}-{marketplace_id[:6]}-{int(now * 1000) % 100000}",
+            item_id,
+            marketplace_id,
+            external_listing_id,
+            listing_url,
+            status,
+            base_price,
+            attr_rev,
+            now,
+        ),
+    )
+    conn.commit()
+
+
 def test_e2e_channels_store_api_links_fee_disclosure_and_theme(ui_page: Page) -> None:
     page = ui_page
     expect(page.locator("#page-title")).to_contain_text("Marketplaces")
@@ -192,20 +248,26 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
         assert gx_row["top_category"] in SWEETWATER_GX_CATEGORIES
         assert gx_row["sub_category"] in SWEETWATER_GX_CATEGORIES[gx_row["top_category"]]
 
-    # Export selected 2 SKUs to Depop JSON via the non-API channel export toolbar (re-enables JSON button)
+    # Selecting a channel without a bulk uploader (Depop) disables BOTH CSV and JSON with clear tooltip reasons
     page.locator("#export-channel-select").select_option("depop")
+    expect(page.locator("#btn-export-channel-csv button")).to_be_disabled()
+    expect(page.locator("#btn-export-channel-json button")).to_be_disabled()
+    expect(page.locator("#export-csv-btn-wrap")).to_have_attribute("data-tooltip", re.compile(r"Depop"))
+
+    # Selecting Generic Inventory Backup re-enables both CSV and JSON export and downloads valid JSON backup
+    page.locator("#export-channel-select").select_option("generic")
     expect(page.locator("#btn-export-channel-json")).not_to_have_attribute("disabled", "")
     expect(page.locator("#btn-export-channel-json button")).to_be_enabled()
     expect(page.locator("#export-json-btn-wrap")).to_have_attribute("data-tooltip", "")
     with page.expect_download() as dl_json_info:
         page.locator("#btn-export-channel-json").click()
     dl_json = dl_json_info.value
-    assert dl_json.suggested_filename.startswith("depop-listings-")
+    assert dl_json.suggested_filename.startswith("selleverything-inventory-backup-")
     assert dl_json.suggested_filename.endswith(".json")
     import json as _json
-    depop_payload = _json.loads(dl_json.path().read_text(encoding="utf-8"))
-    assert depop_payload["marketplace_id"] == "depop"
-    assert depop_payload["exported_count"] == 2
+    backup_payload = _json.loads(dl_json.path().read_text(encoding="utf-8"))
+    assert backup_payload["marketplace_id"] == "generic"
+    assert backup_payload["exported_count"] == 2
 
     # Reloading stays on the last visited application page (Inventory), not Channels
     page.reload()
@@ -238,7 +300,11 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
 
 def test_e2e_import_dedup_and_intense_double_confirm_delete(ui_page: Page) -> None:
     page = ui_page
-    # Verify error snackbar does not auto-hide and can be closed manually
+    # Verify Sim Edit is hidden when QA Mode is OFF, appears when Admin toggles QA Mode ON,
+    # and error snackbar does not auto-hide and can be closed manually
+    page.locator("button.rail-item[data-tab='inventory']").click()
+    expect(page.locator(".btn-sim-ext-edit")).to_have_count(0)
+    _toggle_qa_mode_via_ui(page, True)
     page.locator("button.rail-item[data-tab='inventory']").click()
     page.locator(".btn-sim-ext-edit").first.click()
     snackbar = page.locator("#snackbar")
@@ -305,11 +371,21 @@ def test_e2e_import_dedup_and_intense_double_confirm_delete(ui_page: Page) -> No
 
 @pytest.mark.allow_409_console
 def test_e2e_paxos_cart_hold_shipping_offers_and_orders(ui_page: Page) -> None:
+    from db import get_connection
+
     page = ui_page
     _enable_channel_via_ui(page, "reverb")
     _enable_channel_via_ui(page, "ebay")
 
-    # 1. Paxos 60-min cart hold & expiry
+    # 0. Verify QA/Debug Mode defaults OFF: Paxos tab, quorum pill, Sim Edit, and QA KPI are hidden
+    expect(page.locator("#nav-tab-consistency")).to_be_hidden()
+    expect(page.locator("#quorum-pill")).to_be_hidden()
+    expect(page.locator("#kpi-strip")).to_contain_text("Awaiting Shipment")
+    expect(page.locator("#kpi-strip")).not_to_contain_text("Active 60-Min Cart Holds")
+
+    # 1. Enable Admin QA/Debug Mode -> Paxos tab & quorum pill appear; test 60-min cart hold & expiry
+    _toggle_qa_mode_via_ui(page, True)
+    expect(page.locator("#quorum-pill")).to_be_visible()
     page.locator("button.rail-item[data-tab='consistency']").click()
     page.locator("#hold-item-id").select_option("item-fender-strat-62")
     page.locator("#hold-mp-id").select_option("reverb")
@@ -324,44 +400,53 @@ def test_e2e_paxos_cart_hold_shipping_offers_and_orders(ui_page: Page) -> None:
     page.locator("#btn-concurrent-race").click()
     expect(page.locator("#snackbar")).to_contain_text("1 succeeded, 1 blocked")
 
-    # 2. Shipping Optimizer
+    # 2. Shipping Optimizer shows honest ESTIMATED (Offline) badges & Pirate Ship buy-label CTA (never fake LOWEST VERIFIED)
     page.locator("button.rail-item[data-tab='shipping']").click()
     page.locator("#btn-compare-shipping").click()
-    expect(page.locator("#panel-shipping")).to_contain_text("LOWEST VERIFIED")
+    expect(page.locator("#panel-shipping")).to_contain_text("ESTIMATED (Offline)")
+    expect(page.locator("#panel-shipping")).not_to_contain_text("LOWEST VERIFIED")
+    expect(page.locator("#panel-shipping")).to_contain_text("Buy Label on Pirate Ship")
     expect(page.locator("#panel-shipping")).to_contain_text("Pirate Ship")
 
-    # 3. Offers & Gross-Sales Prompt Banner
+    # 3. Offers shows only genuine published remote Reverb/eBay listings (attach real listing row & reload)
+    conn_e2e = get_connection()
+    _attach_remote_listing(conn_e2e, "item-princeton-reverb", "reverb", "99112233", status="active")
+    conn_e2e.execute("UPDATE items SET created_at = ? WHERE id = 'item-princeton-reverb'", (time.time() - 16 * 86400,))
+    conn_e2e.commit()
+    page.reload(wait_until="networkidle")
+
     page.locator("button.rail-item[data-tab='offers']").click()
     page.locator(".btn-edit-eng[data-item='item-princeton-reverb'][data-mp='reverb']").click()
     expect(page.locator("#engagement-dialog")).to_be_visible()
     _fill_md(page, "eng-watchers", "6")
-    _fill_md(page, "eng-days", "12")
     _fill_md(page, "eng-hours", "48")
     page.locator("#btn-eng-save").click()
     expect(page.locator("#engagement-dialog")).not_to_be_visible()
-    expect(page.locator("#panel-offers")).to_contain_text("STATISTICALLY OPTIMAL")
-
-    # Check prompt banner appears on Inventory tab and routes back to Offers
+    expect(page.locator("#panel-offers")).to_contain_text("Enable Buyer Offers on Reverb")
+    expect(page.locator("#panel-offers")).to_contain_text("Reverb Seller Dashboard")
+    expect(page.locator("#panel-offers")).not_to_contain_text("STATISTICALLY OPTIMAL")
+    # Cross-tab nag banner is permanently removed
     page.locator("button.rail-item[data-tab='inventory']").click()
-    expect(page.locator("#offer-prompt-banner")).to_contain_text("Gross-Sales Optimizer Prompt")
-    page.locator("#btn-banner-open-offers").click()
-    expect(page.locator("#panel-offers")).to_be_visible()
+    expect(page.locator("#offer-prompt-banner")).to_be_hidden()
 
-    # 4. Orders & Printable Materials + Email Receipt Preview
+    # 4. Orders & Printable Materials + QA Email Receipt Preview / Ref Label (and NO hardcoded Alex Mercer defaults!)
     page.locator("button.rail-item[data-tab='orders']").click()
     page.locator("#btn-new-order").click()
     expect(page.locator("#checkout-dialog")).to_be_visible()
+    assert page.locator("#chk-buyer-name input").input_value() == ""
+    _fill_md(page, "chk-buyer-name", "Jordan Taylor")
+    _fill_md(page, "chk-buyer-email", "jordan@studio.org")
     page.locator("#chk-item-id").select_option("item-prophet-rev2")
     page.locator("#chk-marketplace-id").select_option("reverb")
     page.locator("#btn-chk-submit").click()
     expect(page.locator("#checkout-dialog")).not_to_be_visible()
+    # With QA Mode ON, Ref Label PDF and Preview Email Receipt are visible alongside Insert PDF & Receipt PDF
     expect(page.locator("#panel-orders")).to_contain_text("Ref Label PDF (Not Postage)")
     expect(page.locator("#panel-orders")).to_contain_text("Insert PDF")
     expect(page.locator("#panel-orders")).to_contain_text("Receipt PDF")
+    expect(page.locator("#panel-orders")).to_contain_text("Preview Email Receipt")
 
     # Verify synced external order renders the 1-click official marketplace label CTA & Verified tracking badge
-    from db import get_connection
-    conn_e2e = get_connection()
     conn_e2e.execute(
         """
         UPDATE orders
@@ -401,7 +486,16 @@ def test_e2e_paxos_cart_hold_shipping_offers_and_orders(ui_page: Page) -> None:
     email_frame = page.frame_locator("#email-preview-body iframe")
     expect(email_frame.locator("body")).to_contain_text("Order Confirmation")
     expect(email_frame.locator("body")).to_contain_text("1Z999AA10123456784")
+    expect(email_frame.locator("body")).not_to_contain_text("Seller Net Payout")
     page.locator("#btn-email-close").click()
+
+    # Turning QA Mode back OFF hides Ref Label PDF, Preview Email Receipt, and .EML on Orders
+    _toggle_qa_mode_via_ui(page, False)
+    page.locator("button.rail-item[data-tab='orders']").click()
+    expect(page.locator("#panel-orders")).not_to_contain_text("Ref Label PDF (Not Postage)")
+    expect(page.locator("#panel-orders")).not_to_contain_text("Preview Email Receipt")
+    expect(page.locator("#panel-orders")).to_contain_text("Insert PDF")
+    expect(page.locator("#panel-orders")).to_contain_text("Receipt PDF")
 
 
 def test_e2e_etsy_draft_publish_row_and_bulk_button(ui_page: Page, isolated_env) -> None:
@@ -453,15 +547,8 @@ def test_e2e_etsy_draft_publish_row_and_bulk_button(ui_page: Page, isolated_env)
         },
         db_path=db_path,
     )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '46371111', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/46371111' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (it_d1["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '46372222', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/46372222' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (it_d2["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, it_d1["id"], "etsy", "46371111", status="draft", listing_url="https://www.etsy.com/your/shops/me/tools/listings/46371111")
+    _attach_remote_listing(conn, it_d2["id"], "etsy", "46372222", status="draft", listing_url="https://www.etsy.com/your/shops/me/tools/listings/46372222")
 
     page = ui_page
     page.reload(wait_until="networkidle")
@@ -535,15 +622,8 @@ def test_e2e_ebay_draft_publish_row_and_bulk_button(ui_page: Page, isolated_env)
         {"sku": "REV-EB-UI2", "title": "Yamaha CS2X Synth", "category": "Synths & Keyboards", "base_price": 235.0, "total_quantity": 1},
         db_path=db_path,
     )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-EB-UI1', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (it_e1["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-EB-UI2', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (it_e2["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, it_e1["id"], "ebay", "REV-EB-UI1", status="draft", listing_url="https://www.ebay.com/sh/lst/active")
+    _attach_remote_listing(conn, it_e2["id"], "ebay", "REV-EB-UI2", status="draft", listing_url="https://www.ebay.com/sh/lst/active")
 
     page = ui_page
     page.reload(wait_until="networkidle")
@@ -774,11 +854,7 @@ def test_e2e_inventory_ux_channel_filtering_search_banner_and_error_formatting(u
         },
         db_path=db_path,
     )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '99112233', status = 'draft', listing_url = 'https://www.etsy.com/listing/99112233' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (it["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, it["id"], "etsy", "99112233", status="draft", listing_url="https://www.etsy.com/listing/99112233")
 
     page = ui_page
     page.reload(wait_until="networkidle")
@@ -1037,19 +1113,9 @@ def test_e2e_delete_sku_remote_delist_checkbox_and_manual_reminder_banner(ui_pag
         },
         db_path=db_path,
     )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '77112233', status = 'active', listing_url = 'https://reverb.com/item/77112233' WHERE item_id = ? AND marketplace_id = 'reverb'",
-        (it["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '4455667788', status = 'active', listing_url = 'https://www.etsy.com/listing/4455667788' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (it["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '1914991896341895', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/1914991896341895/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
-        (it["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, it["id"], "reverb", "77112233", status="active", listing_url="https://reverb.com/item/77112233")
+    _attach_remote_listing(conn, it["id"], "etsy", "4455667788", status="active", listing_url="https://www.etsy.com/listing/4455667788")
+    _attach_remote_listing(conn, it["id"], "facebook_personal", "1914991896341895", status="active", listing_url="https://www.facebook.com/marketplace/item/1914991896341895/")
 
     page = ui_page
     page.reload(wait_until="networkidle")
@@ -1684,7 +1750,11 @@ def test_e2e_new_marketplaces_and_community_bst_offer_accept_workflow(ui_page: P
     expect(page.locator("#panel-community")).to_contain_text("Payment & Shipping Prep Ready")
     expect(page.locator("#panel-community")).to_contain_text("Copy Buyer Reply")
 
-    # 6. Verify Paxos & Carts tab reflects the active 60-minute cart hold
+    # 5b. Honest Facebook BST Group Search Links card is displayed cleanly
+    expect(page.locator("#panel-community")).to_contain_text("Find Facebook BST Groups (Search Links)")
+
+    # 6. Enable QA Mode to inspect Paxos & Carts tab -> reflects the active 60-minute cart hold
+    _toggle_qa_mode_via_ui(page, True)
     page.locator("button.rail-item[data-tab='consistency']").click()
     expect(page.locator("#panel-consistency")).to_contain_text("u/tonehunter42")
 

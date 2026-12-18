@@ -169,25 +169,113 @@ def validate_ebay_fulfillment_policy_for_item(
     }
 
 
+# Representative US 3-digit ZIP prefix (lat, lon) centroids covering all 50 states, DC & PR.
+# Used with Haversine distance and official USPS domestic zone mile bands.
+_ZIP3_RANGES_LATLON: List[tuple[int, int, float, float]] = [
+    (6, 9, 18.47, -66.11),      # PR / VI
+    (10, 27, 42.36, -71.06),    # MA
+    (28, 29, 41.82, -71.41),    # RI
+    (30, 38, 43.00, -71.45),    # NH
+    (39, 49, 44.31, -69.78),    # ME
+    (50, 59, 44.26, -72.58),    # VT
+    (60, 69, 41.76, -72.68),    # CT
+    (70, 89, 40.74, -74.17),    # NJ
+    (100, 119, 40.71, -74.00),  # NYC / Long Island
+    (120, 149, 42.89, -76.15),  # Upstate NY
+    (150, 169, 40.44, -79.99),  # Western PA (Pittsburgh)
+    (170, 196, 40.00, -75.16),  # Eastern/Central PA (Philadelphia)
+    (197, 199, 39.74, -75.55),  # DE
+    (200, 205, 38.90, -77.04),  # DC
+    (206, 219, 39.29, -76.61),  # MD
+    (220, 246, 37.54, -77.44),  # VA
+    (247, 268, 38.35, -81.63),  # WV
+    (270, 289, 35.78, -78.64),  # NC
+    (290, 299, 34.00, -81.03),  # SC
+    (300, 319, 33.75, -84.39),  # GA
+    (320, 329, 30.33, -81.66),  # N FL
+    (330, 349, 25.76, -80.19),  # S/Central FL
+    (350, 369, 33.52, -86.81),  # AL
+    (370, 385, 36.16, -86.78),  # TN
+    (386, 397, 32.30, -90.18),  # MS
+    (398, 399, 33.75, -84.39),  # GA overflow
+    (400, 427, 38.25, -85.76),  # KY
+    (430, 459, 39.96, -82.99),  # OH
+    (460, 479, 39.77, -86.16),  # IN
+    (480, 499, 42.33, -83.05),  # MI
+    (500, 528, 41.59, -93.62),  # IA
+    (530, 549, 43.04, -87.91),  # WI
+    (550, 567, 44.98, -93.27),  # MN
+    (570, 577, 43.55, -96.73),  # SD
+    (580, 588, 46.88, -96.79),  # ND
+    (590, 599, 46.60, -112.03), # MT
+    (600, 629, 41.88, -87.63),  # IL
+    (630, 658, 38.63, -90.20),  # MO
+    (660, 679, 39.05, -95.68),  # KS
+    (680, 693, 41.26, -95.93),  # NE
+    (700, 714, 29.95, -90.07),  # LA
+    (716, 729, 34.75, -92.29),  # AR
+    (730, 749, 35.47, -97.52),  # OK
+    (750, 769, 32.78, -96.80),  # N TX (Dallas)
+    (770, 779, 29.76, -95.37),  # SE TX (Houston)
+    (780, 789, 30.27, -97.74),  # Central/S TX (Austin/SA)
+    (790, 799, 31.76, -106.49), # W TX (El Paso/Lubbock)
+    (800, 816, 39.74, -104.99), # CO
+    (820, 831, 41.14, -104.82), # WY
+    (832, 838, 43.62, -116.21), # ID
+    (840, 847, 40.76, -111.89), # UT
+    (850, 865, 33.45, -112.07), # AZ
+    (870, 884, 35.08, -106.65), # NM
+    (885, 885, 31.76, -106.49), # El Paso TX
+    (889, 898, 36.17, -115.14), # NV
+    (900, 935, 34.05, -118.24), # Southern CA (LA)
+    (936, 961, 37.77, -122.42), # Northern CA (SF/Sac)
+    (967, 968, 21.31, -157.86), # HI
+    (970, 979, 45.52, -122.68), # OR
+    (980, 994, 47.61, -122.33), # WA
+    (995, 999, 61.22, -149.90), # AK
+]
+
+
+def _zip3_to_latlon(zip_code: str) -> Optional[tuple[float, float]]:
+    digits = "".join(ch for ch in str(zip_code or "") if ch.isdigit())
+    if len(digits) < 3:
+        return None
+    z3 = int(digits[:3])
+    for lo, hi, lat, lon in _ZIP3_RANGES_LATLON:
+        if lo <= z3 <= hi:
+            return (lat, lon)
+    return None
+
+
+def _haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r_miles = 3958.7613
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * r_miles * math.asin(min(1.0, math.sqrt(a)))
+
+
 def estimate_usps_zone(origin_zip: str, dest_zip: str) -> int:
-    """Estimate domestic US shipping zone (1-8) from 3-digit ZIP prefixes."""
-    try:
-        o = int(str(origin_zip).strip()[:3])
-        d = int(str(dest_zip).strip()[:3])
-    except (ValueError, IndexError):
+    """Estimate domestic US shipping zone (1-8) using 3-digit ZIP geographic coordinates & official USPS distance bands."""
+    c1 = _zip3_to_latlon(origin_zip)
+    c2 = _zip3_to_latlon(dest_zip)
+    if not c1 or not c2:
         return 5
-    diff = abs(o - d)
-    if diff <= 15:
+    miles = _haversine_miles(c1[0], c1[1], c2[0], c2[1])
+    if miles <= 50.0:
+        return 1
+    if miles <= 150.0:
         return 2
-    if diff <= 60:
+    if miles <= 300.0:
         return 3
-    if diff <= 140:
+    if miles <= 600.0:
         return 4
-    if diff <= 260:
+    if miles <= 1000.0:
         return 5
-    if diff <= 420:
+    if miles <= 1400.0:
         return 6
-    if diff <= 620:
+    if miles <= 1800.0:
         return 7
     return 8
 
@@ -230,9 +318,10 @@ def _optional_live_easypost_quotes(
     height_in: float,
     origin_zip: str,
     dest_zip: str,
+    easypost_api_key: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Query EasyPost live API only if EASYPOST_API_KEY is explicitly configured."""
-    api_key = os.environ.get("EASYPOST_API_KEY", "").strip()
+    """Query EasyPost live API when an API key is configured in Settings or EASYPOST_API_KEY."""
+    api_key = str(easypost_api_key or os.environ.get("EASYPOST_API_KEY", "")).strip()
     if not api_key:
         return []
     payload = {
@@ -249,6 +338,7 @@ def _optional_live_easypost_quotes(
     }
     try:
         import base64
+        from marketplace_auth import _get_ssl_context
 
         token = base64.b64encode(f"{api_key}:".encode()).decode()
         req = urllib.request.Request(
@@ -257,7 +347,7 @@ def _optional_live_easypost_quotes(
             headers={"Authorization": f"Basic {token}", "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
+        with urllib.request.urlopen(req, timeout=5.0, context=_get_ssl_context()) as resp:
             data = json.loads(resp.read().decode())
         quotes = []
         for r in data.get("rates", []):
@@ -269,8 +359,10 @@ def _optional_live_easypost_quotes(
                     "cost": round(float(r.get("rate", 999.0)), 2),
                     "transit_days": str(r.get("delivery_days") or "2-5"),
                     "is_marketplace_default": False,
+                    "is_verified_live": True,
+                    "quote_type": "live_carrier_api",
                     "source": "live_api",
-                    "notes": "Live commercial quote from EasyPost API",
+                    "notes": "Live carrier quote returned by EasyPost API.",
                 }
             )
         return quotes
@@ -287,8 +379,9 @@ def compare_shipping_options(
     dest_zip: str = "90210",
     marketplace_id: str = "reverb",
     declared_value: float = 500.0,
+    easypost_api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Compare independent third-party carrier rates vs marketplace default shipping."""
+    """Compare live EasyPost carrier quotes (when configured) or honest offline commercial estimates vs marketplace defaults."""
     m = _compute_dimensional_metrics(weight_lbs, length_in, width_in, height_in)
     zone = estimate_usps_zone(origin_zip, dest_zip)
     quotes: List[Dict[str, Any]] = []
@@ -308,7 +401,7 @@ def compare_shipping_options(
     ups_lbs = m["ups_fedex_billable_lbs"]
     usps_lbs = m["usps_billable_lbs"]
 
-    # 1. Independent: Pirate Ship USPS Ground Advantage (available <= 70 lbs & <= 130" L+G)
+    # 1. Independent estimate: Pirate Ship USPS Ground Advantage (available <= 70 lbs & <= 130" L+G)
     if not m["over_70_lbs"] and not m["oversize_130_girth"]:
         usps_base = 4.65 + (usps_lbs * (0.42 + 0.085 * zone))
         if m["usps_over_30in"]:
@@ -319,18 +412,20 @@ def compare_shipping_options(
             usps_base += 12.00
         quotes.append(
             {
-                "provider": "Pirate Ship (Independent)",
+                "provider": "Pirate Ship (Estimated)",
                 "carrier": "USPS",
                 "service": "USPS Ground Advantage Commercial",
                 "cost": round(usps_base, 2),
                 "transit_days": f"{min(6, 2 + zone // 2)}-{min(7, 3 + zone // 2)}",
                 "is_marketplace_default": False,
-                "source": "independent_rate_engine",
-                "notes": f"Commercial Plus pricing (Zone {zone}, USPS billable {usps_lbs} lb).",
+                "is_verified_live": False,
+                "quote_type": "offline_estimate",
+                "source": "offline_rate_estimate",
+                "notes": f"Offline Commercial Plus estimate (Zone {zone}, USPS billable {usps_lbs} lb). Verify exact rate on Pirate Ship.",
             }
         )
 
-    # 2. Independent: Pirate Ship UPS Ground Saver / UPS Ground Commercial
+    # 2. Independent estimate: Pirate Ship UPS Ground Commercial / Ground Saver
     ups_ground_cost = 9.25 + (ups_lbs * (0.46 + 0.072 * zone))
     if m["oversized_48in"]:
         ups_ground_cost += 18.50
@@ -338,14 +433,16 @@ def compare_shipping_options(
         ups_ground_cost += 52.00
     quotes.append(
         {
-            "provider": "Pirate Ship (Independent)",
+            "provider": "Pirate Ship (Estimated)",
             "carrier": "UPS",
             "service": "UPS Ground Commercial",
             "cost": round(ups_ground_cost, 2),
             "transit_days": f"{max(1, zone - 2)}-{max(2, zone - 1)}",
             "is_marketplace_default": False,
-            "source": "independent_rate_engine",
-            "notes": f"Deep Pirate Ship UPS discount (Zone {zone}, UPS DIM {ups_lbs} lb).",
+            "is_verified_live": False,
+            "quote_type": "offline_estimate",
+            "source": "offline_rate_estimate",
+            "notes": f"Offline UPS Commercial estimate (Zone {zone}, UPS DIM {ups_lbs} lb). Verify exact rate on Pirate Ship.",
         }
     )
 
@@ -353,18 +450,20 @@ def compare_shipping_options(
         ups_saver = max(7.40, ups_ground_cost * 0.87)
         quotes.append(
             {
-                "provider": "Pirate Ship (Independent)",
+                "provider": "Pirate Ship (Estimated)",
                 "carrier": "UPS",
                 "service": "UPS Ground Saver",
                 "cost": round(ups_saver, 2),
                 "transit_days": f"{max(2, zone - 1)}-{zone + 1}",
                 "is_marketplace_default": False,
-                "source": "independent_rate_engine",
-                "notes": "Lowest-cost economy UPS tier for pedals & compact gear.",
+                "is_verified_live": False,
+                "quote_type": "offline_estimate",
+                "source": "offline_rate_estimate",
+                "notes": "Offline economy UPS estimate for compact parcels.",
             }
         )
 
-    # 3. Independent: Shippo FedEx Home Delivery / Ground
+    # 3. Independent estimate: Shippo FedEx Home Delivery / Ground
     fedex_cost = 9.80 + (ups_lbs * (0.45 + 0.076 * zone))
     if m["oversized_48in"]:
         fedex_cost += 19.25
@@ -372,37 +471,43 @@ def compare_shipping_options(
         fedex_cost += 54.00
     quotes.append(
         {
-            "provider": "Shippo (Independent)",
+            "provider": "Shippo (Estimated)",
             "carrier": "FedEx",
             "service": "FedEx Home Delivery",
             "cost": round(fedex_cost, 2),
             "transit_days": f"{max(1, zone - 2)}-{max(3, zone - 1)}",
             "is_marketplace_default": False,
-            "source": "independent_rate_engine",
-            "notes": f"Shippo multi-carrier commercial FedEx rate (Zone {zone}, DIM {ups_lbs} lb).",
+            "is_verified_live": False,
+            "quote_type": "offline_estimate",
+            "source": "offline_rate_estimate",
+            "notes": f"Offline FedEx Commercial estimate (Zone {zone}, DIM {ups_lbs} lb).",
         }
     )
 
-    # 4. Independent: EasyPost Multi-Carrier (or live API if key set)
-    live_quotes = _optional_live_easypost_quotes(weight_lbs, length_in, width_in, height_in, origin_zip, dest_zip)
+    # 4. Live EasyPost Carrier Quotes (when API key is configured in Settings or env)
+    live_quotes = _optional_live_easypost_quotes(
+        weight_lbs, length_in, width_in, height_in, origin_zip, dest_zip, easypost_api_key=easypost_api_key
+    )
     if live_quotes:
         quotes.extend(live_quotes)
     else:
         easypost_ups = round(ups_ground_cost * 1.02 + 0.05, 2)
         quotes.append(
             {
-                "provider": "EasyPost (Independent)",
+                "provider": "EasyPost (Estimated)",
                 "carrier": "UPS",
                 "service": "UPS Ground (EasyPost Commercial)",
                 "cost": easypost_ups,
                 "transit_days": f"{max(1, zone - 2)}-{max(2, zone - 1)}",
                 "is_marketplace_default": False,
-                "source": "independent_rate_engine",
-                "notes": "Includes $0.05 EasyPost label fee; configure EASYPOST_API_KEY for live carrier queries.",
+                "is_verified_live": False,
+                "quote_type": "offline_estimate",
+                "source": "offline_rate_estimate",
+                "notes": "Offline estimate (+$0.05 EasyPost fee). Add an EasyPost API Key in Settings for live carrier quotes.",
             }
         )
 
-    # 5. Marketplace Default Shipping Option (for verification & comparison)
+    # 5. Marketplace Default Shipping Option (for comparison)
     mp_default = _estimate_marketplace_default_quote(
         marketplace_id=marketplace_id,
         weight_lbs=weight_lbs,
@@ -414,6 +519,8 @@ def compare_shipping_options(
         usps_commercial_baseline=quotes[0]["cost"] if quotes and quotes[0]["carrier"] == "USPS" else ups_ground_cost,
     )
     if mp_default is not None:
+        mp_default.setdefault("is_verified_live", False)
+        mp_default.setdefault("quote_type", "offline_estimate")
         quotes.append(mp_default)
 
     # 6. Retail Counter Baseline (never recommended, shown for transparency)
@@ -426,13 +533,16 @@ def compare_shipping_options(
             "cost": retail_cost,
             "transit_days": "3-6",
             "is_marketplace_default": False,
+            "is_verified_live": False,
+            "quote_type": "offline_estimate",
             "source": "retail_baseline",
-            "notes": "Un-discounted retail counter price (avoid).",
+            "notes": "Un-discounted retail counter estimate (avoid).",
         }
     )
 
     eligible_quotes = [q for q in quotes if q.get("eligible", True)]
-    eligible_quotes.sort(key=lambda q: q["cost"])
+    # Prefer live EasyPost quotes when present; otherwise sort by estimated cost
+    eligible_quotes.sort(key=lambda q: (not bool(live_quotes and q.get("is_verified_live")), q["cost"]))
     best = eligible_quotes[0]
     for q in quotes:
         q["is_recommended"] = q is best
@@ -444,8 +554,8 @@ def compare_shipping_options(
     if declared_value >= 300.0:
         ins_cost = round(max(1.85, (declared_value / 100.0) * 0.85), 2)
         warnings.append(
-            f"High-value gear (${declared_value:.0f}): optional 3rd-party instrument transit insurance via "
-            f"Shipsurance adds ~${ins_cost:.2f} (recommended over carrier declared value)."
+            f"High-value item (${declared_value:.0f}): optional 3rd-party transit insurance via "
+            f"Shipsurance adds ~${ins_cost:.2f} (often cheaper than carrier declared value)."
         )
 
     return {
@@ -453,6 +563,8 @@ def compare_shipping_options(
         "dest_zip": dest_zip,
         "zone": zone,
         "marketplace_id": marketplace_id,
+        "has_live_rates": bool(live_quotes),
+        "buy_label_url": "https://ship.pirateship.com/",
         "package_metrics": m,
         "recommended": best,
         "marketplace_default": mp_default,

@@ -160,7 +160,7 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "facebook",
-        "name": "Facebook Business Catalog",
+        "name": "Meta Business Commerce Catalog (Shops/Ads)",
         "domain": "business.facebook.com/commerce",
         "is_primary": False,
         "supports_shipping": True,
@@ -176,20 +176,20 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
         "default_payout_mode": "cash",
         "cart_feasibility": "unsupported_by_public_api",
         "cart_feasibility_note": (
-            "Meta Commerce Catalog API publishes to Facebook Business Manager / Shops only (not personal facebook.com/marketplace/you/selling)."
+            "Business-only Shops/Ads Catalog API — does NOT post to personal Facebook Marketplace. For personal selling, enable Facebook Marketplace (Personal)."
         ),
         "hidden_fees": [
-            "Publishes to your Meta Business / Commerce Manager Catalog (Meta provides no public API for personal Facebook Marketplace listings).",
+            "For registered Meta Business Manager Shops & Catalog Ads ONLY — does NOT list on personal facebook.com/marketplace/you/selling.",
             "Shipped orders via Meta Checkout charge 10% (minimum $0.80) on item + shipping + buyer sales tax.",
             "Shipped payouts are held up to 5 days after delivery confirmation.",
         ],
-        "extra_config": {"min_shipped_fee": 0.80, "local_fee_pct": 0.0},
+        "extra_config": {"min_shipped_fee": 0.80, "local_fee_pct": 0.0, "business_catalog_only": True},
     },
     {
         "id": "facebook_personal",
         "name": "Facebook Marketplace (Personal)",
         "domain": "facebook.com/marketplace/you/selling",
-        "is_primary": False,
+        "is_primary": True,
         "supports_shipping": True,
         "supports_local_pickup": True,
         "listing_fee_flat": 0.00,
@@ -203,12 +203,12 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
         "default_payout_mode": "local_cash",
         "cart_feasibility": "unsupported_by_public_api",
         "cart_feasibility_note": (
-            "Meta offers no public API for personal facebook.com/marketplace/you/selling listings — use ToneVault's 1-click Copy Listing button or CSV/JSON export."
+            "Meta offers no public API for personal facebook.com/marketplace/you/selling — use SellEverything's Chrome Extension Auto-Fill & 1-click Copy Listing helper."
         ),
         "hidden_fees": [
             "0% fee for local pickup sales (cash/Venmo/Zelle).",
             "If you enable shipping on a personal Marketplace listing, Facebook charges 10% (min $0.80) selling fee.",
-            "No public Meta API exists for personal Marketplace; use ToneVault's Copy Listing button or CSV/JSON export to post quickly.",
+            "Use the Chrome Extension Auto-Fill & Sync Links tool (no CSV bulk uploader exists on personal FB Marketplace).",
         ],
         "extra_config": {"min_shipped_fee": 0.80, "local_fee_pct": 0.0},
     },
@@ -230,7 +230,7 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
         "default_payout_mode": "cash",
         "cart_feasibility": "unsupported_by_public_api",
         "cart_feasibility_note": (
-            "Bonanza API supports inventory/order polling only; no real-time cart-add webhook exists."
+            "Bonanza API supports live booth import, addFixedPriceItem publish, reviseFixedPriceItem price/qty sync, and endFixedPriceItem delist."
         ),
         "hidden_fees": [
             "11% base Final Value Fee on item + shipping portion over $10, plus $0.25 transaction fee.",
@@ -1045,7 +1045,13 @@ def push_listing_to_marketplace(
     fencing_token: int,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Push inventory + attribute state to a marketplace adapter respecting fencing tokens."""
+    """Push inventory + attribute state to a marketplace adapter respecting fencing tokens.
+
+    Never fabricates shadow 'active' listings or synthetic SHA-1 external IDs for channels
+    where the item has not actually been published or imported.
+    """
+    from live_sync import _is_synthetic_local_id
+
     conn = get_connection(db_path)
     existing = conn.execute(
         "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
@@ -1054,79 +1060,88 @@ def push_listing_to_marketplace(
 
     now = time.time()
     qty_to_publish = max(0, int(available_qty))
-    status = "active" if qty_to_publish > 0 else "out_of_stock_held"
-    snapshot = _snapshot_for_item(item, marketplace_id, qty_to_publish, resolved_price)
 
-    if existing:
-        existing_dict = row_to_dict(existing)
-        if fencing_token < existing_dict["last_fencing_token"]:
-            log_sync_event(
-                "fencing_reject",
-                f"Rejected stale sync (token {fencing_token} < {existing_dict['last_fencing_token']}) on {marketplace_id}",
-                item_id=item["id"],
-                marketplace_id=marketplace_id,
-                fencing_token=fencing_token,
-                db_path=db_path,
-            )
-            return {"status": "rejected_stale_token", "listing": existing_dict}
+    if not existing:
+        return {
+            "status": "not_listed",
+            "listing": None,
+            "live_push": {"pushed": False, "reason": "not_listed_remotely"},
+        }
 
-        from live_sync import _is_synthetic_local_id
-
-        existing_ext = existing_dict.get("external_listing_id", "")
-        listing_url = (
-            existing_dict.get("listing_url") or build_marketplace_listing_url(marketplace_id, existing_ext)
-            if not _is_synthetic_local_id(existing_ext, marketplace_id=marketplace_id)
-            else ""
+    existing_dict = row_to_dict(existing)
+    if fencing_token < existing_dict["last_fencing_token"]:
+        log_sync_event(
+            "fencing_reject",
+            f"Rejected stale sync (token {fencing_token} < {existing_dict['last_fencing_token']}) on {marketplace_id}",
+            item_id=item["id"],
+            marketplace_id=marketplace_id,
+            fencing_token=fencing_token,
+            db_path=db_path,
         )
+        return {"status": "rejected_stale_token", "listing": existing_dict}
+
+    existing_ext = str(existing_dict.get("external_listing_id") or "").strip()
+    has_real_remote = bool(existing_ext) and not _is_synthetic_local_id(existing_ext, marketplace_id=marketplace_id)
+    prev_status = str(existing_dict.get("status") or "not_listed")
+    snapshot = _snapshot_for_item(item, marketplace_id, qty_to_publish if has_real_remote else 0, resolved_price)
+
+    if not has_real_remote:
+        # Preserve pricing rule row without inventing an active remote listing or fake external ID
+        keep_status = "channel_disabled" if prev_status == "channel_disabled" else "not_listed"
         conn.execute(
             """
             UPDATE item_marketplace_listings
-            SET status = ?, resolved_price = ?, synced_quantity = ?,
+            SET status = ?, external_listing_id = '', resolved_price = ?, synced_quantity = 0,
                 synced_attribute_revision = ?, last_fencing_token = ?,
-                listing_url = ?, remote_snapshot_json = ?, last_synced_at = ?
+                listing_url = '', remote_snapshot_json = ?, last_synced_at = ?
             WHERE id = ?
             """,
             (
-                status,
+                keep_status,
                 round(resolved_price, 2),
-                qty_to_publish,
                 item["attribute_revision"],
                 fencing_token,
-                listing_url,
                 json.dumps(snapshot),
                 now,
                 existing_dict["id"],
             ),
         )
+        updated = conn.execute(
+            "SELECT * FROM item_marketplace_listings WHERE id = ?",
+            (existing_dict["id"],),
+        ).fetchone()
+        return {
+            "status": keep_status,
+            "listing": row_to_dict(updated),
+            "live_push": {"pushed": False, "reason": "not_listed_remotely"},
+        }
+
+    # Genuine remote listing (active, draft, or out_of_stock_held)
+    if prev_status in ("draft", "sold", "ended", "deleted"):
+        status = prev_status
     else:
-        ext_seed = hashlib.sha1(f"{marketplace_id}:{item['sku']}".encode()).hexdigest()[:10].upper()
-        ext_id = f"{marketplace_id[:3].upper()}-{ext_seed}"
-        listing_id = f"lst-{marketplace_id}-{item['id']}"
-        listing_url = ""
-        conn.execute(
-            """
-            INSERT INTO item_marketplace_listings (
-                id, item_id, marketplace_id, external_listing_id, status,
-                pricing_mode, resolved_price, synced_quantity,
-                synced_attribute_revision, last_fencing_token,
-                listing_url, remote_snapshot_json, last_synced_at
-            ) VALUES (?, ?, ?, ?, ?, 'match_base', ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                listing_id,
-                item["id"],
-                marketplace_id,
-                ext_id,
-                status,
-                round(resolved_price, 2),
-                qty_to_publish,
-                item["attribute_revision"],
-                fencing_token,
-                listing_url,
-                json.dumps(snapshot),
-                now,
-            ),
-        )
+        status = "active" if qty_to_publish > 0 else "out_of_stock_held"
+    listing_url = existing_dict.get("listing_url") or build_marketplace_listing_url(marketplace_id, existing_ext)
+    conn.execute(
+        """
+        UPDATE item_marketplace_listings
+        SET status = ?, resolved_price = ?, synced_quantity = ?,
+            synced_attribute_revision = ?, last_fencing_token = ?,
+            listing_url = ?, remote_snapshot_json = ?, last_synced_at = ?
+        WHERE id = ?
+        """,
+        (
+            status,
+            round(resolved_price, 2),
+            qty_to_publish if status in ("active", "out_of_stock_held") else int(existing_dict.get("synced_quantity") or 0),
+            item["attribute_revision"],
+            fencing_token,
+            listing_url,
+            json.dumps(snapshot),
+            now,
+            existing_dict["id"],
+        ),
+    )
 
     updated = conn.execute(
         "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
@@ -1134,8 +1149,8 @@ def push_listing_to_marketplace(
     ).fetchone()
     updated_dict = row_to_dict(updated)
 
-    # Trigger live outbound PUT/POST inventory quantity sync when quantity changes on an authenticated channel
-    if existing and int(existing_dict.get("synced_quantity", -1)) != qty_to_publish:
+    # Trigger live outbound PUT/POST inventory quantity sync when quantity changes on an authenticated live listing
+    if status in ("active", "out_of_stock_held") and int(existing_dict.get("synced_quantity", -1)) != qty_to_publish:
         from live_sync import push_live_quantity_to_marketplace
 
         push_res = push_live_quantity_to_marketplace(
@@ -1159,7 +1174,7 @@ def sync_item_across_enabled_marketplaces(
     db_path: Optional[Path] = None,
     user_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Recompute prices & available inventory and propagate to all enabled marketplaces for the item's owner."""
+    """Recompute prices & available inventory and propagate to genuinely listed enabled marketplaces."""
     from pricing import resolve_all_marketplace_prices
 
     uid = get_active_user_id(user_id)
@@ -1170,7 +1185,14 @@ def sync_item_across_enabled_marketplaces(
     item = row_to_dict(item_row)
     available_qty = max(0, int(item["total_quantity"]) - int(item["reserved_quantity"]) - int(item["sold_quantity"]))
 
-    if fencing_token is None:
+    existing_rows = {
+        r["marketplace_id"]: row_to_dict(r)
+        for r in conn.execute("SELECT * FROM item_marketplace_listings WHERE item_id = ?", (item_id,)).fetchall()
+    }
+    enabled_mps = get_user_marketplaces(db_path=db_path, user_id=uid, enabled_only=True)
+    target_mps = [mp for mp in enabled_mps if mp["id"] in existing_rows]
+
+    if fencing_token is None and target_mps:
         cur = conn.execute(
             """
             INSERT INTO paxos_log (user_id, ballot, operation, item_id, payload_json, quorum_votes, status, created_at)
@@ -1179,11 +1201,13 @@ def sync_item_across_enabled_marketplaces(
             (uid, f"SYNC:{reason}", item_id, json.dumps({"reason": reason}), time.time()),
         )
         fencing_token = int(cur.lastrowid)
+    elif fencing_token is None:
+        fencing_token = 0
 
-    enabled_mps = get_user_marketplaces(db_path=db_path, user_id=uid, enabled_only=True)
     prices = resolve_all_marketplace_prices(item_id, db_path=db_path)
     results = []
-    for mp in enabled_mps:
+    synced_live_channels = []
+    for mp in target_mps:
         mp_id = mp["id"]
         price = prices.get(mp_id, item["base_price"])
         res = push_listing_to_marketplace(
@@ -1194,7 +1218,9 @@ def sync_item_across_enabled_marketplaces(
             fencing_token=fencing_token,
             db_path=db_path,
         )
-        results.append({"marketplace_id": mp_id, "marketplace_name": mp["name"], **res})
+        if res.get("status") == "synced":
+            synced_live_channels.append(mp_id)
+            results.append({"marketplace_id": mp_id, "marketplace_name": mp["name"], **res})
 
     # If a non-demo item is genuinely sold out (all units sold, not just cart-held),
     # queue a 'mark_sold' action (NEVER delete!) for the Chrome extension on Facebook Marketplace Personal.
@@ -1215,7 +1241,11 @@ def sync_item_across_enabled_marketplaces(
             """,
             (item_id,),
         ).fetchone()
-        if fbp_row and str(fbp_row["status"] or "") not in ("sold", "ended", "deleted", "local_draft"):
+        if (
+            fbp_row
+            and str(fbp_row["external_listing_id"] or "").strip()
+            and str(fbp_row["status"] or "") not in ("sold", "ended", "deleted", "local_draft", "not_listed")
+        ):
             from inventory_ops import queue_facebook_personal_action
 
             queue_facebook_personal_action(
@@ -1230,15 +1260,16 @@ def sync_item_across_enabled_marketplaces(
                 db_path=db_path,
             )
 
-    log_sync_event(
-        "cross_marketplace_sync",
-        f"Propagated qty={available_qty}, rev={item['attribute_revision']} to {len(results)} active marketplaces ({reason})",
-        item_id=item_id,
-        fencing_token=fencing_token,
-        details={"available_qty": available_qty, "reason": reason, "channels": [r["marketplace_id"] for r in results]},
-        db_path=db_path,
-        user_id=uid,
-    )
+    if synced_live_channels:
+        log_sync_event(
+            "cross_marketplace_sync",
+            f"Propagated qty={available_qty}, rev={item['attribute_revision']} to {len(synced_live_channels)} live listing(s) ({reason})",
+            item_id=item_id,
+            fencing_token=fencing_token,
+            details={"available_qty": available_qty, "reason": reason, "channels": synced_live_channels},
+            db_path=db_path,
+            user_id=uid,
+        )
     return results
 
 
@@ -1251,6 +1282,8 @@ def toggle_marketplace(
     user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Enable or disable a marketplace for the active user; enabling requires explicit fee disclosure acknowledgment."""
+    from live_sync import _is_synthetic_local_id
+
     uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
     mp = get_user_marketplace(marketplace_id, db_path=db_path, user_id=uid)
@@ -1275,15 +1308,25 @@ def toggle_marketplace(
         (uid, marketplace_id, 1 if enabled else 0, 1 if accepted_fee_disclosure else 0, new_payout),
     )
 
-    items = conn.execute("SELECT id FROM items WHERE user_id = ?", (uid,)).fetchall()
     if enabled:
-        for item_row in items:
-            sync_item_across_enabled_marketplaces(
-                item_row["id"],
-                reason=f"enabled_{marketplace_id}",
-                db_path=db_path,
-                user_id=uid,
-            )
+        # Only re-sync items that already have a real remote listing on this marketplace (never fabricate shadow rows)
+        real_rows = conn.execute(
+            """
+            SELECT l.item_id, l.external_listing_id
+            FROM item_marketplace_listings l
+            JOIN items i ON i.id = l.item_id
+            WHERE i.user_id = ? AND l.marketplace_id = ? AND COALESCE(l.external_listing_id, '') != ''
+            """,
+            (uid, marketplace_id),
+        ).fetchall()
+        for rrow in real_rows:
+            if not _is_synthetic_local_id(str(rrow["external_listing_id"] or ""), marketplace_id=marketplace_id):
+                sync_item_across_enabled_marketplaces(
+                    rrow["item_id"],
+                    reason=f"enabled_{marketplace_id}",
+                    db_path=db_path,
+                    user_id=uid,
+                )
     else:
         conn.execute(
             """
@@ -1412,18 +1455,35 @@ def simulate_external_marketplace_edit(
     db_path: Optional[Path] = None,
     user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Simulate an external edit made directly on a marketplace so the poller picks it up."""
+    """QA/Debug Mode only: simulate an external edit made on a marketplace so the poller picks it up."""
     uid = get_active_user_id(user_id)
     conn = get_connection(db_path)
-    owner_row = conn.execute("SELECT id FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
+    owner_row = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (item_id, uid)).fetchone()
     if not owner_row:
         raise ValueError(f"Item not found: {item_id}")
+    mp = get_user_marketplace(marketplace_id, db_path=db_path, user_id=uid)
+    if not mp or not mp["enabled"]:
+        raise ValueError(f"Marketplace {marketplace_id} is not enabled. Enable the marketplace first.")
     listing = conn.execute(
         "SELECT * FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = ?",
         (item_id, marketplace_id),
     ).fetchone()
     if not listing:
-        raise ValueError(f"Item {item_id} is not listed on {marketplace_id}. Enable the marketplace first.")
+        item_dict = row_to_dict(owner_row)
+        init_snap = _snapshot_for_item(item_dict, marketplace_id, 0, float(item_dict["base_price"]))
+        lid = f"lst-{marketplace_id}-{item_id}"
+        conn.execute(
+            """
+            INSERT INTO item_marketplace_listings (
+                id, item_id, marketplace_id, external_listing_id, status,
+                pricing_mode, resolved_price, synced_quantity,
+                synced_attribute_revision, last_fencing_token,
+                listing_url, remote_snapshot_json, last_synced_at
+            ) VALUES (?, ?, ?, '', 'not_listed', 'match_base', ?, 0, ?, 0, '', ?, ?)
+            """,
+            (lid, item_id, marketplace_id, float(item_dict["base_price"]), int(item_dict["attribute_revision"]), json.dumps(init_snap), time.time()),
+        )
+        listing = conn.execute("SELECT * FROM item_marketplace_listings WHERE id = ?", (lid,)).fetchone()
 
     snapshot = json.loads(listing["remote_snapshot_json"] or "{}")
     for key in ("title", "description", "condition", "finish_color", "brand", "model", "year"):
@@ -1438,7 +1498,7 @@ def simulate_external_marketplace_edit(
     )
     log_sync_event(
         "external_marketplace_change_queued",
-        f"External edit detected in remote snapshot on {marketplace_id}; awaiting poller sweep",
+        f"QA simulated external edit queued on {marketplace_id}; awaiting poller sweep",
         item_id=item_id,
         marketplace_id=marketplace_id,
         details={"updates": updates},

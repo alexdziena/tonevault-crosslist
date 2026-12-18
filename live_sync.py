@@ -252,7 +252,7 @@ def push_live_quantity_to_marketplace(
         )
         return {"pushed": False, "reason": "demo_item_blocked"}
 
-    if marketplace_id not in ("reverb", "ebay", "etsy", "depop"):
+    if marketplace_id not in ("reverb", "ebay", "etsy", "depop", "stockx", "bonanza"):
         return {"pushed": False, "reason": "no_public_write_api"}
 
     cred = _get_live_cred(marketplace_id, db_path=db_path)
@@ -447,6 +447,58 @@ def push_live_quantity_to_marketplace(
             )
             return {"pushed": True, "http_status": status, "quantity": qty}
 
+        if marketplace_id == "stockx":
+            if qty == 0:
+                status, _ = _http_request(
+                    f"https://api.stockx.com/v2/selling/listings/{urllib.parse.quote(str(external_listing_id))}",
+                    method="DELETE",
+                    headers={
+                        "x-api-key": cred["api_key"],
+                        "Authorization": f"Bearer {cred['access_token']}",
+                        "Accept": "application/json",
+                    },
+                )
+                log_sync_event(
+                    "outbound_put_ok",
+                    f"Live StockX Ask deleted/deactivated ({external_listing_id}, qty=0, HTTP {status})",
+                    item_id=item_id,
+                    marketplace_id="stockx",
+                    details={"quantity": 0, "http_status": status},
+                    db_path=db_path,
+                )
+                return {"pushed": True, "http_status": status, "quantity": 0}
+            return {"pushed": False, "reason": "stockx_single_unit_ask_only"}
+
+        if marketplace_id == "bonanza":
+            api_call = "endFixedPriceItem" if qty == 0 else "reviseFixedPriceItem"
+            req_payload: Dict[str, Any] = {
+                "requesterCredentials": {"bonanzleAuthToken": cred.get("access_token") or cred.get("shop_or_user_id") or ""},
+                "itemID": str(external_listing_id),
+            }
+            if qty > 0:
+                req_payload["item"] = {"quantity": qty}
+            form_body = urllib.parse.urlencode({f"{api_call}Request": json.dumps(req_payload)}).encode("utf-8")
+            status, _ = _http_request(
+                "https://api.bonanza.com/api_requests/secure_request",
+                method="POST",
+                headers={
+                    "X-BONANZLE-API-DEV-NAME": cred["api_key"],
+                    "X-BONANZLE-API-CERT-NAME": cred["api_secret"],
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+                body=form_body,
+            )
+            log_sync_event(
+                "outbound_put_ok",
+                f"Live Bonanza {api_call} on {external_listing_id}: qty={qty} (HTTP {status})",
+                item_id=item_id,
+                marketplace_id="bonanza",
+                details={"quantity": qty, "api_call": api_call, "http_status": status},
+                db_path=db_path,
+            )
+            return {"pushed": True, "http_status": status, "quantity": qty}
+
     except MarketplaceAuthError as exc:
         log_sync_event(
             "outbound_put_error",
@@ -503,7 +555,7 @@ def delist_live_marketplace_listing(
         )
         return {"delisted": False, "reason": "demo_item_blocked"}
 
-    if marketplace_id not in ("reverb", "ebay", "etsy", "depop", "facebook"):
+    if marketplace_id not in ("reverb", "ebay", "etsy", "depop", "facebook", "stockx", "bonanza"):
         return {"delisted": False, "reason": "no_public_write_api"}
 
     if _is_synthetic_local_id(external_listing_id, marketplace_id=marketplace_id):
@@ -725,6 +777,54 @@ def delist_live_marketplace_listing(
             )
             return {"delisted": True, "action": "deleted_catalog_item", "http_status": status, "external_listing_id": external_listing_id}
 
+        if marketplace_id == "stockx":
+            lid = urllib.parse.quote(str(external_listing_id))
+            status, _ = _http_request(
+                f"https://api.stockx.com/v2/selling/listings/{lid}",
+                method="DELETE",
+                headers={
+                    "x-api-key": cred["api_key"],
+                    "Authorization": f"Bearer {cred['access_token']}",
+                    "Accept": "application/json",
+                },
+            )
+            log_sync_event(
+                "remote_delist_ok",
+                f"StockX listing {external_listing_id} ({sku}) deleted (HTTP {status})",
+                item_id=item_id,
+                marketplace_id="stockx",
+                details={"external_listing_id": external_listing_id, "action": "deleted_ask", "http_status": status},
+                db_path=db_path,
+            )
+            return {"delisted": True, "action": "deleted_ask", "http_status": status, "external_listing_id": external_listing_id}
+
+        if marketplace_id == "bonanza":
+            req_payload = {
+                "requesterCredentials": {"bonanzleAuthToken": cred.get("access_token") or cred.get("shop_or_user_id") or ""},
+                "itemID": str(external_listing_id),
+            }
+            form_body = urllib.parse.urlencode({"endFixedPriceItemRequest": json.dumps(req_payload)}).encode("utf-8")
+            status, _ = _http_request(
+                "https://api.bonanza.com/api_requests/secure_request",
+                method="POST",
+                headers={
+                    "X-BONANZLE-API-DEV-NAME": cred["api_key"],
+                    "X-BONANZLE-API-CERT-NAME": cred["api_secret"],
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+                body=form_body,
+            )
+            log_sync_event(
+                "remote_delist_ok",
+                f"Bonanza item {external_listing_id} ({sku}) ended (HTTP {status})",
+                item_id=item_id,
+                marketplace_id="bonanza",
+                details={"external_listing_id": external_listing_id, "action": "ended", "http_status": status},
+                db_path=db_path,
+            )
+            return {"delisted": True, "action": "ended", "http_status": status, "external_listing_id": external_listing_id}
+
     except MarketplaceAuthError as exc:
         if _is_already_ended_error(exc):
             log_sync_event(
@@ -940,6 +1040,63 @@ def push_live_price_to_marketplace(
                     "Accept": "application/json",
                 },
                 body=json.dumps(body).encode("utf-8"),
+            )
+            return {"pushed": True, "http_status": status, "new_price": round(new_price, 2)}
+
+        if marketplace_id == "etsy":
+            shop_id = str(cred.get("shop_or_user_id") or "").strip()
+            if not shop_id:
+                return {"pushed": False, "reason": "etsy_missing_shop_id"}
+            from marketplace_auth import _etsy_x_api_key
+
+            x_api_key = _etsy_x_api_key(cred["api_key"], cred.get("api_secret", ""))
+            payload = {"price": round(float(new_price), 2)}
+            status, _ = _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings/{urllib.parse.quote(str(external_listing_id))}",
+                method="PATCH",
+                headers={
+                    "x-api-key": x_api_key,
+                    "Authorization": f"Bearer {cred['access_token']}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                body=json.dumps(payload).encode("utf-8"),
+            )
+            return {"pushed": True, "http_status": status, "new_price": round(new_price, 2)}
+
+        if marketplace_id == "stockx":
+            lid = urllib.parse.quote(str(external_listing_id))
+            payload = {"amount": str(int(round(float(new_price)))), "currencyCode": "USD"}
+            status, _ = _http_request(
+                f"https://api.stockx.com/v2/selling/listings/{lid}",
+                method="PATCH",
+                headers={
+                    "x-api-key": cred["api_key"],
+                    "Authorization": f"Bearer {cred['access_token']}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                body=json.dumps(payload).encode("utf-8"),
+            )
+            return {"pushed": True, "http_status": status, "new_price": round(new_price, 2)}
+
+        if marketplace_id == "bonanza":
+            req_payload = {
+                "requesterCredentials": {"bonanzleAuthToken": cred.get("access_token") or cred.get("shop_or_user_id") or ""},
+                "itemID": str(external_listing_id),
+                "item": {"price": round(float(new_price), 2)},
+            }
+            form_body = urllib.parse.urlencode({"reviseFixedPriceItemRequest": json.dumps(req_payload)}).encode("utf-8")
+            status, _ = _http_request(
+                "https://api.bonanza.com/api_requests/secure_request",
+                method="POST",
+                headers={
+                    "X-BONANZLE-API-DEV-NAME": cred["api_key"],
+                    "X-BONANZLE-API-CERT-NAME": cred["api_secret"],
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+                body=form_body,
             )
             return {"pushed": True, "http_status": status, "new_price": round(new_price, 2)}
 
@@ -1220,11 +1377,13 @@ def _process_external_order_event(
     proc_id = f"extord-{uuid.uuid4().hex[:10]}"
     if order_state == "awaiting_payment":
         try:
+            # Unpaid eBay/Reverb orders remain open up to 4 days (96h) — never release after 60 minutes
             hold = reserve_cart_item(
                 item_id=item["id"],
                 marketplace_id=marketplace_id,
                 buyer_session=f"{marketplace_id}-order-{external_order_id}",
                 quantity=1,
+                grace_seconds=96 * 3600,
                 db_path=db_path,
             )
             res_id = hold["reservation"]["id"]

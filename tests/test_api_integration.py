@@ -22,17 +22,70 @@ def _enable_channel(api_client: requests.Session, base_url: str, mp_id: str) -> 
     return resp.json()
 
 
+def _set_qa_mode(api_client: requests.Session, base_url: str, enabled: bool) -> dict:
+    resp = api_client.put(f"{base_url}/api/settings", json={"qa_debug_mode": enabled})
+    assert resp.status_code == 200
+    return resp.json()
+
+
+def _attach_remote_listing(
+    conn,
+    item_id: str,
+    marketplace_id: str,
+    external_listing_id: str,
+    status: str = "active",
+    listing_url: str = "",
+) -> None:
+    import time as _t
+
+    row = conn.execute("SELECT base_price, attribute_revision FROM items WHERE id = ?", (item_id,)).fetchone()
+    base_price = float(row["base_price"]) if row else 100.0
+    attr_rev = int(row["attribute_revision"]) if row else 1
+    now = _t.time()
+    conn.execute(
+        """
+        INSERT INTO item_marketplace_listings (
+            id, item_id, marketplace_id, external_listing_id, listing_url, status,
+            pricing_mode, resolved_price, synced_quantity, synced_attribute_revision,
+            last_fencing_token, remote_snapshot_json, last_synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'match_base', ?, 1, ?, 0, '{}', ?)
+        ON CONFLICT(item_id, marketplace_id) DO UPDATE SET
+            external_listing_id = excluded.external_listing_id,
+            listing_url = excluded.listing_url,
+            status = excluded.status,
+            last_synced_at = excluded.last_synced_at
+        """,
+        (
+            f"lst-{item_id[:8]}-{marketplace_id[:6]}-{int(now * 1000) % 100000}",
+            item_id,
+            marketplace_id,
+            external_listing_id,
+            listing_url,
+            status,
+            base_price,
+            attr_rev,
+            now,
+        ),
+    )
+    conn.commit()
+
+
 def test_state_and_fee_disclosure_gate(api_client: requests.Session, live_server_url: str) -> None:
     state_resp = api_client.get(f"{live_server_url}/api/state")
     assert state_resp.status_code == 200
     data = state_resp.json()
     assert len(data["marketplaces"]) == 20
+    assert data["settings"]["qa_debug_mode"] is False
+    assert "export_channels" in data
     mp_ids = {m["id"] for m in data["marketplaces"]}
     for expected_mp in ("depop", "facebook_personal", "goat", "whatnot", "stockx", "grailed", "thredup", "vinted", "vestiaire", "facebook_groups", "reddit_bst"):
         assert expected_mp in mp_ids
+    # Facebook Marketplace (Personal) has no bulk uploader -> export disabled (400), while Whatnot/Poshmark/Sweetwater/Generic work
     fbp_csv = api_client.get(f"{live_server_url}/api/export/facebook_personal.csv")
-    assert fbp_csv.status_code == 200
-    assert "boxed_dimensions" in fbp_csv.text
+    assert fbp_csv.status_code == 400
+    gen_csv = api_client.get(f"{live_server_url}/api/export/generic.csv")
+    assert gen_csv.status_code == 200
+    assert "boxed_dimensions" in gen_csv.text
     assert len(data["items"]) == 4
     assert all(it["is_demo"] is True and "[TEST/DEMO]" in it["title"] for it in data["items"])
 
@@ -77,7 +130,7 @@ def test_crud_pricing_rules_and_bidirectional_poller_api(api_client: requests.Se
     assert patched.status_code == 200
     assert patched.json()["item"]["finish_color"] == "Script Orange"
 
-    # Put per-marketplace pricing rule (eBay = 110% of Reverb) + reject circular rule
+    # Put per-marketplace pricing rule (eBay = 110% of Reverb) + reject circular rule + global channel rule
     put_ok = api_client.put(
         f"{live_server_url}/api/items/{item_id}/pricing/ebay",
         json={"pricing_mode": "percent_of_marketplace", "ref_marketplace_id": "reverb", "percent_of_ref": 110.0},
@@ -91,7 +144,22 @@ def test_crud_pricing_rules_and_bidirectional_poller_api(api_client: requests.Se
     )
     assert put_cycle.status_code == 400
 
-    # Simulate external edit on eBay -> poller propagates to Reverb
+    glob = api_client.post(
+        f"{live_server_url}/api/pricing/global-channel",
+        json={"marketplace_id": "ebay", "pricing_mode": "percent_of_base", "percent_of_ref": 108.0, "push_live": False},
+    )
+    assert glob.status_code == 200
+    assert glob.json()["updated_items"] >= 1
+
+    # Simulate external edit is gated (403) when QA/Debug Mode is OFF
+    sim_blocked = api_client.post(
+        f"{live_server_url}/api/items/{item_id}/simulate-external-edit",
+        json={"marketplace_id": "ebay", "poll_immediately": True, "updates": {"condition": "Excellent"}},
+    )
+    assert sim_blocked.status_code == 403
+
+    # Enable QA/Debug Mode -> simulate external edit succeeds & poller propagates
+    _set_qa_mode(api_client, live_server_url, True)
     sim = api_client.post(
         f"{live_server_url}/api/items/{item_id}/simulate-external-edit",
         json={"marketplace_id": "ebay", "poll_immediately": True, "updates": {"condition": "Excellent"}},
@@ -125,7 +193,15 @@ def test_http_concurrent_cart_hold_and_60_minute_expiry_api(api_client: requests
     state = api_client.get(f"{live_server_url}/api/state").json()
     active_hold = next(r for r in state["paxos"]["reservations"] if r["status"] == "active")
 
-    # Fast-forward 60m expiry -> restores +1
+    # Fast-forward 60m expiry is gated (403) when QA/Debug Mode is OFF
+    ff_blocked = api_client.post(
+        f"{live_server_url}/api/inventory/cart-hold/{active_hold['id']}/fast-forward",
+        json={"seconds": 3600},
+    )
+    assert ff_blocked.status_code == 403
+
+    # Enable QA/Debug Mode -> fast-forward 60m expiry restores +1
+    _set_qa_mode(api_client, live_server_url, True)
     ff = api_client.post(
         f"{live_server_url}/api/inventory/cart-hold/{active_hold['id']}/fast-forward",
         json={"seconds": 3600},
@@ -227,8 +303,18 @@ def test_auth_oauth_import_bulk_ops_and_delete_api(api_client: requests.Session,
     assert del_ok.json()["deleted_count"] == 2
 
 
-def test_shipping_offers_and_order_materials_endpoints(api_client: requests.Session, live_server_url: str) -> None:
+def test_shipping_offers_and_order_materials_endpoints(
+    api_client: requests.Session, live_server_url: str, isolated_env
+) -> None:
+    import time as _t
+    from db import get_connection
+
+    db_path, _ = isolated_env
     _enable_channel(api_client, live_server_url, "reverb")
+    conn = get_connection(db_path)
+    _attach_remote_listing(conn, "item-prophet-rev2", "reverb", "88990011", status="active")
+    conn.execute("UPDATE items SET created_at = ? WHERE id = 'item-prophet-rev2'", (_t.time() - 16 * 86400,))
+    conn.commit()
 
     # Shipping compare
     ship = api_client.post(
@@ -246,15 +332,27 @@ def test_shipping_offers_and_order_materials_endpoints(api_client: requests.Sess
     )
     assert ship.status_code == 200
     assert ship.json()["recommended"]["cost"] < ship.json()["marketplace_default"]["cost"]
+    assert ship.json()["recommended"]["is_verified_live"] is False
 
-    # Engagement + Offers dispatch
+    # Engagement override is gated (403) when QA/Debug Mode is OFF
+    eng_blocked = api_client.post(
+        f"{live_server_url}/api/offers/engagement",
+        json={
+            "item_id": "item-prophet-rev2",
+            "marketplace_id": "reverb",
+            "watchers_count": 7,
+            "hours_since_price_change_override": 48,
+        },
+    )
+    assert eng_blocked.status_code == 403
+
+    _set_qa_mode(api_client, live_server_url, True)
     eng = api_client.post(
         f"{live_server_url}/api/offers/engagement",
         json={
             "item_id": "item-prophet-rev2",
             "marketplace_id": "reverb",
             "watchers_count": 7,
-            "days_listed_override": 14,
             "hours_since_price_change_override": 48,
         },
     )
@@ -273,7 +371,7 @@ def test_shipping_offers_and_order_materials_endpoints(api_client: requests.Sess
     assert off.status_code == 200
     assert off.json()["discount_pct"] == 5.0
 
-    # Complete sale -> verify PDF, HTML, and .EML downloads
+    # Complete sale -> verify PDF, HTML, and .EML downloads (and no private seller fee leak or fake carrier tracking)
     ord_resp = api_client.post(
         f"{live_server_url}/api/orders",
         json={
@@ -288,6 +386,7 @@ def test_shipping_offers_and_order_materials_endpoints(api_client: requests.Sess
         },
     )
     assert ord_resp.status_code == 201
+    assert ord_resp.json()["order"]["tracking_number"].startswith("REF-LOCAL-")
     order_id = ord_resp.json()["order"]["id"]
 
     for kind in ("label", "insert", "receipt"):
@@ -299,10 +398,12 @@ def test_shipping_offers_and_order_materials_endpoints(api_client: requests.Sess
     eml = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/email.eml")
     assert eml.status_code == 200
     assert b"casey@example.com" in eml.content
+    assert b"Seller Net Payout" not in eml.content
 
     email_html = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/email.html")
     assert email_html.status_code == 200
     assert "Casey Studio" in email_html.text
+    assert "Seller Net Payout" not in email_html.text
 
     # Mark order shipped & add real carrier tracking via API
     bad_ship = api_client.post(f"{live_server_url}/api/orders/{order_id}/ship", json={"carrier": "UPS", "tracking_number": ""})
@@ -351,7 +452,7 @@ def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
     assert hz.status_code == 200
     assert hz.json() == {"status": "ok"}
 
-    # 1b. Sweetwater GX CSV + multi-channel CSV/JSON export endpoints return valid attachments
+    # 1b. Supported bulk uploader CSV exports & Generic Backup CSV/JSON succeed; uploader-less channels return 400
     csv_resp = api_client.get(f"{live_server_url}/api/export/sweetwater-gx.csv?item_ids=item-fender-strat-62")
     assert csv_resp.status_code == 200
     assert "text/csv" in csv_resp.headers["Content-Type"]
@@ -361,19 +462,22 @@ def test_deployment_healthz_proxy_oauth_and_cf_access_gate(
     assert ",guitars,electric-guitars," in csv_resp.text
     assert "GTR-FEND-1998-SB" in csv_resp.text
 
-    for mp_id in ("mercari", "offerup", "poshmark", "depop"):
-        r_csv = api_client.get(f"{live_server_url}/api/export/{mp_id}.csv?item_ids=item-fender-strat-62")
+    for supported_csv in ("poshmark", "whatnot", "generic"):
+        r_csv = api_client.get(f"{live_server_url}/api/export/{supported_csv}.csv?item_ids=item-fender-strat-62")
         assert r_csv.status_code == 200
         assert "text/csv" in r_csv.headers["Content-Type"]
         assert "GTR-FEND-1998-SB" in r_csv.text
 
-        r_json = api_client.get(f"{live_server_url}/api/export/{mp_id}.json?item_ids=item-fender-strat-62")
-        assert r_json.status_code == 200
-        assert "application/json" in r_json.headers["Content-Type"]
-        payload = r_json.json()
-        assert payload["marketplace_id"] == mp_id
-        assert payload["exported_count"] == 1
-        assert payload["listings"][0]["sku"] == "GTR-FEND-1998-SB"
+    r_gen_json = api_client.get(f"{live_server_url}/api/export/generic.json?item_ids=item-fender-strat-62")
+    assert r_gen_json.status_code == 200
+    assert "application/json" in r_gen_json.headers["Content-Type"]
+    assert r_gen_json.json()["marketplace_id"] == "generic"
+    assert r_gen_json.json()["exported_count"] == 1
+    assert r_gen_json.json()["listings"][0]["sku"] == "GTR-FEND-1998-SB"
+
+    for disabled_mp in ("mercari", "offerup", "depop"):
+        assert api_client.get(f"{live_server_url}/api/export/{disabled_mp}.csv?item_ids=item-fender-strat-62").status_code == 400
+        assert api_client.get(f"{live_server_url}/api/export/{disabled_mp}.json?item_ids=item-fender-strat-62").status_code == 400
 
     # 2. OAuth callback respects X-Forwarded-Proto: https behind Cloudflare Tunnel
     r_fwd = api_client.post(
@@ -569,11 +673,13 @@ def test_fuzzy_category_publish_sync_and_export_headers_api(api_client: requests
         assert ls["synced_count"] == 1
         assert ls["synced"][0]["matched_category"]["category_name"] == "Musical Instruments > Pro Audio Equipment"
 
-    # CSV export includes X-Matched-Categories header with fuzzy-matched Mercari category
-    exp = api_client.get(f"{live_server_url}/api/export/mercari.csv?item_ids={item_id}")
+    # Disabled Mercari export returns 400; supported Sweetwater GX CSV includes X-Matched-Categories header
+    exp_disabled = api_client.get(f"{live_server_url}/api/export/mercari.csv?item_ids={item_id}")
+    assert exp_disabled.status_code == 400
+    exp = api_client.get(f"{live_server_url}/api/export/sweetwater-gx.csv?item_ids={item_id}")
     assert exp.status_code == 200
-    assert "Guitar effects pedals" in exp.headers.get("X-Matched-Categories", "")
-    assert "Guitar effects pedals" in exp.text
+    assert exp.headers.get("X-Matched-Categories")
+    assert "pedals" in exp.text.lower()
 
 
 def test_etsy_draft_activation_single_and_bulk_api(api_client: requests.Session, live_server_url: str, isolated_env) -> None:
@@ -601,15 +707,8 @@ def test_etsy_draft_activation_single_and_bulk_api(api_client: requests.Session,
         f"{live_server_url}/api/items",
         json={"sku": "ET-DR-2", "title": "Yamaha CS2X 1999", "brand": "Yamaha", "model": "CS2X", "category": "Synths & Keyboards", "condition": "Very Good", "year": "1999", "base_price": 410.0, "total_quantity": 1},
     ).json()["item"]
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '46370001', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/46370001' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (c1["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '46370002', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/46370002' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (c2["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, c1["id"], "etsy", "46370001", status="draft", listing_url="https://www.etsy.com/your/shops/me/tools/listings/46370001")
+    _attach_remote_listing(conn, c2["id"], "etsy", "46370002", status="draft", listing_url="https://www.etsy.com/your/shops/me/tools/listings/46370002")
 
     def fake_etsy(req, timeout=15.0, **kwargs):
         lid = req.full_url.rsplit("/", 1)[-1]
@@ -772,15 +871,8 @@ def test_ebay_draft_activation_single_and_bulk_api(
         json={"sku": "REV-EB-ACT2", "title": "Yamaha CS2X Synth", "category": "Synths & Keyboards", "base_price": 235.0, "total_quantity": 1},
     ).json()["item"]
 
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-EB-ACT1', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (c1["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-EB-ACT2', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (c2["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, c1["id"], "ebay", "REV-EB-ACT1", status="draft", listing_url="https://www.ebay.com/sh/lst/active")
+    _attach_remote_listing(conn, c2["id"], "ebay", "REV-EB-ACT2", status="draft", listing_url="https://www.ebay.com/sh/lst/active")
 
     seq = {"n": 0}
 
@@ -1017,19 +1109,9 @@ def test_api_inventory_delete_remote_delist_and_manual_reminders(
         },
     ).json()["item"]
 
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '81001122', status = 'active', listing_url = 'https://reverb.com/item/81001122' WHERE item_id = ? AND marketplace_id = 'reverb'",
-        (created["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '5566778899', status = 'active', listing_url = 'https://www.etsy.com/listing/5566778899' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (created["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '334455667788', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/334455667788/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
-        (created["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, created["id"], "reverb", "81001122", status="active", listing_url="https://reverb.com/item/81001122")
+    _attach_remote_listing(conn, created["id"], "etsy", "5566778899", status="active", listing_url="https://www.etsy.com/listing/5566778899")
+    _attach_remote_listing(conn, created["id"], "facebook_personal", "334455667788", status="active", listing_url="https://www.facebook.com/marketplace/item/334455667788/")
 
     def fake_http(req, timeout=15.0, **kwargs):
         if req.get_method() == "PUT" and req.full_url.endswith("/api/my/listings/81001122/state/end"):
@@ -1158,15 +1240,8 @@ def test_fb_pending_actions_api_and_extension_v12_zip(
     ).json()["item"]
 
     conn = get_connection(db_path)
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '5111222333444', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/5111222333444/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
-        (i_sold["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '6111222333444', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/6111222333444/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
-        (i_del["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, i_sold["id"], "facebook_personal", "5111222333444", status="active", listing_url="https://www.facebook.com/marketplace/item/5111222333444/")
+    _attach_remote_listing(conn, i_del["id"], "facebook_personal", "6111222333444", status="active", listing_url="https://www.facebook.com/marketplace/item/6111222333444/")
 
     # 3. Sell out i_sold on Reverb -> queues 'mark_sold'; delete i_del -> queues 'delete'
     r_ord = api_client.post(
@@ -1308,13 +1383,28 @@ def test_supabase_multi_user_auth_invite_only_idor_and_api_tokens_api(live_serve
     assert r_fstate.json()["orders"] == []
     assert r_fstate.json()["current_user"]["role"] == "user"
 
-    # Non-admin blocked from admin endpoints (403)
+    # Non-admin blocked from admin endpoints and QA/Debug mode toggle (403)
     assert api_client.get(f"{live_server_url}/api/admin/invites", headers=h_friend).status_code == 403
     assert api_client.post(
         f"{live_server_url}/api/admin/invites",
         headers=h_friend,
         json={"email": "hacker@bad.test"},
     ).status_code == 403
+    assert api_client.put(
+        f"{live_server_url}/api/settings",
+        headers=h_friend,
+        json={"qa_debug_mode": True},
+    ).status_code == 403
+    assert api_client.put(
+        f"{live_server_url}/api/settings",
+        headers=h_admin,
+        json={"qa_debug_mode": True},
+    ).status_code == 200
+    assert api_client.put(
+        f"{live_server_url}/api/settings",
+        headers=h_admin,
+        json={"qa_debug_mode": False},
+    ).status_code == 200
 
     # Strict IDOR prevention: Friend cannot PATCH/DELETE/download Admin's item, folder, photos, or order PDF
     assert api_client.patch(
@@ -1418,19 +1508,21 @@ def test_new_marketplaces_exports_and_community_bst_api_workflow(
     api_client: requests.Session, live_server_url: str
 ) -> None:
     """End-to-end REST API test for 7 new marketplaces + Community BST discovery, custom groups, message ingest, Accept Offer (Paxos hold), and order conversion."""
-    # 1. CSV/JSON export works for all 7 new marketplaces
-    for mp_id in ("goat", "whatnot", "stockx", "grailed", "thredup", "vinted", "vestiaire", "facebook_groups", "reddit_bst"):
-        r_csv = api_client.get(f"{live_server_url}/api/export/{mp_id}.csv")
-        assert r_csv.status_code == 200
-        r_json = api_client.get(f"{live_server_url}/api/export/{mp_id}.json")
-        assert r_json.status_code == 200
-        assert r_json.json()["marketplace_id"] == mp_id
+    # 1. Whatnot CSV uploader succeeds; Whatnot JSON and uploader-less new channels return 400
+    r_wn_csv = api_client.get(f"{live_server_url}/api/export/whatnot.csv")
+    assert r_wn_csv.status_code == 200
+    assert "Shipping Profile" in r_wn_csv.text
+    assert api_client.get(f"{live_server_url}/api/export/whatnot.json").status_code == 400
+    for mp_id in ("goat", "stockx", "grailed", "thredup", "vinted", "vestiaire", "facebook_groups", "reddit_bst"):
+        assert api_client.get(f"{live_server_url}/api/export/{mp_id}.csv").status_code == 400
+        assert api_client.get(f"{live_server_url}/api/export/{mp_id}.json").status_code == 400
 
-    # 2. Trigger synchronous & async discovery for a category
+    # 2. Trigger synchronous discovery for a category -> finds Reddit BST groups & returns honest FB search links (never stores fake search URLs as real groups)
     r_disc = api_client.post(f"{live_server_url}/api/community/discover", json={"category": "Effects Pedals", "sync": True})
     assert r_disc.status_code == 200
     assert r_disc.json()["reddit_found"] >= 1
-    assert r_disc.json()["facebook_found"] >= 1
+    assert r_disc.json()["facebook_new"] == 0
+    assert len(r_disc.json()["fb_search_links"]) >= 1
 
     # 3. Add custom category-level Reddit group & custom item-level Facebook BST group
     r_cg1 = api_client.post(

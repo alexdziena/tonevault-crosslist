@@ -162,38 +162,78 @@ _BST_SUBREDDIT_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-# Simple US ZIP first-digit -> state fallback for Reddit [US-XX] tags
-_ZIP_PREFIX_STATE = {
-    "0": "MA",
-    "1": "NY",
-    "2": "VA",
-    "3": "TN",
-    "4": "OH",
-    "5": "MN",
-    "6": "IL",
-    "7": "TX",
-    "8": "CO",
-    "9": "CA",
-}
+# Complete 3-digit USPS ZIP prefix -> 2-letter US State / Territory ranges
+_ZIP3_STATE_RANGES: List[Tuple[int, int, str]] = [
+    (6, 9, "PR"),
+    (10, 27, "MA"),
+    (28, 29, "RI"),
+    (30, 38, "NH"),
+    (39, 49, "ME"),
+    (50, 59, "VT"),
+    (60, 69, "CT"),
+    (70, 89, "NJ"),
+    (100, 149, "NY"),
+    (150, 196, "PA"),
+    (197, 199, "DE"),
+    (200, 200, "DC"),
+    (201, 201, "VA"),
+    (202, 205, "DC"),
+    (206, 219, "MD"),
+    (220, 246, "VA"),
+    (247, 268, "WV"),
+    (270, 289, "NC"),
+    (290, 299, "SC"),
+    (300, 319, "GA"),
+    (320, 349, "FL"),
+    (350, 369, "AL"),
+    (370, 385, "TN"),
+    (386, 397, "MS"),
+    (398, 399, "GA"),
+    (400, 427, "KY"),
+    (430, 459, "OH"),
+    (460, 479, "IN"),
+    (480, 499, "MI"),
+    (500, 528, "IA"),
+    (530, 549, "WI"),
+    (550, 567, "MN"),
+    (570, 577, "SD"),
+    (580, 588, "ND"),
+    (590, 599, "MT"),
+    (600, 629, "IL"),
+    (630, 658, "MO"),
+    (660, 679, "KS"),
+    (680, 693, "NE"),
+    (700, 714, "LA"),
+    (716, 729, "AR"),
+    (730, 731, "OK"),
+    (733, 733, "TX"),
+    (734, 749, "OK"),
+    (750, 799, "TX"),
+    (800, 816, "CO"),
+    (820, 831, "WY"),
+    (832, 838, "ID"),
+    (840, 847, "UT"),
+    (850, 865, "AZ"),
+    (870, 884, "NM"),
+    (885, 885, "TX"),
+    (889, 898, "NV"),
+    (900, 961, "CA"),
+    (967, 968, "HI"),
+    (970, 979, "OR"),
+    (980, 994, "WA"),
+    (995, 999, "AK"),
+]
 
 
 def _zip_to_us_state(zip_code: str) -> str:
     digits = "".join(ch for ch in str(zip_code or "") if ch.isdigit())
-    if not digits:
+    if len(digits) < 3:
         return "US"
-    if digits.startswith(("10", "11", "12", "13", "14")):
-        return "NY"
-    if digits.startswith(("37", "38")):
-        return "TN"
-    if digits.startswith(("90", "91", "92", "93", "94", "95", "96")):
-        return "CA"
-    if digits.startswith(("75", "76", "77", "78", "79")):
-        return "TX"
-    if digits.startswith(("60", "61", "62")):
-        return "IL"
-    if digits.startswith(("32", "33", "34")):
-        return "FL"
-    return _ZIP_PREFIX_STATE.get(digits[0], "US")
+    z3 = int(digits[:3])
+    for lo, hi, st in _ZIP3_STATE_RANGES:
+        if lo <= z3 <= hi:
+            return st
+    return "US"
 
 
 def normalize_reddit_handle(raw: str) -> str:
@@ -283,11 +323,11 @@ def _search_reddit_subreddits_live(category: str, timeout: float = 5.0) -> List[
 
 
 def _curated_matches_for_category(category: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Return curated Reddit BST subreddits & Facebook BST groups matching a category string."""
+    """Return curated Reddit BST subreddits & honest Facebook BST Group search suggestions for a category."""
     cat_low = str(category or "").strip().lower()
     cat_tokens = set(re.findall(r"[a-z0-9]+", cat_low))
     reddit_out: Dict[str, Dict[str, Any]] = {}
-    fb_out: Dict[str, Dict[str, Any]] = {}
+    fb_search_out: Dict[str, Dict[str, Any]] = {}
 
     for entry in _CURATED_BST_COMMUNITIES:
         matched = False
@@ -314,32 +354,29 @@ def _curated_matches_for_category(category: str) -> Tuple[List[Dict[str, Any]], 
                 + urllib.parse.urlencode({"q": fb["query"]})
             )
             k = fb["name"].lower()
-            if k not in fb_out:
-                fb_out[k] = {
+            if k not in fb_search_out:
+                fb_search_out[k] = {
+                    "category": str(category or "").strip(),
                     "name": fb["name"],
-                    "handle_or_url": url,
+                    "search_url": url,
                     "description": fb["description"],
-                    "member_count": 0,
                     "posting_rules": fb["rules"],
-                    "source": "curated",
                 }
 
-    # Always ensure at least one targeted Facebook BST Group discovery link for any custom/niche category
     clean_label = str(category or "General").strip() or "General"
-    if not fb_out:
+    if not fb_search_out:
         search_url = (
             "https://www.facebook.com/groups/search/groups/?"
             + urllib.parse.urlencode({"q": f"{clean_label} buy sell trade"})
         )
-        fb_out[f"{clean_label.lower()}-bst"] = {
-            "name": f"{clean_label} Buy / Sell / Trade (Facebook Search)",
-            "handle_or_url": search_url,
-            "description": f"Discover and join active Facebook Buy/Sell/Trade groups for {clean_label}, then add your exact group URL as a Custom Group.",
-            "member_count": 0,
+        fb_search_out[f"{clean_label.lower()}-bst"] = {
+            "category": clean_label,
+            "name": f"Search Facebook for '{clean_label} Buy / Sell / Trade' groups",
+            "search_url": search_url,
+            "description": f"Facebook provides no public group discovery API. Open this search, join your preferred {clean_label} BST group, and paste its exact group URL under Add Custom Group.",
             "posting_rules": "Include asking price, photos, condition, and PayPal G&S / local pickup terms.",
-            "source": "auto_discovered",
         }
-    return list(reddit_out.values()), list(fb_out.values())
+    return list(reddit_out.values()), list(fb_search_out.values())
 
 
 def discover_communities_for_category(
@@ -349,7 +386,7 @@ def discover_communities_for_category(
     job_id: Optional[str] = None,
     allow_live_reddit_search: bool = True,
 ) -> Dict[str, Any]:
-    """Synchronously run Reddit + Facebook BST group discovery for a category and persist results."""
+    """Synchronously run Reddit BST subreddit discovery & prepare Facebook group search suggestions."""
     uid = get_active_user_id(user_id)
     clean_cat = str(category or "").strip()
     if not clean_cat:
@@ -377,7 +414,7 @@ def discover_communities_for_category(
         )
 
     try:
-        curated_reddit, curated_fb = _curated_matches_for_category(clean_cat)
+        curated_reddit, fb_search_links = _curated_matches_for_category(clean_cat)
         live_reddit = _search_reddit_subreddits_live(clean_cat) if allow_live_reddit_search else []
 
         # Merge live Reddit results + curated Reddit results deduplicated by normalized handle
@@ -393,7 +430,6 @@ def discover_communities_for_category(
                 merged_reddit[key]["member_count"] = rec["member_count"]
 
         reddit_inserted = 0
-        fb_inserted = 0
         for rec in merged_reddit.values():
             gid = f"cgrp-{uuid.uuid4().hex[:10]}"
             cur = conn.execute(
@@ -419,42 +455,22 @@ def discover_communities_for_category(
             if cur.rowcount > 0:
                 reddit_inserted += 1
 
-        for rec in curated_fb:
-            gid = f"cgrp-{uuid.uuid4().hex[:10]}"
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO community_groups (
-                    id, user_id, platform, scope_type, category, item_id, item_id_key,
-                    name, handle_or_url, description, member_count, posting_rules, source, enabled, created_at
-                ) VALUES (?, ?, 'facebook_group', 'category', ?, NULL, '', ?, ?, ?, ?, ?, ?, 1, ?)
-                """,
-                (
-                    gid,
-                    uid,
-                    clean_cat,
-                    rec["name"],
-                    rec["handle_or_url"],
-                    rec.get("description") or "",
-                    int(rec.get("member_count") or 0),
-                    rec.get("posting_rules") or "",
-                    rec.get("source") or "curated",
-                    now,
-                ),
-            )
-            if cur.rowcount > 0:
-                fb_inserted += 1
-
+        # Never insert fake facebook.com/groups/search/ URLs into community_groups!
+        # Facebook group search links are returned honestly as fb_search_links for the user to join & add exact URLs.
         total_reddit = len(merged_reddit)
-        total_fb = len(curated_fb)
+        total_fb_searches = len(fb_search_links)
         done_ts = time.time()
-        msg = f"Discovered {total_reddit} Reddit BST subreddit(s) & {total_fb} Facebook BST group target(s) for '{clean_cat}'."
+        msg = (
+            f"Discovered {total_reddit} Reddit BST subreddit(s) for '{clean_cat}' "
+            f"(+ {total_fb_searches} Facebook Group search link(s) — add exact FB group URLs as Custom Groups)."
+        )
         conn.execute(
             """
             UPDATE community_discovery_jobs
             SET status = 'completed', reddit_found = ?, facebook_found = ?, message = ?, completed_at = ?
             WHERE id = ? AND user_id = ?
             """,
-            (total_reddit, total_fb, msg, done_ts, jid, uid),
+            (total_reddit, total_fb_searches, msg, done_ts, jid, uid),
         )
         log_sync_event(
             "community_discovery_completed",
@@ -463,9 +479,8 @@ def discover_communities_for_category(
                 "job_id": jid,
                 "category": clean_cat,
                 "reddit_found": total_reddit,
-                "facebook_found": total_fb,
+                "facebook_search_links": total_fb_searches,
                 "reddit_new": reddit_inserted,
-                "facebook_new": fb_inserted,
             },
             db_path=db_path,
             user_id=uid,
@@ -475,9 +490,10 @@ def discover_communities_for_category(
             "category": clean_cat,
             "status": "completed",
             "reddit_found": total_reddit,
-            "facebook_found": total_fb,
+            "facebook_found": total_fb_searches,
             "reddit_new": reddit_inserted,
-            "facebook_new": fb_inserted,
+            "facebook_new": 0,
+            "fb_search_links": fb_search_links,
             "message": msg,
         }
     except Exception as exc:
@@ -721,6 +737,7 @@ def build_community_post_draft(
     group: Dict[str, Any],
     price: float,
     origin_zip: str = "",
+    timestamp_photo_url: str = "",
 ) -> Dict[str, Any]:
     """Generate a channel-formatted Reddit [WTS] or Facebook BST Group post draft + quick submit URL."""
     from inventory_ops import _strip_html_plain
@@ -733,6 +750,12 @@ def build_community_post_draft(
         float(item.get("length_in") or 12.0),
         float(item.get("width_in") or 10.0),
         float(item.get("height_in") or 6.0),
+    )
+    ts_url = str(timestamp_photo_url or "").strip()
+    ts_line = (
+        f"**Timestamp Photo:** {ts_url}"
+        if ts_url.startswith(("http://", "https://"))
+        else "**Timestamp Photo:** [Add your handwritten username + date photo link here]"
     )
     platform = group["platform"]
     if platform == "reddit":
@@ -747,7 +770,7 @@ def build_community_post_draft(
             f"- **Boxed Shipping Specs:** {boxed['weight_lbs']:g} lbs ({boxed['length_in']}x{boxed['width_in']}x{boxed['height_in']}\")\n"
             f"- **SKU Ref:** `{item['sku']}`\n\n"
             f"{clean_desc}\n\n"
-            f"**Timestamp Photo:** [Add your handwritten username + date photo link here]\n\n"
+            f"{ts_line}\n\n"
             "Please comment before PM/chat. Thanks!"
         )
         submit_url = (
@@ -805,7 +828,16 @@ def create_or_publish_community_post(
     resolved = resolve_all_marketplace_prices(item_id, db_path=db_path)
     price = float(body.get("price") or resolved.get(mp_id) or item["base_price"])
     app_cfg = get_app_settings(db_path=db_path, user_id=uid)
-    draft = build_community_post_draft(item, group, price, origin_zip=item.get("origin_zip") or app_cfg.get("origin_zip") or "")
+    ts_photo_url = str(body.get("timestamp_photo_url") or "").strip()
+    if ts_photo_url and not ts_photo_url.startswith(("http://", "https://")):
+        raise ValueError("timestamp_photo_url must start with http:// or https://")
+    draft = build_community_post_draft(
+        item,
+        group,
+        price,
+        origin_zip=item.get("origin_zip") or app_cfg.get("origin_zip") or "",
+        timestamp_photo_url=ts_photo_url,
+    )
 
     post_title = str(body.get("post_title") or draft["post_title"]).strip()
     post_body = str(body.get("post_body") or draft["post_body"]).strip()
@@ -824,6 +856,11 @@ def create_or_publish_community_post(
         if is_demo_item(item_id=item_id, sku=item["sku"], db_path=db_path):
             raise PermissionError(
                 f"Demo item '{item['title']}' (is_demo=True) is strictly blocked from posting live to Reddit."
+            )
+        if "[Add your handwritten username" in post_body:
+            raise ValueError(
+                "Add a valid timestamped photo URL (e.g. Imgur link showing handwritten username + today's date) "
+                "before submitting live to Reddit so AutoModerator does not immediately remove your post."
             )
         cred = _get_live_cred("reddit_bst", db_path=db_path)
         if not cred:
@@ -903,7 +940,7 @@ def parse_offer_from_message(
     body: str,
     asking_price: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Detect whether an inbound community DM/comment contains a purchase offer and extract the offered USD amount."""
+    """Detect whether an inbound community DM/comment contains a real purchase offer and extract the USD amount."""
     combined = f"{subject or ''}\n{body or ''}".strip()
     low = combined.lower()
 
@@ -914,20 +951,23 @@ def parse_offer_from_message(
     ]
     valid_dollars = [v for v in dollar_matches if 1.0 <= v <= 50000.0]
 
-    # 2. Contextual offer keywords without "$" (e.g., "would you take 180", "offer 250 shipped", "I'll pay 300")
-    offer_kw_amounts = [
-        float(m.group(1).replace(",", ""))
-        for m in re.finditer(
-            r"\b(?:offer(?:ing)?|take|pay|do|give|bid|buy\s+(?:it\s+)?for|asking)\s+(?:you\s+)?\$?\s*(\d{1,5}(?:,\d{3})*(?:\.\d{1,2})?)\b",
-            low,
-        )
-    ]
-    valid_kw_amounts = [v for v in offer_kw_amounts if 1.0 <= v <= 50000.0]
+    # 2. Contextual offer keywords without "$" — require >= $10 (or decimals / explicit "$") so phrases like
+    #    "take 2 days" or "do 2 photos" are never misclassified as $2.00 offers.
+    valid_kw_amounts: List[float] = []
+    for m in re.finditer(
+        r"\b(?:offer(?:ing)?|take|pay|do|give|bid|buy\s+(?:it\s+)?for)\s+(?:you\s+)?(\$?)\s*(\d{1,5}(?:,\d{3})*(?:\.\d{1,2})?)\b(?!\s*(?:days?|hours?|mins?|minutes?|weeks?|photos?|pics?|pictures?|times?|items?|units?))",
+        low,
+    ):
+        has_dollar = bool(m.group(1))
+        raw_num = m.group(2)
+        val = float(raw_num.replace(",", ""))
+        if 1.0 <= val <= 50000.0 and (has_dollar or "." in raw_num or val >= 10.0):
+            valid_kw_amounts.append(val)
 
-    # 3. Full-price intent ("I'll take it", "dibs", "BIN", "buy it now", "asking price")
+    # 3. Explicit full-price commitment only (do NOT misclassify casual "pm'd" / "interested" comments as offers!)
     buy_intent = bool(
         re.search(
-            r"\b(i'?ll\s+take\s+it|ill\s+take\s+it|dibs|bin\b|buy\s+it\s+now|interested\s+in\s+buying|pay\s+asking|at\s+asking|pm'?d|pmd|sending\s+pm|chat\s+sent|would\s+you\s+take|can\s+you\s+do|offer)\b",
+            r"\b(i'?ll\s+take\s+it|ill\s+take\s+it|dibs|bin\b|buy\s+it\s+now|pay\s+asking|at\s+asking|i\s+want\s+to\s+buy\s+it)\b",
             low,
         )
     )
@@ -1236,10 +1276,11 @@ def accept_community_offer(
         raise ValueError("accepted_price must be > 0.")
 
     mp_id = "reddit_bst" if msg["platform"] == "reddit" else "facebook_groups"
-    buyer_zip = str(body.get("buyer_zip") or "90210").strip() or "90210"
+    raw_buyer_zip = str(body.get("buyer_zip") or "").strip()
+    buyer_zip = raw_buyer_zip or "60601"  # National-midpoint Zone 5 fallback for estimate only when buyer ZIP not provided
     payout_mode = str(body.get("payout_mode") or "cash").strip() or "cash"
 
-    # 1. Atomic 60-minute Multi-Paxos Cart Hold (syncs -1 outbound to Reverb/eBay/Etsy/Depop + FB queue!)
+    # 1. Atomic 60-minute Cart Hold (syncs -1 outbound to live Reverb/eBay/Etsy/Depop listings + FB queue)
     hold_res = reserve_cart_item(
         item_id=item_id,
         marketplace_id=mp_id,
@@ -1352,7 +1393,7 @@ def accept_community_offer(
             "reservation_id": reservation["id"],
             "sale_price": accepted_price,
             "buyer_name": msg.get("sender_name") or msg.get("sender_handle") or "Community Buyer",
-            "ship_zip": buyer_zip,
+            "ship_zip": raw_buyer_zip,
             "payout_mode": payout_mode,
         },
     }
@@ -1513,8 +1554,19 @@ def build_community_state(
         | {str(g["category"]).strip() for g in groups if str(g.get("category") or "").strip()}
     )
 
+    fb_group_search_links: List[Dict[str, Any]] = []
+    seen_fb_urls: set[str] = set()
+    for cat in categories:
+        _, fb_links = _curated_matches_for_category(cat)
+        for fl in fb_links:
+            u = fl["search_url"]
+            if u not in seen_fb_urls:
+                seen_fb_urls.add(u)
+                fb_group_search_links.append(fl)
+
     return {
         "groups": groups,
+        "fb_group_search_links": fb_group_search_links,
         "discovery_jobs": jobs,
         "posts": posts,
         "messages": messages,

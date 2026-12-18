@@ -1539,6 +1539,8 @@ def fetch_my_for_sale_listings(marketplace_id: str, db_path: Optional[Path] = No
         return _fetch_facebook_live_listings(cred["access_token"], cred["shop_or_user_id"])
     if marketplace_id == "depop":
         return _fetch_depop_live_listings(cred["access_token"], use_sandbox)
+    if marketplace_id == "stockx":
+        return _fetch_stockx_live_listings(cred["api_key"], cred["access_token"])
 
     raise MarketplaceAuthError(f"{marketplace_id} has no live public seller listing API.")
 
@@ -1926,6 +1928,66 @@ def _fetch_depop_live_listings(access_token: str, use_sandbox: bool) -> List[Dic
             break
         cursor = str(next_cursor)
 
+    return results
+
+
+def _fetch_stockx_live_listings(api_key: str, access_token: str) -> List[Dict[str, Any]]:
+    """Fetch active StockX seller Ask listings via StockX Public API v2."""
+    results: List[Dict[str, Any]] = []
+    page_num = 1
+    while page_num <= 10:
+        _, raw = _http_request(
+            f"https://api.stockx.com/v2/selling/listings?pageNumber={page_num}&pageSize=50&listingStatuses=ACTIVE",
+            headers={
+                "x-api-key": api_key,
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/json",
+            },
+        )
+        data = json.loads(raw or "{}")
+        listings = data.get("listings") or []
+        for lst in listings:
+            status_val = str(lst.get("status") or "ACTIVE").upper()
+            if status_val not in ("ACTIVE", ""):
+                continue
+            lid = str(lst.get("listingId") or lst.get("id") or "").strip()
+            if not lid:
+                continue
+            prod = lst.get("product") or {}
+            variant = lst.get("variant") or {}
+            title = str(prod.get("productName") or prod.get("title") or f"StockX Listing {lid}").strip()
+            style_id = str(prod.get("styleId") or lst.get("sku") or f"STX-{lid[:8]}").strip()
+            brand = str(prod.get("brand") or "Unknown").strip() or "Unknown"
+            size_val = str(variant.get("variantValue") or "").strip()
+            amt = lst.get("amount") or (lst.get("ask") or {}).get("amount") or "0"
+            try:
+                price = float(str(amt).replace("$", "").replace(",", "").strip() or 0.0)
+            except ValueError:
+                price = 0.0
+            if size_val and size_val.lower() not in title.lower():
+                title = f"{title} (Size {size_val})"
+            results.append(
+                {
+                    "remote_id": lid,
+                    "sku": style_id,
+                    "title": title,
+                    "description": f"{title} — StockX Authenticated Deadstock Ask (Style: {style_id}).",
+                    "brand": brand,
+                    "model": style_id,
+                    "category": _map_category(f"{title} {prod.get('productType') or 'Sneakers'}"),
+                    "condition": "Brand New",
+                    "year": "",
+                    "finish_color": str(prod.get("colorway") or ""),
+                    "serial_number": "",
+                    "price": round(price, 2),
+                    "quantity": 1,
+                    "url": f"https://stockx.com/search?s={urllib.parse.quote(style_id)}",
+                    "image_urls": [],
+                }
+            )
+        if not data.get("hasNextPage") or not listings:
+            break
+        page_num += 1
     return results
 
 

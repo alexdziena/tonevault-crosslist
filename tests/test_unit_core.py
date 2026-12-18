@@ -36,6 +36,53 @@ from tests.conftest import MockHttpResponse
 pytestmark = pytest.mark.unit
 
 
+def _attach_remote_listing(
+    conn,
+    item_id: str,
+    marketplace_id: str,
+    external_listing_id: str,
+    status: str = "active",
+    listing_url: str = "",
+    resolved_price: float | None = None,
+    synced_quantity: int = 1,
+) -> None:
+    """Attach a real remote listing row in item_marketplace_listings (replaces legacy shadow rows)."""
+    row = conn.execute("SELECT base_price, attribute_revision FROM items WHERE id = ?", (item_id,)).fetchone()
+    base_price = float(row["base_price"]) if row else 100.0
+    attr_rev = int(row["attribute_revision"]) if row else 1
+    price = float(resolved_price) if resolved_price is not None else base_price
+    now = time.time()
+    conn.execute(
+        """
+        INSERT INTO item_marketplace_listings (
+            id, item_id, marketplace_id, external_listing_id, listing_url, status,
+            pricing_mode, resolved_price, synced_quantity, synced_attribute_revision,
+            last_fencing_token, remote_snapshot_json, last_synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'match_base', ?, ?, ?, 0, '{}', ?)
+        ON CONFLICT(item_id, marketplace_id) DO UPDATE SET
+            external_listing_id = excluded.external_listing_id,
+            listing_url = excluded.listing_url,
+            status = excluded.status,
+            resolved_price = excluded.resolved_price,
+            synced_quantity = excluded.synced_quantity,
+            last_synced_at = excluded.last_synced_at
+        """,
+        (
+            f"lst-{item_id[:8]}-{marketplace_id[:6]}-{int(now * 1000) % 100000}",
+            item_id,
+            marketplace_id,
+            external_listing_id,
+            listing_url,
+            status,
+            price,
+            synced_quantity,
+            attr_rev,
+            now,
+        ),
+    )
+    conn.commit()
+
+
 def test_fee_disclosure_required_before_enable_and_hidden_fees_accurate(isolated_env) -> None:
     db_path, _ = isolated_env
     with pytest.raises(PermissionError):
@@ -174,9 +221,12 @@ def test_attribute_bidirectional_poller_propagation(isolated_env, enable_primary
     db_path, _ = isolated_env
     enable_primary_channels()
     item_id = "item-princeton-reverb"
+    conn = get_connection(db_path)
+    _attach_remote_listing(conn, item_id, "reverb", "88112233")
+    _attach_remote_listing(conn, item_id, "ebay", "3399887766")
+    _attach_remote_listing(conn, item_id, "etsy", "4455667788")
 
     update_item_attributes(item_id, {"finish_color": "Blackface Tolex"}, source="app", db_path=db_path)
-    conn = get_connection(db_path)
     rev_listing = conn.execute(
         "SELECT remote_snapshot_json FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'reverb'",
         (item_id,),
@@ -213,7 +263,10 @@ def test_shipping_optimizer_beats_marketplace_default_when_cheaper() -> None:
     )
     assert res["used_marketplace_default"] is False
     assert res["savings_vs_marketplace_default"] > 0.0
-    assert res["recommended"]["provider"] == "Pirate Ship (Independent)"
+    assert res["recommended"]["provider"] == "Pirate Ship (Estimated)"
+    assert res["recommended"]["is_verified_live"] is False
+    assert res["has_live_rates"] is False
+    assert res["buy_label_url"] == "https://ship.pirateship.com/"
 
 
 def test_order_completion_generates_pdfs_and_eml_receipt(isolated_env, enable_primary_channels) -> None:
@@ -238,11 +291,17 @@ def test_order_completion_generates_pdfs_and_eml_receipt(isolated_env, enable_pr
         assert p.is_file()
         assert p.read_bytes().startswith(b"%PDF-1.4")
 
+    # Local placeholder tracking never masquerades as a carrier tracking number
+    assert order["tracking_number"].startswith("REF-LOCAL-")
+
+    # Buyer-facing receipt & EML must NOT leak private seller fee / net payout info
     eml = Path(order["email_eml_path"])
     assert eml.is_file()
     eml_text = eml.read_text(encoding="utf-8", errors="replace")
     assert "jordan@studio.example" in eml_text
     assert "Order Confirmation" in eml_text
+    assert "Seller Net Payout" not in eml_text
+    assert "Marketplace Fee" not in eml_text
 
 
 def test_marketplace_import_requires_seller_auth_and_fetches_live_listings(
@@ -411,7 +470,7 @@ def test_channel_urls_listing_urls_bulk_edit_and_bulk_sku_delete(isolated_env, e
 
     strat = next(i for i in dash["items"] if i["id"] == "item-fender-strat-62")
     reverb_ch = next(c for c in strat["channels"] if c["marketplace_id"] == "reverb")
-    # Synthetic local placeholder is NOT a live published remote listing
+    # Unpublished channel has NO fabricated shadow listing
     assert reverb_ch["is_live_remote"] is False
     assert reverb_ch["status"] == "local_draft"
     assert reverb_ch["external_listing_id"] is None
@@ -419,10 +478,7 @@ def test_channel_urls_listing_urls_bulk_edit_and_bulk_sku_delete(isolated_env, e
 
     # Once linked to a real remote Reverb listing ID, is_live_remote=True and listing_url is populated
     conn_u = get_connection(db_path)
-    conn_u.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '76111042' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'reverb'"
-    )
-    conn_u.commit()
+    _attach_remote_listing(conn_u, "item-fender-strat-62", "reverb", "76111042")
     dash_live = build_dashboard_state(db_path=db_path)
     strat_live = next(i for i in dash_live["items"] if i["id"] == "item-fender-strat-62")
     reverb_live = next(c for c in strat_live["channels"] if c["marketplace_id"] == "reverb")
@@ -468,18 +524,9 @@ def test_live_order_polling_awaiting_payment_and_outbound_put_sync(isolated_env,
     item_id = "item-fender-strat-62"
     conn.execute("UPDATE items SET is_demo = 0 WHERE id = ?", (item_id,))
 
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '105273711' WHERE item_id = ? AND marketplace_id = 'reverb'",
-        (item_id,),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '335190812' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (item_id,),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '777888999' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (item_id,),
-    )
+    _attach_remote_listing(conn, item_id, "reverb", "105273711")
+    _attach_remote_listing(conn, item_id, "ebay", "335190812")
+    _attach_remote_listing(conn, item_id, "etsy", "777888999")
 
     now = time.time()
     for mp_id, tok, key, shop in (
@@ -556,6 +603,14 @@ def test_live_order_polling_awaiting_payment_and_outbound_put_sync(isolated_env,
         assert len(res1["processed"]) == 1
         assert res1["processed"][0]["action"] == "held_awaiting_payment"
 
+        # Verify awaiting_payment hold uses 96-hour (4-day) grace period instead of 60 minutes
+        hold_row = conn.execute(
+            "SELECT created_at, expires_at FROM cart_reservations WHERE item_id = ? AND status = 'active'",
+            (item_id,),
+        ).fetchone()
+        assert hold_row is not None
+        assert (float(hold_row["expires_at"]) - float(hold_row["created_at"])) >= (95 * 3600)
+
         put_urls = [u for _, u, _ in outbound_calls]
         assert any("api.reverb.com/api/listings/105273711" in u for u in put_urls)
         assert any(m == "PATCH" and "openapi.etsy.com/v3/application/shops/555/listings/777888999" in u for m, u, _ in outbound_calls)
@@ -577,14 +632,12 @@ def test_gross_sales_optimizer_and_reverb_ebay_offers(isolated_env, enable_prima
     conn = get_connection(db_path)
     item_id = "item-princeton-reverb"
     conn.execute("UPDATE items SET is_demo = 0 WHERE id = ?", (item_id,))
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '99112233' WHERE item_id = ? AND marketplace_id = 'reverb'",
-        (item_id,),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '44556677' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (item_id,),
-    )
+
+    # Unpublished channels must NOT appear in Offers recommendations
+    assert evaluate_gross_sales_recommendations(db_path=db_path) == []
+
+    _attach_remote_listing(conn, item_id, "reverb", "99112233")
+    _attach_remote_listing(conn, item_id, "ebay", "44556677")
     now = time.time()
     conn.execute(
         "INSERT INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('reverb', 'token', 'rtok', 'ReverbUser', ?)",
@@ -595,30 +648,34 @@ def test_gross_sales_optimizer_and_reverb_ebay_offers(isolated_env, enable_prima
         (now,),
     )
 
+    orig_created_at = float(conn.execute("SELECT created_at FROM items WHERE id = ?", (item_id,)).fetchone()["created_at"])
     update_listing_engagement(
         item_id,
         "reverb",
         watchers_count=6,
         views_count=180,
-        days_listed_override=12.0,
         hours_since_price_change_override=48.0,
         db_path=db_path,
     )
+    # update_listing_engagement must NOT mutate items.created_at
+    after_created_at = float(conn.execute("SELECT created_at FROM items WHERE id = ?", (item_id,)).fetchone()["created_at"])
+    assert after_created_at == pytest.approx(orig_created_at, abs=0.01)
+
     update_listing_engagement(
         item_id,
         "ebay",
         watchers_count=5,
         ebay_eligible_buyers=4,
-        days_listed_override=12.0,
         hours_since_price_change_override=48.0,
         db_path=db_path,
     )
 
-    recs = evaluate_gross_sales_recommendations(db_path=db_path)
+    recs = evaluate_gross_sales_recommendations(now_override=now + 15 * 86400, db_path=db_path)
     rev_rec = next(r for r in recs if r["item_id"] == item_id and r["marketplace_id"] == "reverb")
     eb_rec = next(r for r in recs if r["item_id"] == item_id and r["marketplace_id"] == "ebay")
     assert rev_rec["should_prompt"] is True
-    assert rev_rec["recommended"]["expected_gross_lift"] > 0.0
+    assert rev_rec["recommended"]["eligible_now"] is True
+    assert "expected_gross_lift" not in rev_rec["recommended"]
     assert eb_rec["should_prompt"] is True
     assert eb_rec["recommended"]["action_type"] == "ebay_send_offer"
 
@@ -637,6 +694,12 @@ def test_gross_sales_optimizer_and_reverb_ebay_offers(isolated_env, enable_prima
         )
         assert res_drop["remote_result"]["pushed"] is True
         assert res_drop["new_price"] == pytest.approx(926.25, abs=0.01)
+
+        res_en = dispatch_offer_or_price_drop(
+            item_id, "reverb", "reverb_enable_offers", discount_pct=0.0, db_path=db_path
+        )
+        assert res_en["remote_result"]["pushed"] is True
+        assert res_en["remote_result"].get("offers_enabled_only") is True
 
         res_offer = dispatch_offer_or_price_drop(
             item_id, "ebay", "ebay_send_offer", discount_pct=10.0, db_path=db_path
@@ -859,10 +922,10 @@ def test_auto_oauth_token_refresh_etsy_ebay_and_reverb(isolated_env) -> None:
 
 
 def test_export_mercari_offerup_poshmark_depop_csv_and_json(isolated_env, enable_primary_channels) -> None:
-    """Verify CSV and JSON exports for Mercari, OfferUp, Poshmark, and Depop plus Depop 2026 fee math."""
+    """Verify uploader-less exports (Mercari/OfferUp/Depop) are disabled, Poshmark CSV & Generic Backup CSV/JSON work, plus Depop 2026 fee math."""
     import csv
     import io
-    from inventory_ops import export_marketplace_listings
+    from inventory_ops import export_marketplace_listings, get_export_channel_capabilities
 
     db_path, _ = isolated_env
     enable_primary_channels("mercari", "offerup", "poshmark", "depop")
@@ -873,29 +936,40 @@ def test_export_mercari_offerup_poshmark_depop_csv_and_json(isolated_env, enable
     assert depop_disc["sample_cash_breakdown"]["processing_fee"] > 0.0
     assert depop_disc["alternate_scenario_breakdown"]["optional_ad_fee"] == pytest.approx(62.40, abs=0.05)  # 12% of 520
 
-    for mp_id in ("mercari", "offerup", "poshmark", "depop"):
-        csv_res = export_marketplace_listings(mp_id, fmt="csv", db_path=db_path)
-        assert csv_res["exported_count"] == 4
-        assert csv_res["filename"].endswith(".csv")
-        csv_rows = list(csv.DictReader(io.StringIO(csv_res["content_text"])))
-        assert len(csv_rows) == 4
+    # Channels with no bulk uploader must be disabled for both CSV and JSON
+    caps = {c["id"]: c for c in get_export_channel_capabilities()}
+    for disabled_mp in ("mercari", "offerup", "depop"):
+        assert caps[disabled_mp]["csv_enabled"] is False
+        assert caps[disabled_mp]["json_enabled"] is False
+        assert caps[disabled_mp]["upload_disabled_reason"]
+        with pytest.raises(ValueError):
+            export_marketplace_listings(disabled_mp, fmt="csv", db_path=db_path)
+        with pytest.raises(ValueError):
+            export_marketplace_listings(disabled_mp, fmt="json", db_path=db_path)
 
-        json_res = export_marketplace_listings(mp_id, fmt="json", db_path=db_path)
-        assert json_res["exported_count"] == 4
-        assert json_res["filename"].endswith(".json")
-        parsed = json.loads(json_res["content_text"])
-        assert parsed["marketplace_id"] == mp_id
-        assert len(parsed["listings"]) == 4
+    # Poshmark Bulk Upload CSV is enabled; JSON is disabled (no JSON uploader)
+    assert caps["poshmark"]["csv_enabled"] is True
+    assert caps["poshmark"]["json_enabled"] is False
+    pm_csv = export_marketplace_listings("poshmark", fmt="csv", db_path=db_path)
+    assert pm_csv["exported_count"] == 4
+    assert pm_csv["filename"].endswith(".csv")
+    pm_rows = list(csv.DictReader(io.StringIO(pm_csv["content_text"])))
+    assert len(pm_rows) == 4
+    strat = next(r for r in pm_rows if r["sku"] == "GTR-FEND-1998-SB")
+    assert "10 lb" in strat["weight_warning"]
+    with pytest.raises(ValueError):
+        export_marketplace_listings("poshmark", fmt="json", db_path=db_path)
 
-        if mp_id == "offerup":
-            assert all(r["delivery_method"] == "local_pickup" for r in parsed["listings"])
-        elif mp_id == "poshmark":
-            strat = next(r for r in parsed["listings"] if r["sku"] == "GTR-FEND-1998-SB")
-            assert "10 lb" in strat["weight_warning"]
-        elif mp_id == "mercari":
-            assert all(r["shipping_payer"] == "buyer" for r in parsed["listings"])
-        elif mp_id == "depop":
-            assert all(float(r["shipping_price"]) > 0 for r in parsed["listings"])
+    # Generic Inventory Backup supports both CSV and JSON
+    assert caps["generic"]["csv_enabled"] is True
+    assert caps["generic"]["json_enabled"] is True
+    gen_csv = export_marketplace_listings("generic", fmt="csv", db_path=db_path)
+    gen_json = export_marketplace_listings("generic", fmt="json", db_path=db_path)
+    assert gen_csv["exported_count"] == 4
+    assert gen_json["exported_count"] == 4
+    parsed = json.loads(gen_json["content_text"])
+    assert parsed["marketplace_id"] == "generic"
+    assert len(parsed["listings"]) == 4
 
 
 def test_depop_partner_selling_api_oauth_refresh_sync_and_orders(isolated_env, enable_primary_channels) -> None:
@@ -1151,11 +1225,7 @@ def test_demo_items_titled_flagged_and_gated_from_live_pushes(isolated_env, enab
             """,
             (mp_id, tok, key, shop, f"Seller {mp_id}", now),
         )
-        conn.execute(
-            "UPDATE item_marketplace_listings SET external_listing_id = '99887766' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = ?",
-            (mp_id,),
-        )
-    conn.commit()
+        _attach_remote_listing(conn, "item-fender-strat-62", mp_id, "99887766")
 
     def forbid_network(*args, **kwargs):
         raise AssertionError("Outbound live marketplace HTTP call must NEVER happen for is_demo items!")
@@ -1208,11 +1278,7 @@ def test_demo_items_titled_flagged_and_gated_from_live_pushes(isolated_env, enab
         db_path=db_path,
     )
     assert bool(real_item.get("is_demo")) is False
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '55443322' WHERE item_id = ? AND marketplace_id = 'reverb'",
-        (real_item["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, real_item["id"], "reverb", "55443322")
     with patch("urllib.request.urlopen", return_value=MockHttpResponse(200, {"ok": True})):
         live_ok = push_live_quantity_to_marketplace(
             "reverb", "55443322", "GTR-REAL-001", 0, item_id=real_item["id"], db_path=db_path
@@ -1268,15 +1334,13 @@ def test_live_publish_to_etsy_facebook_depop_with_reverb_photo_backfill_and_demo
         },
         db_path=db_path,
     )
-    conn.execute(
-        """
-        UPDATE item_marketplace_listings
-        SET external_listing_id = '76111042', listing_url = 'https://reverb.com/item/76111042-yamaha-cs2x'
-        WHERE item_id = ? AND marketplace_id = 'reverb'
-        """,
-        (real["id"],),
+    _attach_remote_listing(
+        conn,
+        real["id"],
+        "reverb",
+        "76111042",
+        listing_url="https://reverb.com/item/76111042-yamaha-cs2x",
     )
-    conn.commit()
 
     class MockBytesResponse:
         def __init__(self, status: int, data: bytes, ctype: str = "application/json"):
@@ -1519,14 +1583,8 @@ def test_etsy_calculated_shipping_profile_selection_preservation_and_reassignmen
         db_path=db_path,
     )
     conn = get_connection(db_path)
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '4637463749', status = 'draft' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (real["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '9999999999', status = 'draft' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'etsy'"
-    )
-    conn.commit()
+    _attach_remote_listing(conn, real["id"], "etsy", "4637463749", status="draft")
+    _attach_remote_listing(conn, "item-fender-strat-62", "etsy", "9999999999", status="draft")
 
     two_profiles = {
         "results": [
@@ -1839,18 +1897,23 @@ def test_activate_etsy_draft_single_bulk_and_demo_gate(isolated_env) -> None:
         db_path=db_path,
     )
     # Attach real remote Etsy drafts to it1 and it2, plus a fake draft on demo item
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '4637463749', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/4637463749' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (it1["id"],),
+    _attach_remote_listing(
+        conn,
+        it1["id"],
+        "etsy",
+        "4637463749",
+        status="draft",
+        listing_url="https://www.etsy.com/your/shops/me/tools/listings/4637463749",
     )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '4637462312', status = 'draft', listing_url = 'https://www.etsy.com/your/shops/me/tools/listings/4637462312' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (it2["id"],),
+    _attach_remote_listing(
+        conn,
+        it2["id"],
+        "etsy",
+        "4637462312",
+        status="draft",
+        listing_url="https://www.etsy.com/your/shops/me/tools/listings/4637462312",
     )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '999888777', status = 'draft' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'etsy'"
-    )
-    conn.commit()
+    _attach_remote_listing(conn, "item-fender-strat-62", "etsy", "999888777", status="draft")
 
     patched = []
 
@@ -2132,18 +2195,9 @@ def test_activate_ebay_draft_business_policies_and_trading_fallback_and_demo_gat
         },
         db_path=db_path,
     )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-105274144', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (it1["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-76111042', status = 'draft', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (it2["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-DEMO-99', status = 'draft' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'ebay'"
-    )
-    conn.commit()
+    _attach_remote_listing(conn, it1["id"], "ebay", "REV-105274144", status="draft", listing_url="https://www.ebay.com/sh/lst/active")
+    _attach_remote_listing(conn, it2["id"], "ebay", "REV-76111042", status="draft", listing_url="https://www.ebay.com/sh/lst/active")
+    _attach_remote_listing(conn, "item-fender-strat-62", "ebay", "REV-DEMO-99", status="draft")
 
     # 1. Path 1: Business Policies enabled -> Sell Inventory location + offer + publish
     inv_calls = []
@@ -2333,11 +2387,7 @@ def test_shipping_policy_compatibility_alerts_and_facebook_personal_export(isola
         },
         db_path=db_path,
     )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-POL-TEST', status = 'draft' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (it["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, it["id"], "ebay", "REV-POL-TEST", status="draft")
 
     def fake_media_policy(req, timeout=15.0, **kwargs):
         url = req.full_url
@@ -2353,14 +2403,9 @@ def test_shipping_policy_compatibility_alerts_and_facebook_personal_export(isola
         with pytest.raises(MarketplaceAuthError, match="Shipping policy incompatible.*USPSMedia"):
             activate_ebay_draft(it["id"], db_path=db_path)
 
-    # 4. Facebook Marketplace (Personal) CSV/JSON export & dashboard copy payload
-    csv_res = export_marketplace_listings("facebook_personal", fmt="csv", item_ids=[it["id"]], db_path=db_path)
-    assert csv_res["exported_count"] == 1
-    rows = list(csv.DictReader(io.StringIO(csv_res["content_text"])))
-    assert rows[0]["condition"] == "Used - Good"
-    assert rows[0]["description"] == "Great tube multi-effects pedal!"  # HTML stripped cleanly
-    assert rows[0]["boxed_dimensions"] == "21x10x2 in"
-    assert "rp20.jpg" in rows[0]["photo_urls"]
+    # 4. Facebook Marketplace (Personal) has no bulk CSV uploader (export disabled), while dashboard copy payload stays intact
+    with pytest.raises(ValueError, match="has no CSV/JSON uploader"):
+        export_marketplace_listings("facebook_personal", fmt="csv", item_ids=[it["id"]], db_path=db_path)
 
     state = build_dashboard_state(db_path=db_path)
     st_it = next(x for x in state["items"] if x["id"] == it["id"])
@@ -2552,15 +2597,8 @@ def test_legacy_active_ebay_sku_rows_migrate_to_draft_and_suppress_broken_links(
         """,
         (_time.time(),),
     )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = 'REV-103989055', status = 'active', listing_url = 'https://www.ebay.com/sh/lst/active' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (it_legacy["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '335900112233', status = 'active', listing_url = 'https://www.ebay.com/itm/335900112233' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (it_real_live["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, it_legacy["id"], "ebay", "REV-103989055", status="active", listing_url="https://www.ebay.com/sh/lst/active")
+    _attach_remote_listing(conn, it_real_live["id"], "ebay", "335900112233", status="active", listing_url="https://www.ebay.com/itm/335900112233")
 
     # 2. Even BEFORE init_db migration, build_dashboard_state suppresses broken link & reports draft
     st_pre = build_dashboard_state(db_path=db_path)
@@ -2823,37 +2861,16 @@ def test_delete_inventory_remote_delist_all_channels_demo_gate_and_manual_remind
     )
 
     # Wire live external listing IDs for real_item across Reverb, eBay, Etsy, and FB Personal
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '76111042', status = 'active', listing_url = 'https://reverb.com/item/76111042' WHERE item_id = ? AND marketplace_id = 'reverb'",
-        (real_item["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '900169119977', status = 'active', listing_url = 'https://www.ebay.com/itm/900169119977' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (real_item["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '4637463749', status = 'active', listing_url = 'https://www.etsy.com/listing/4637463749' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (real_item["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '1914991896341895', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/1914991896341895/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
-        (real_item["id"],),
-    )
+    _attach_remote_listing(conn, real_item["id"], "reverb", "76111042", status="active", listing_url="https://reverb.com/item/76111042")
+    _attach_remote_listing(conn, real_item["id"], "ebay", "900169119977", status="active", listing_url="https://www.ebay.com/itm/900169119977")
+    _attach_remote_listing(conn, real_item["id"], "etsy", "4637463749", status="active", listing_url="https://www.etsy.com/listing/4637463749")
+    _attach_remote_listing(conn, real_item["id"], "facebook_personal", "1914991896341895", status="active", listing_url="https://www.facebook.com/marketplace/item/1914991896341895/")
 
     # Wire draft_item with Etsy draft + Reverb already-ended 404
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '4637462468', status = 'draft', listing_url = 'https://www.etsy.com/listing/4637462468' WHERE item_id = ? AND marketplace_id = 'etsy'",
-        (draft_item["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '76075167', status = 'active', listing_url = 'https://reverb.com/item/76075167' WHERE item_id = ? AND marketplace_id = 'reverb'",
-        (draft_item["id"],),
-    )
+    _attach_remote_listing(conn, draft_item["id"], "etsy", "4637462468", status="draft", listing_url="https://www.etsy.com/listing/4637462468")
+    _attach_remote_listing(conn, draft_item["id"], "reverb", "76075167", status="active", listing_url="https://reverb.com/item/76075167")
     # Give demo item a real-looking Reverb ID to prove demo safety gate still blocks outbound HTTP
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '99988877', status = 'active', listing_url = 'https://reverb.com/item/99988877' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'reverb'",
-    )
-    conn.commit()
+    _attach_remote_listing(conn, "item-fender-strat-62", "reverb", "99988877", status="active", listing_url="https://reverb.com/item/99988877")
 
     calls = []
 
@@ -3037,19 +3054,10 @@ def test_fb_pending_actions_delete_vs_mark_sold_on_sellout_and_demo_gate(isolate
         },
         db_path=db_path,
     )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '2925002907452906', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/2925002907452906/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
-        (sold_item["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '1914991896341895', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/1914991896341895/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
-        (del_item["id"],),
-    )
+    _attach_remote_listing(conn, sold_item["id"], "facebook_personal", "2925002907452906", status="active", listing_url="https://www.facebook.com/marketplace/item/2925002907452906/")
+    _attach_remote_listing(conn, del_item["id"], "facebook_personal", "1914991896341895", status="active", listing_url="https://www.facebook.com/marketplace/item/1914991896341895/")
     # Also attach an FB URL to a demo item to prove demo safety gate blocks queueing
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '7777888899990000', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/7777888899990000/' WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'facebook_personal'",
-    )
-    conn.commit()
+    _attach_remote_listing(conn, "item-fender-strat-62", "facebook_personal", "7777888899990000", status="active", listing_url="https://www.facebook.com/marketplace/item/7777888899990000/")
 
     # 1. Temporary 60-min cart hold must NOT queue mark_sold
     resv = reserve_cart_item(sold_item["id"], "reverb", "buyer-1", quantity=1, db_path=db_path)
@@ -3361,14 +3369,7 @@ def test_ebay_save_and_propagate_updates_published_offer_and_trading_fallback(is
         },
         db_path=db_path,
     )
-    conn.execute(
-        """
-        UPDATE item_marketplace_listings
-        SET external_listing_id = '900169117436', status = 'active', listing_url = 'https://www.ebay.com/itm/900169117436'
-        WHERE item_id = ? AND marketplace_id = 'ebay'
-        """,
-        (it_offer["id"],),
-    )
+    _attach_remote_listing(conn, it_offer["id"], "ebay", "900169117436", status="active", listing_url="https://www.ebay.com/itm/900169117436")
 
     it_trading = create_item_record(
         {
@@ -3384,15 +3385,7 @@ def test_ebay_save_and_propagate_updates_published_offer_and_trading_fallback(is
         },
         db_path=db_path,
     )
-    conn.execute(
-        """
-        UPDATE item_marketplace_listings
-        SET external_listing_id = '335700001122', status = 'active', listing_url = 'https://www.ebay.com/itm/335700001122'
-        WHERE item_id = ? AND marketplace_id = 'ebay'
-        """,
-        (it_trading["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, it_trading["id"], "ebay", "335700001122", status="active", listing_url="https://www.ebay.com/itm/335700001122")
 
     # Edit both items via update_item_attributes (same path as Save & Propagate)
     update_item_attributes(
@@ -3640,18 +3633,9 @@ def test_reverb_order_polling_product_id_links_pending_review_and_read_orders_sc
         db_path=db_path,
     )
     conn.execute("UPDATE items SET is_demo = 0 WHERE id = ?", (joyo["id"],))
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '88776655', status = 'active' WHERE item_id = ? AND marketplace_id = 'reverb'",
-        (joyo["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '334455667788', status = 'active' WHERE item_id = ? AND marketplace_id = 'ebay'",
-        (joyo["id"],),
-    )
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = 'fb-joyo-1', status = 'active', listing_url = 'https://www.facebook.com/marketplace/item/999111/' WHERE item_id = ? AND marketplace_id = 'facebook_personal'",
-        (joyo["id"],),
-    )
+    _attach_remote_listing(conn, joyo["id"], "reverb", "88776655", status="active")
+    _attach_remote_listing(conn, joyo["id"], "ebay", "334455667788", status="active")
+    _attach_remote_listing(conn, joyo["id"], "facebook_personal", "999111", status="active", listing_url="https://www.facebook.com/marketplace/item/999111/")
 
     # 2. Second item only returned via /my/orders/selling/awaiting_shipment with _links.web_listing.href (no product_id/sku)
     rack = create_item_record(
@@ -3668,11 +3652,7 @@ def test_reverb_order_polling_product_id_links_pending_review_and_read_orders_sc
         db_path=db_path,
     )
     conn.execute("UPDATE items SET is_demo = 0 WHERE id = ?", (rack["id"],))
-    conn.execute(
-        "UPDATE item_marketplace_listings SET external_listing_id = '77665544', status = 'active' WHERE item_id = ? AND marketplace_id = 'reverb'",
-        (rack["id"],),
-    )
-    conn.commit()
+    _attach_remote_listing(conn, rack["id"], "reverb", "77665544", status="active")
 
     joyo_status = {"status": "pending_review"}
     awaiting_ship_enabled = {"enabled": False}
@@ -4106,14 +4086,24 @@ def test_new_marketplaces_fees_exports_and_community_bst_workflow(isolated_env, 
     sx_fee = calculate_marketplace_fees(sx_mp, item_price=300.0)
     assert sx_fee["commission_fee"] == 27.0 and sx_fee["processing_fee"] == 9.0 and sx_fee["per_order_fee"] == 5.0
 
-    # 2. Verify CSV + JSON exports succeed for every new marketplace
-    for mp_id in ("goat", "whatnot", "stockx", "grailed", "thredup", "vinted", "vestiaire", "facebook_groups", "reddit_bst"):
-        csv_exp = export_marketplace_listings(mp_id, fmt="csv", db_path=db_path)
-        json_exp = export_marketplace_listings(mp_id, fmt="json", db_path=db_path)
-        assert csv_exp["exported_count"] >= 1
-        assert json_exp["exported_count"] >= 1
+    # 2. Verify CSV export works for Whatnot (with valid weight-tier Shipping Profile) while uploader-less channels are disabled
+    import csv as _csv
+    import io as _io
 
-    # 3. Verify live Reddit subreddit discovery + curated BST + async background discovery
+    wn_csv = export_marketplace_listings("whatnot", fmt="csv", db_path=db_path)
+    assert wn_csv["exported_count"] >= 1
+    wn_rows = list(_csv.DictReader(_io.StringIO(wn_csv["content_text"])))
+    assert all(r["Shipping Profile"] in ("0-1 oz", "4-7 oz", "8-11 oz", "12-15 oz", "1-2 lbs", "2-3 lbs", "3-4 lbs", "4-5 lbs", "5-10 lbs", "10-20 lbs", "20+ lbs") for r in wn_rows)
+    with pytest.raises(ValueError):
+        export_marketplace_listings("whatnot", fmt="json", db_path=db_path)
+
+    for disabled_mp in ("goat", "stockx", "grailed", "thredup", "vinted", "vestiaire", "facebook_groups", "reddit_bst"):
+        with pytest.raises(ValueError):
+            export_marketplace_listings(disabled_mp, fmt="csv", db_path=db_path)
+        with pytest.raises(ValueError):
+            export_marketplace_listings(disabled_mp, fmt="json", db_path=db_path)
+
+    # 3. Verify live Reddit subreddit discovery + honest FB search links (NOT fake groups in community_groups)
     monkeypatch.delenv("COMMUNITY_DISCOVERY_OFFLINE", raising=False)
 
     def fake_reddit_search(req, timeout=15.0, **kwargs):
@@ -4174,7 +4164,8 @@ def test_new_marketplaces_fees_exports_and_community_bst_workflow(isolated_env, 
         disc = discover_communities_for_category("Sneakers", db_path=db_path)
         assert disc["status"] == "completed"
         assert disc["reddit_found"] >= 2  # r/SneakerSwapLive + r/sneakermarket
-        assert disc["facebook_found"] >= 1
+        assert disc["facebook_new"] == 0  # Fake /groups/search/ links are never stored as real FB groups
+        assert len(disc["fb_search_links"]) >= 1
 
         # Trigger async background discovery for a brand-new category and wait briefly
         async_job = trigger_category_discovery_async("Video Games", db_path=db_path)
@@ -4187,6 +4178,7 @@ def test_new_marketplaces_fees_exports_and_community_bst_workflow(isolated_env, 
             time.sleep(0.05)
         st = build_community_state(db_path=db_path)
         assert any(g["handle_or_url"] == "r/GameSale" for g in st["groups"])
+        assert not any("facebook.com/groups/search/" in str(g.get("handle_or_url") or "") for g in st["groups"])
 
         # 4. Custom groups attached to category AND to an individual item
         real_item = create_item_record(
@@ -4216,7 +4208,7 @@ def test_new_marketplaces_fees_exports_and_community_bst_workflow(isolated_env, 
         assert cat_grp["id"] in matched_ids
         assert item_grp["id"] in matched_ids
 
-        # 5. Live Reddit OAuth post submission (real item succeeds; demo item strictly blocked!)
+        # 5. Live Reddit OAuth post submission blocks unedited timestamp placeholder, succeeds with real timestamp URL, and blocks demo items!
         toggle_marketplace("reddit_bst", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
         conn = get_connection(db_path)
         conn.execute(
@@ -4226,12 +4218,25 @@ def test_new_marketplaces_fees_exports_and_community_bst_workflow(isolated_env, 
         conn.commit()
 
         reddit_grp = next(g for g in matched_groups if g["handle_or_url"] == "r/sneakermarket")
-        posted = create_or_publish_community_post(real_item["id"], reddit_grp["id"], {"submit_live": True}, db_path=db_path)
+        with pytest.raises(ValueError, match="timestamped photo URL"):
+            create_or_publish_community_post(real_item["id"], reddit_grp["id"], {"submit_live": True}, db_path=db_path)
+
+        posted = create_or_publish_community_post(
+            real_item["id"],
+            reddit_grp["id"],
+            {"submit_live": True, "timestamp_photo_url": "https://imgur.com/a/realTimestamp99"},
+            db_path=db_path,
+        )
         assert posted["post"]["status"] == "posted"
         assert posted["post"]["external_post_id"] == "t3_abc999"
 
         with pytest.raises(PermissionError):
-            create_or_publish_community_post("item-fender-strat-62", reddit_grp["id"], {"submit_live": True}, db_path=db_path)
+            create_or_publish_community_post(
+                "item-fender-strat-62",
+                reddit_grp["id"],
+                {"submit_live": True, "timestamp_photo_url": "https://imgur.com/a/demo"},
+                db_path=db_path,
+            )
 
         # 6. Poll Reddit inbox -> auto-matches post abc999 to real_item and parses $290 offer!
         polled = poll_reddit_bst_messages(db_path=db_path)
@@ -4241,9 +4246,11 @@ def test_new_marketplaces_fees_exports_and_community_bst_workflow(isolated_env, 
         assert int(offer_msg["is_offer"]) == 1
         assert offer_msg["detected_offer_amount"] == 290.0
 
-        # Also test offer parser edge cases directly
+        # Tightened offer parser rejects false positives like bare "PM'd" or "take 2 days"
         assert parse_offer_from_message("", "I'll take it!", asking_price=199.0)["detected_offer_amount"] == 199.0
         assert parse_offer_from_message("", "Just saying cool color!")["is_offer"] is False
+        assert parse_offer_from_message("", "PM'd")["is_offer"] is False
+        assert parse_offer_from_message("", "Will this take 2 days to arrive?")["is_offer"] is False
 
         # 7. Accept Offer -> creates 60-min Paxos Cart Hold + payment/shipping prep + sends Reddit reply
         acc = accept_community_offer(
@@ -4259,13 +4266,14 @@ def test_new_marketplaces_fees_exports_and_community_bst_workflow(isolated_env, 
         it_after = conn.execute("SELECT total_quantity, reserved_quantity FROM items WHERE id = ?", (real_item["id"],)).fetchone()
         assert int(it_after["reserved_quantity"]) == 1
 
-        # 8. Decline & release hold works cleanly, then re-accept and convert to completed Order!
+        # 8. Decline & release hold works cleanly, then re-accept without buyer_zip -> checkout_prefill.ship_zip is "" (never fake "90210")
         dec = decline_community_offer(offer_msg["id"], db_path=db_path)
         assert dec["released_hold"] is True
         it_released = conn.execute("SELECT reserved_quantity FROM items WHERE id = ?", (real_item["id"],)).fetchone()
         assert int(it_released["reserved_quantity"]) == 0
 
-        acc2 = accept_community_offer(offer_msg["id"], {"accepted_price": 295.0, "buyer_zip": "90210"}, db_path=db_path)
+        acc2 = accept_community_offer(offer_msg["id"], {"accepted_price": 295.0}, db_path=db_path)
+        assert acc2["payment_prep"]["checkout_prefill"]["ship_zip"] == ""
         ord_res = create_order_and_materials(
             {
                 **acc2["payment_prep"]["checkout_prefill"],
@@ -4273,6 +4281,7 @@ def test_new_marketplaces_fees_exports_and_community_bst_workflow(isolated_env, 
                 "ship_street": "100 Main St",
                 "ship_city": "Beverly Hills",
                 "ship_state": "CA",
+                "ship_zip": "90210",
             },
             db_path=db_path,
             materials_dir=mats_dir,
@@ -4293,5 +4302,210 @@ def test_new_marketplaces_fees_exports_and_community_bst_workflow(isolated_env, 
     )
     assert fb_ing["ingested"] is True
     assert fb_ing["message"]["detected_offer_amount"] == 1650.0
+
+
+def test_audit_fixes_qa_mode_haversine_pricing_stockx_bonanza_and_smtp(isolated_env, monkeypatch) -> None:
+    """Verify admin-only QA mode, shadow-listing migration cleanup, Haversine USPS zones, EasyPost encryption, live pricing push + global rules, StockX/Bonanza live APIs, 50-state ZIP lookup, and fixed SMTP delivery."""
+    from cryptography.fernet import Fernet
+
+    from app import create_item_record
+    from community_bst import _zip_to_us_state
+    from db import (
+        get_app_settings,
+        get_decrypted_easypost_api_key,
+        init_db,
+        update_app_settings,
+    )
+    from live_sync import (
+        delist_live_marketplace_listing,
+        push_live_price_to_marketplace,
+        push_live_quantity_to_marketplace,
+    )
+    from marketplace_auth import fetch_my_for_sale_listings
+    from marketplaces import toggle_marketplace
+    from materials import try_send_smtp_email
+    from pricing import apply_global_channel_pricing_rule, update_marketplace_pricing_rule
+    from shipping_optimizer import compare_shipping_options, estimate_usps_zone
+
+    db_path, _ = isolated_env
+    fkey = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("TONEVAULT_ENCRYPTION_KEY", fkey)
+
+    # 1. QA/Debug Mode defaults OFF, requires admin role to toggle, and EasyPost key is encrypted write-only
+    s0 = get_app_settings(db_path=db_path)
+    assert s0["qa_debug_mode"] is False
+    assert s0["easypost_configured"] is False
+    assert "easypost_api_key" not in s0
+
+    with pytest.raises(PermissionError, match="Only Administrators"):
+        update_app_settings({"qa_debug_mode": True}, db_path=db_path, is_admin=False)
+
+    s1 = update_app_settings({"qa_debug_mode": True, "easypost_api_key": "EZAK_test_secret_12345"}, db_path=db_path, is_admin=True)
+    assert s1["qa_debug_mode"] is True
+    assert s1["easypost_configured"] is True
+    assert "easypost_api_key" not in s1
+    assert "EZAK_test_secret_12345" not in json.dumps(s1)
+    assert get_decrypted_easypost_api_key(db_path=db_path) == "EZAK_test_secret_12345"
+
+    # Raw DB value is encrypted
+    conn = get_connection(db_path)
+    raw_ep = conn.execute("SELECT easypost_api_key FROM app_settings WHERE user_id = 'default-owner'").fetchone()["easypost_api_key"]
+    assert raw_ep.startswith("enc:v1:")
+    assert "EZAK_test_secret_12345" not in raw_ep
+
+    s2 = update_app_settings({"clear_easypost_api_key": True, "qa_debug_mode": False}, db_path=db_path, is_admin=True)
+    assert s2["easypost_configured"] is False
+    assert s2["qa_debug_mode"] is False
+    assert get_decrypted_easypost_api_key(db_path=db_path) == ""
+
+    # 2. Shadow-listing startup migration converts synthetic active rows to not_listed while preserving real remote listings
+    _attach_remote_listing(conn, "item-fender-strat-62", "poshmark", "POS-A1B2C3D4E5", status="active")
+    _attach_remote_listing(conn, "item-fender-strat-62", "reverb", "88776655", status="active")
+    init_db(db_path)
+    r_pos = conn.execute(
+        "SELECT status, external_listing_id, synced_quantity FROM item_marketplace_listings WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'poshmark'"
+    ).fetchone()
+    r_rev = conn.execute(
+        "SELECT status, external_listing_id FROM item_marketplace_listings WHERE item_id = 'item-fender-strat-62' AND marketplace_id = 'reverb'"
+    ).fetchone()
+    assert r_pos["status"] == "not_listed" and r_pos["external_listing_id"] == "" and r_pos["synced_quantity"] == 0
+    assert r_rev["status"] == "active" and r_rev["external_listing_id"] == "88776655"
+
+    # 3. Haversine USPS Zone accuracy & 50-state ZIP lookup
+    assert estimate_usps_zone("10001", "07030") == 1  # NYC -> Hoboken (~3 miles)
+    assert estimate_usps_zone("98101", "99501") >= 6  # Seattle -> Anchorage (~1,440 miles; old broken math returned 1!)
+    assert estimate_usps_zone("96813", "90001") == 8  # Honolulu -> LA (~2,560 miles)
+    assert estimate_usps_zone("11218", "90210") == 8  # Brooklyn -> Beverly Hills (~2,460 miles)
+    assert _zip_to_us_state("11218") == "NY"
+    assert _zip_to_us_state("37203") == "TN"
+    assert _zip_to_us_state("98101") == "WA"
+    assert _zip_to_us_state("99501") == "AK"
+    assert _zip_to_us_state("96813") == "HI"
+    assert _zip_to_us_state("00901") == "PR"
+
+    # Live EasyPost quotes mark is_verified_live=True when EasyPost API responds
+    with patch(
+        "urllib.request.urlopen",
+        return_value=MockHttpResponse(200, {"rates": [{"carrier": "USPS", "service": "GroundAdvantage", "rate": "11.45", "delivery_days": 3}]}),
+    ):
+        ep_res = compare_shipping_options(5.0, 12.0, 10.0, 4.0, "11218", "90210", "reverb", easypost_api_key="EZAK_live_1")
+    assert ep_res["has_live_rates"] is True
+    assert any(q["is_verified_live"] is True and q["cost"] == 11.45 for q in ep_res["quotes"])
+
+    # 4. StockX API v2 + Bonanza live APIs + Pricing percent_of_base + automatic live push + Global Channel Rule
+    for mp in ("stockx", "bonanza", "reverb"):
+        toggle_marketplace(mp, enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    now = time.time()
+    conn.execute(
+        "INSERT OR REPLACE INTO marketplace_credentials (marketplace_id, auth_mode, access_token, api_key, account_label, verified_at) VALUES ('stockx', 'oauth', 'sx-tok', 'sx-api-key', 'StockX Seller', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO marketplace_credentials (marketplace_id, auth_mode, access_token, api_key, api_secret, account_label, verified_at) VALUES ('bonanza', 'token', 'bz-tok', 'bz-dev', 'bz-cert', 'Bonanza Seller', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('reverb', 'token', 'rv-tok', 'Reverb Seller', ?)",
+        (now,),
+    )
+    conn.commit()
+
+    real_it = create_item_record(
+        {"sku": "LIVE-PR-01", "title": "Nike Dunk Low Panda", "brand": "Nike", "model": "Dunk Low", "category": "Sneakers", "base_price": 200.0, "total_quantity": 1},
+        db_path=db_path,
+    )
+    _attach_remote_listing(conn, real_it["id"], "stockx", "sx-list-999", status="active")
+    _attach_remote_listing(conn, real_it["id"], "bonanza", "77889900", status="active")
+    _attach_remote_listing(conn, real_it["id"], "reverb", "55667788", status="active")
+
+    live_calls = []
+
+    def fake_live_http(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        method = req.get_method()
+        body = req.data.decode("utf-8") if req.data else ""
+        live_calls.append((method, url, body))
+        if "api.stockx.com/v2/selling/listings" in url and method == "GET":
+            return MockHttpResponse(
+                200,
+                {
+                    "hasNextPage": False,
+                    "listings": [
+                        {
+                            "listingId": "sx-list-999",
+                            "status": "ACTIVE",
+                            "amount": "210",
+                            "product": {"title": "Nike Dunk Low Panda", "brand": "Nike", "styleId": "DD1391-100", "urlKey": "nike-dunk-low-panda"},
+                            "variant": {"variantValue": "10"},
+                        }
+                    ],
+                },
+            )
+        if "api.stockx.com/v2/selling/listings/sx-list-999" in url:
+            return MockHttpResponse(200, {"operationId": "op-1"})
+        if "api.bonanza.com/api_requests/secure_request" in url:
+            return MockHttpResponse(200, {"ack": "Success", "reviseFixedPriceItemResponse": {"itemID": "77889900"}})
+        if "api.reverb.com/api/listings/55667788" in url:
+            return MockHttpResponse(200, {"ok": True})
+        raise AssertionError(f"Unexpected live call: {method} {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_live_http):
+        sx_listings = fetch_my_for_sale_listings("stockx", db_path=db_path)
+        assert len(sx_listings) == 1 and sx_listings[0]["remote_id"] == "sx-list-999" and sx_listings[0]["price"] == 210.0
+
+        # Updating pricing rule with percent_of_base immediately pushes live price!
+        pr_res = update_marketplace_pricing_rule(real_it["id"], "stockx", "percent_of_base", percent_of_ref=110.0, db_path=db_path)
+        assert pr_res["resolved_prices"]["stockx"] == 220.0
+        assert sum(1 for p in pr_res["live_price_pushes"] if p.get("pushed")) == 1
+        assert any(m == "PATCH" and "api.stockx.com/v2/selling/listings/sx-list-999" in u and '"amount": "220"' in b for m, u, b in live_calls)
+
+        # Global channel pricing rule applies across all items & pushes live to Bonanza
+        glob = apply_global_channel_pricing_rule("bonanza", pricing_mode="percent_of_base", percent_of_ref=105.0, db_path=db_path)
+        assert glob["updated_items"] >= 1
+        assert glob["live_prices_pushed"] == 1
+        assert any("reviseFixedPriceItemRequest" in b and "210.0" in b for _, u, b in live_calls if "bonanza" in u)
+
+        # StockX & Bonanza delist / qty=0 live calls
+        assert push_live_quantity_to_marketplace("stockx", "sx-list-999", "LIVE-PR-01", 0, item_id=real_it["id"], db_path=db_path)["pushed"] is True
+        assert delist_live_marketplace_listing("bonanza", "77889900", "LIVE-PR-01", item_id=real_it["id"], db_path=db_path)["delisted"] is True
+        assert any(m == "DELETE" and "sx-list-999" in u for m, u, _ in live_calls)
+        assert any("endFixedPriceItemRequest" in b for _, u, b in live_calls if "bonanza" in u)
+
+    # 5. Fixed SMTP delivery passes actual [to_addr] (never []) and skips invalid/.local addresses safely
+    eml_path = db_path.parent / "test_receipt.eml"
+    eml_path.write_text("From: orders@sell.test\r\nTo: buyer@realdomain.org\r\nSubject: Receipt\r\n\r\nHello", encoding="utf-8")
+    sent_rcpts = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=10):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def starttls(self):
+            pass
+
+        def login(self, u, p):
+            pass
+
+        def sendmail(self, frm, rcpts, raw):
+            sent_rcpts.append((frm, rcpts))
+
+    monkeypatch.setenv("SMTP_HOST", "smtp.test.internal")
+    monkeypatch.setenv("SMTP_FROM", "orders@sell.test")
+    with patch("smtplib.SMTP", FakeSMTP):
+        assert try_send_smtp_email(eml_path)["sent"] is True
+    assert sent_rcpts == [("orders@sell.test", ["buyer@realdomain.org"])]
+
+    # Invalid / .example recipient skips cleanly without raising
+    eml_bad = db_path.parent / "test_bad.eml"
+    eml_bad.write_text("From: orders@sell.test\r\nTo: buyer@example.com\r\nSubject: Receipt\r\n\r\nHello", encoding="utf-8")
+    with patch("smtplib.SMTP", side_effect=AssertionError("Should skip @example.com")):
+        assert try_send_smtp_email(eml_bad)["sent"] is False
+
 
 

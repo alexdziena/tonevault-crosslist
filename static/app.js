@@ -73,7 +73,8 @@ const state = {
   inventorySearch: '',
   inventoryBanner: null,
   bulkPublishActivate: false,
-  exportChannel: 'facebook_personal',
+  exportChannel: 'sweetwater',
+  pricingShowDisabledChannels: false,
   offerBannerDismissed: false,
   authConfig: { enabled: false, provider: 'local' },
   supabaseClient: null,
@@ -99,8 +100,19 @@ const state = {
   communityDraftsCache: {},
 };
 
+function isQaDebugMode() {
+  return Boolean(state.data?.settings?.qa_debug_mode);
+}
+
+function getExportChannelMeta(mpId) {
+  const list = state.data?.export_channels || [];
+  return list.find((c) => c.id === mpId) || null;
+}
+
 const EXPORT_JSON_UNSUPPORTED_REASONS = {
   sweetwater: 'Sweetwater Gear Exchange only supports CSV bulk imports — JSON export is not supported.',
+  whatnot: 'Whatnot Seller Hub only supports CSV bulk upload — JSON export is not supported.',
+  poshmark: 'Poshmark Bulk Upload Template only supports CSV — JSON export is not supported.',
 };
 
 const TAB_TITLES = {
@@ -405,6 +417,17 @@ function renderSidebarCounts() {
 
 function renderAll() {
   if (!state.data) return;
+  const qaMode = isQaDebugMode();
+  const qPill = document.getElementById('quorum-pill');
+  if (qPill) qPill.hidden = !qaMode;
+  const consNav = document.getElementById('nav-tab-consistency');
+  if (consNav) consNav.hidden = !qaMode;
+  const footerTxt = document.getElementById('nav-footer-text');
+  if (footerTxt) footerTxt.textContent = qaMode ? 'QA / Debug Mode • Multi-Paxos' : 'SellEverything • Live Sync';
+  if (!qaMode && state.activeTab === 'consistency') {
+    switchTab('inventory');
+    return;
+  }
   renderUserAccountBar();
   renderSidebarCounts();
   renderKPIs();
@@ -420,47 +443,26 @@ function renderAll() {
 }
 
 function renderOfferPromptBanner() {
+  // Removed intrusive cross-tab nag banner; live Reverb/eBay offer actions live in the Offers tab
   const banner = document.getElementById('offer-prompt-banner');
   if (!banner) return;
-  const recs = (state.data.offer_recommendations || []).filter((r) => r.should_prompt);
-  if (!recs.length || state.activeTab === 'offers' || state.offerBannerDismissed) {
-    banner.innerHTML = '';
-    return;
-  }
-  const totalLift = recs.reduce((acc, r) => acc + (r.recommended?.expected_gross_lift || 0), 0);
-  const top = recs[0];
-  const oppWord = recs.length === 1 ? 'opportunity' : 'opportunities';
-  banner.innerHTML = `
-    <div class="offer-prompt-card">
-      <div class="offer-prompt-text">
-        <strong>Gross-Sales Optimizer Prompt:</strong> ${recs.length} optimal Reverb/eBay ${oppWord} ready
-        (<strong>+${money(totalLift)}</strong> est. 7-day lift &bull; Top: <strong>${esc(top.sku)}</strong> via ${esc(top.recommended.action_label)}).
-      </div>
-      <div class="offer-prompt-actions">
-        <md-filled-button id="btn-banner-open-offers" style="--md-filled-button-container-height:32px;">
-          <md-icon slot="icon">local_offer</md-icon>
-          Review &amp; Send Offers
-        </md-filled-button>
-        <button type="button" id="btn-dismiss-offer-banner" class="offer-prompt-dismiss" aria-label="Dismiss offer prompt" title="Dismiss">&times;</button>
-      </div>
-    </div>
-  `;
-  document.getElementById('btn-banner-open-offers').onclick = () => switchTab('offers');
-  document.getElementById('btn-dismiss-offer-banner')?.addEventListener('click', () => {
-    state.offerBannerDismissed = true;
-    renderOfferPromptBanner();
-  });
+  banner.hidden = true;
+  banner.innerHTML = '';
 }
 
 function renderKPIs() {
   const d = state.data;
+  const qaMode = isQaDebugMode();
   const enabledCount = d.marketplaces.filter((m) => m.enabled).length;
   const totalAvailable = d.items.reduce((acc, it) => acc + it.available_quantity, 0);
   const activeHolds = d.paxos.reservations.filter((r) => r.status === 'active').length;
+  const unshippedCount = d.orders.filter((o) => String(o.fulfillment_status || 'unshipped').toLowerCase() !== 'shipped').length;
   const latestToken = d.paxos.recent_decrees.length ? d.paxos.recent_decrees[0].log_index : 0;
 
-  document.getElementById('quorum-pill-text').textContent =
-    `Paxos 3/3 Quorum • Token #${latestToken}`;
+  const qText = document.getElementById('quorum-pill-text');
+  if (qText) {
+    qText.textContent = `QA Mode • Paxos 3/3 Quorum • Token #${latestToken}`;
+  }
 
   document.getElementById('kpi-strip').innerHTML = `
     <div class="kpi-card">
@@ -473,15 +475,23 @@ function renderKPIs() {
       <div class="kpi-value">${totalAvailable}</div>
       <div class="kpi-sub">${d.items.length} unique SKUs cataloged</div>
     </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Active 60-Min Cart Holds</div>
-      <div class="kpi-value">${activeHolds}</div>
-      <div class="kpi-sub">Auto-restores +1 after 60m expiry</div>
-    </div>
+    ${
+      qaMode
+        ? `<div class="kpi-card">
+             <div class="kpi-label">Active 60-Min Cart Holds (QA)</div>
+             <div class="kpi-value">${activeHolds}</div>
+             <div class="kpi-sub">Auto-restores +1 after 60m expiry</div>
+           </div>`
+        : `<div class="kpi-card">
+             <div class="kpi-label">Awaiting Shipment</div>
+             <div class="kpi-value">${unshippedCount}</div>
+             <div class="kpi-sub">${activeHolds ? `${activeHolds} active item hold(s)` : 'Paid orders needing tracking'}</div>
+           </div>`
+    }
     <div class="kpi-card">
       <div class="kpi-label">Orders Fulfilled</div>
       <div class="kpi-value">${d.orders.length}</div>
-      <div class="kpi-sub">PDF Labels, Inserts, Receipts &amp; Email</div>
+      <div class="kpi-sub">${qaMode ? 'Labels, Inserts, Receipts &amp; EML (QA)' : 'Synced &amp; direct sales history'}</div>
     </div>
   `;
 }
@@ -500,6 +510,7 @@ function renderMarketplaces() {
   const mps = state.data.marketplaces;
   const primary = mps.filter((m) => m.is_primary);
   const additional = mps.filter((m) => !m.is_primary);
+  const qaMode = isQaDebugMode();
 
   const renderCard = (mp) => {
     const bd = mp.disclosure.sample_cash_breakdown;
@@ -514,7 +525,7 @@ function renderMarketplaces() {
                <option value="gift_card" ${mp.payout_mode === 'gift_card' ? 'selected' : ''}>Sweetwater Gift Card (0% fee)</option>
              </select>
            </label>`
-        : mp.id === 'facebook'
+        : mp.id === 'facebook' || mp.id === 'facebook_personal'
         ? `<label class="native-select-wrap" style="min-width:170px;">
              <span>Selling Mode</span>
              <select class="mp-payout-select" data-mp="${esc(mp.id)}">
@@ -525,6 +536,28 @@ function renderMarketplaces() {
         : '';
 
     const hiddenCount = (bd.hidden_fees || []).length;
+    const expMeta = getExportChannelMeta(mp.id);
+    const channelModeBadge = mp.auth?.authenticated
+      ? `<span class="badge badge-success">Signed in: ${esc(mp.auth.account_label)}</span>${
+          mp.auth?.has_refresh_token ? `<span class="badge badge-primary">Auto-Refresh ON</span>` : ''
+        }`
+      : mp.auth?.spec?.supports_live_api
+      ? `<span class="badge badge-warning">Seller API Not Authenticated</span>`
+      : mp.id === 'facebook_personal'
+      ? `<span class="badge badge-primary">Chrome Extension + 1-Click Copy</span>`
+      : mp.id === 'facebook_groups'
+      ? `<span class="badge badge-primary">Community BST Tab + Extension</span>`
+      : expMeta?.csv_enabled
+      ? `<span class="badge badge-secondary">CSV Bulk Uploader</span>`
+      : `<span class="badge badge-secondary">Fee Tracker &amp; Guided Copy</span>`;
+
+    const metaBizWarning =
+      mp.id === 'facebook'
+        ? `<div style="margin-top:8px;padding:7px 10px;border-radius:8px;background:var(--md-sys-color-warning-container);color:var(--md-sys-color-on-warning-container);font-size:12px;">
+             <strong>Business Catalogs Only:</strong> For Meta Business Shops &amp; Catalog Ads — does <em>not</em> post to personal Facebook Marketplace. Use <strong>Facebook Marketplace (Personal)</strong> above for personal listings.
+           </div>`
+        : '';
+
     return `
       <div class="m3-card ${mp.enabled ? 'enabled-card' : ''}">
         <div class="card-top">
@@ -532,7 +565,7 @@ function renderMarketplaces() {
             <div class="mp-title-row">
               <span class="mp-name">${esc(mp.name)}</span>
             </div>
-            <div class="mp-domain">${esc(mp.domain)} &bull; ${mp.is_primary ? 'Primary' : 'Free-to-List'}</div>
+            <div class="mp-domain">${esc(mp.domain)} &bull; ${mp.is_primary ? 'Primary' : 'Additional'}</div>
           </div>
           <div class="card-top-right">
             ${mp.enabled ? '<span class="badge badge-success">LIVE</span>' : '<span class="badge badge-secondary">OFF</span>'}
@@ -544,6 +577,8 @@ function renderMarketplaces() {
             ></md-switch>
           </div>
         </div>
+
+        ${metaBizWarning}
 
         <div class="fee-box">
           <div class="fee-headline">
@@ -559,21 +594,15 @@ function renderMarketplaces() {
             Alt scenario (${esc(alt.payout_mode === 'gift_card' ? 'Gift Card' : alt.payout_mode === 'local_cash' ? 'Local Cash' : 'Worst-case/Other Gear')}):
             ${money(alt.total_fees)} (${alt.effective_fee_pct}%)
           </div>` : ''}
-          ${hiddenCount ? `<details class="fee-notes-details" ${mp.enabled ? '' : 'open'}>
+          ${hiddenCount ? `<details class="fee-notes-details">
             <summary>Fee traps &amp; terms (${hiddenCount})</summary>
             <ul class="hidden-fee-list">${hiddenItems}</ul>
           </details>` : ''}
         </div>
 
         <div class="btn-row">
-          ${feasibilityBadge(mp.cart_feasibility)}
-          ${mp.auth?.authenticated
-            ? `<span class="badge badge-success">Signed in: ${esc(mp.auth.account_label)}</span>${
-                mp.auth?.has_refresh_token ? `<span class="badge badge-primary">Auto-Refresh ON</span>` : ''
-              }`
-            : mp.auth?.spec?.supports_live_api
-            ? `<span class="badge badge-warning">Seller API Not Authenticated</span>`
-            : `<span class="badge badge-secondary">CSV/JSON Export Only</span>`}
+          ${qaMode ? feasibilityBadge(mp.cart_feasibility) : ''}
+          ${channelModeBadge}
         </div>
         <div class="feasibility-note">${esc(mp.cart_feasibility_note)}</div>
 
@@ -607,7 +636,7 @@ function renderMarketplaces() {
     <div class="section-header">
       <div>
         <h2>Primary Marketplaces</h2>
-        <div class="section-sub">Before enabling any channel, review the complete commission &amp; hidden-fee disclosure dialog.</div>
+        <div class="section-sub">Core crosslisting channels. First-time enablement displays the complete fee breakdown; previously acknowledged channels toggle in 1 click.</div>
       </div>
     </div>
     <div class="cards-grid cards-grid-primary">${primary.map(renderCard).join('')}</div>
@@ -615,7 +644,7 @@ function renderMarketplaces() {
     <div class="section-header" style="margin-top:28px;">
       <div>
         <h2>Additional Free-to-List Commission Marketplaces</h2>
-        <div class="section-sub">Verified free-to-list resale platforms with transparent shipped vs. local fee breakdowns.</div>
+        <div class="section-sub">Verified resale platforms with accurate 2026 fee calculators, CSV uploaders where supported, and live API connectors.</div>
       </div>
     </div>
     <div class="cards-grid">${additional.map(renderCard).join('')}</div>
@@ -625,10 +654,26 @@ function renderMarketplaces() {
     sw.addEventListener('change', async (e) => {
       const mpId = e.target.dataset.mp;
       const wantEnable = e.target.selected;
+      const mpObj = mps.find((m) => m.id === mpId);
       if (wantEnable) {
-        // Revert visual state until fee disclosure is explicitly accepted
-        e.target.selected = false;
-        await openFeeDisclosureDialog(mpId);
+        if (mpObj && mpObj.fee_disclosure_accepted) {
+          try {
+            const res = await api(`/api/marketplaces/${mpId}/toggle`, {
+              method: 'POST',
+              body: JSON.stringify({ enabled: true, accepted_fee_disclosure: true }),
+            });
+            state.data = res.state;
+            renderAll();
+            showSnackbar(`Enabled ${res.marketplace.name}`);
+          } catch (err) {
+            e.target.selected = false;
+            showSnackbar(err.message, true);
+          }
+        } else {
+          // Revert visual state until first-time fee disclosure is explicitly accepted
+          e.target.selected = false;
+          await openFeeDisclosureDialog(mpId);
+        }
       } else {
         try {
           const res = await api(`/api/marketplaces/${mpId}/toggle`, {
@@ -938,7 +983,9 @@ function renderInventory() {
                 : '<span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Not listed</span>';
             const syncMeta =
               ch.enabled && ch.is_live_remote
-                ? `<div class="mono" style="color:var(--md-sys-color-on-surface-variant);" title="Synced attribute revision ${ch.synced_attribute_revision} • Paxos fencing token ${ch.last_fencing_token}">r${ch.synced_attribute_revision} &middot; t${ch.last_fencing_token}</div>`
+                ? isQaDebugMode()
+                  ? `<div class="mono" style="color:var(--md-sys-color-on-surface-variant);" title="Synced attribute revision ${ch.synced_attribute_revision} • Paxos fencing token ${ch.last_fencing_token}">r${ch.synced_attribute_revision} &middot; t${ch.last_fencing_token}</div>`
+                  : `<div style="font-size:11px;color:var(--md-sys-color-on-surface-variant);">Live synced</div>`
                 : `<div style="font-size:11px;color:var(--md-sys-color-on-surface-variant);">Not synced</div>`;
             return `
               <tr>
@@ -1049,10 +1096,14 @@ function renderInventory() {
                   <md-icon slot="icon">shopping_bag</md-icon>
                   Sell
                 </md-filled-tonal-button>
-                <md-text-button class="btn-sim-ext-edit" data-item="${esc(item.id)}" title="Simulate External Marketplace Edit" style="--md-text-button-container-height:32px;">
-                  <md-icon slot="icon">cloud_sync</md-icon>
-                  Sim Edit
-                </md-text-button>
+                ${
+                  isQaDebugMode()
+                    ? `<md-text-button class="btn-sim-ext-edit" data-item="${esc(item.id)}" title="QA/Debug Mode: Simulate External Marketplace Edit" style="--md-text-button-container-height:32px;">
+                         <md-icon slot="icon">cloud_sync</md-icon>
+                         Sim Edit (QA)
+                       </md-text-button>`
+                    : ''
+                }
                 <md-icon-button class="btn-delete-sku danger-icon-btn" data-sku="${esc(item.sku)}" aria-label="Delete SKU ${esc(item.sku)}" title="Delete SKU ${esc(item.sku)}">
                   <md-icon>delete</md-icon>
                 </md-icon-button>
@@ -1278,33 +1329,45 @@ function renderInventory() {
       <div class="inv-cmd-row">
         <div class="inv-cmd-group">
           <span class="inv-cmd-label"><span class="material-symbols-rounded" aria-hidden="true" style="font-size:16px;">ios_share</span> Export</span>
-          <select id="export-channel-select" aria-label="Marketplace export format" class="inline-input" style="width:auto;min-width:195px;padding:6px 10px;font-size:12.5px;" ${allItems.length ? '' : 'disabled'}>
-            <option value="facebook_personal" ${state.exportChannel === 'facebook_personal' ? 'selected' : ''}>Facebook Marketplace (Personal)</option>
-            <option value="facebook_groups" ${state.exportChannel === 'facebook_groups' ? 'selected' : ''}>Facebook Buy/Sell/Trade Groups</option>
-            <option value="reddit_bst" ${state.exportChannel === 'reddit_bst' ? 'selected' : ''}>Reddit Buy/Sell/Trade Subreddits</option>
-            <option value="goat" ${state.exportChannel === 'goat' ? 'selected' : ''}>GOAT</option>
-            <option value="whatnot" ${state.exportChannel === 'whatnot' ? 'selected' : ''}>Whatnot</option>
-            <option value="stockx" ${state.exportChannel === 'stockx' ? 'selected' : ''}>StockX</option>
-            <option value="grailed" ${state.exportChannel === 'grailed' ? 'selected' : ''}>Grailed</option>
-            <option value="thredup" ${state.exportChannel === 'thredup' ? 'selected' : ''}>ThredUp</option>
-            <option value="vinted" ${state.exportChannel === 'vinted' ? 'selected' : ''}>Vinted</option>
-            <option value="vestiaire" ${state.exportChannel === 'vestiaire' ? 'selected' : ''}>Vestiaire Collective</option>
-            <option value="mercari" ${state.exportChannel === 'mercari' ? 'selected' : ''}>Mercari</option>
-            <option value="offerup" ${state.exportChannel === 'offerup' ? 'selected' : ''}>OfferUp (Local Pickup)</option>
-            <option value="poshmark" ${state.exportChannel === 'poshmark' ? 'selected' : ''}>Poshmark</option>
-            <option value="depop" ${state.exportChannel === 'depop' ? 'selected' : ''}>Depop</option>
-            <option value="sweetwater" ${state.exportChannel === 'sweetwater' ? 'selected' : ''}>Sweetwater Gear Exchange</option>
-          </select>
-          <md-outlined-button id="btn-export-channel-csv" ${allItems.length ? '' : 'disabled'} style="--md-outlined-button-container-height:32px;">
-            <md-icon slot="icon">table_view</md-icon>
-            ${selectedCount ? `Export CSV (${selectedCount})` : 'Export All CSV'}
-          </md-outlined-button>
-          <span id="export-json-btn-wrap" class="tooltip-wrap" title="${esc(EXPORT_JSON_UNSUPPORTED_REASONS[state.exportChannel] || '')}" data-tooltip="${esc(EXPORT_JSON_UNSUPPORTED_REASONS[state.exportChannel] || '')}">
-            <md-outlined-button id="btn-export-channel-json" ${(!allItems.length || EXPORT_JSON_UNSUPPORTED_REASONS[state.exportChannel]) ? 'disabled' : ''} title="${esc(EXPORT_JSON_UNSUPPORTED_REASONS[state.exportChannel] || '')}" style="--md-outlined-button-container-height:32px;">
-              <md-icon slot="icon">data_object</md-icon>
-              ${selectedCount ? `Export JSON (${selectedCount})` : 'Export All JSON'}
-            </md-outlined-button>
-          </span>
+          ${(() => {
+            const exportChannels = state.data.export_channels || [
+              { id: 'sweetwater', label: 'Sweetwater Gear Exchange (CSV Uploader)', csv_enabled: true, json_enabled: false, upload_disabled_reason: '', json_disabled_reason: EXPORT_JSON_UNSUPPORTED_REASONS.sweetwater || '' },
+              { id: 'whatnot', label: 'Whatnot Seller Hub (CSV Uploader)', csv_enabled: true, json_enabled: false, upload_disabled_reason: '', json_disabled_reason: EXPORT_JSON_UNSUPPORTED_REASONS.whatnot || '' },
+              { id: 'poshmark', label: 'Poshmark Bulk Upload (CSV Template)', csv_enabled: true, json_enabled: false, upload_disabled_reason: '', json_disabled_reason: EXPORT_JSON_UNSUPPORTED_REASONS.poshmark || '' },
+              { id: 'generic', label: 'Generic Inventory Backup (CSV / JSON)', csv_enabled: true, json_enabled: true, upload_disabled_reason: '', json_disabled_reason: '' },
+            ];
+            if (!exportChannels.some((c) => c.id === state.exportChannel)) {
+              state.exportChannel = exportChannels[0]?.id || 'sweetwater';
+            }
+            const curMeta = exportChannels.find((c) => c.id === state.exportChannel) || exportChannels[0];
+            const csvReason = curMeta?.csv_enabled ? '' : (curMeta?.upload_disabled_reason || 'This marketplace has no bulk CSV uploader.');
+            const jsonReason = curMeta?.json_enabled ? '' : (curMeta?.json_disabled_reason || curMeta?.upload_disabled_reason || EXPORT_JSON_UNSUPPORTED_REASONS[state.exportChannel] || 'JSON export is not supported for this marketplace.');
+            const supportedOpts = exportChannels.filter((c) => c.csv_enabled || c.json_enabled);
+            const disabledOpts = exportChannels.filter((c) => !c.csv_enabled && !c.json_enabled);
+            return `
+              <select id="export-channel-select" aria-label="Marketplace export format" class="inline-input" style="width:auto;min-width:235px;padding:6px 10px;font-size:12.5px;" ${allItems.length ? '' : 'disabled'}>
+                <optgroup label="Supported Uploaders &amp; Backup">
+                  ${supportedOpts.map((c) => `<option value="${esc(c.id)}" ${state.exportChannel === c.id ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}
+                </optgroup>
+                ${disabledOpts.length ? `
+                <optgroup label="No Bulk Uploader (Export Disabled)">
+                  ${disabledOpts.map((c) => `<option value="${esc(c.id)}" ${state.exportChannel === c.id ? 'selected' : ''}>${esc(c.label)} (No Bulk Uploader)</option>`).join('')}
+                </optgroup>` : ''}
+              </select>
+              <span id="export-csv-btn-wrap" class="tooltip-wrap" title="${esc(csvReason)}" data-tooltip="${esc(csvReason)}">
+                <md-outlined-button id="btn-export-channel-csv" ${(!allItems.length || !curMeta?.csv_enabled) ? 'disabled' : ''} title="${esc(csvReason)}" style="--md-outlined-button-container-height:32px;">
+                  <md-icon slot="icon">table_view</md-icon>
+                  ${selectedCount ? `Export CSV (${selectedCount})` : 'Export All CSV'}
+                </md-outlined-button>
+              </span>
+              <span id="export-json-btn-wrap" class="tooltip-wrap" title="${esc(jsonReason)}" data-tooltip="${esc(jsonReason)}">
+                <md-outlined-button id="btn-export-channel-json" ${(!allItems.length || !curMeta?.json_enabled) ? 'disabled' : ''} title="${esc(jsonReason)}" style="--md-outlined-button-container-height:32px;">
+                  <md-icon slot="icon">data_object</md-icon>
+                  ${selectedCount ? `Export JSON (${selectedCount})` : 'Export All JSON'}
+                </md-outlined-button>
+              </span>
+            `;
+          })()}
         </div>
         ${
           mpById.facebook_personal?.enabled
@@ -1673,31 +1736,56 @@ function renderInventory() {
   });
 
   const exportSelect = document.getElementById('export-channel-select');
+  const exportCsvBtn = document.getElementById('btn-export-channel-csv');
+  const exportCsvWrap = document.getElementById('export-csv-btn-wrap');
   const exportJsonBtn = document.getElementById('btn-export-channel-json');
   const exportJsonWrap = document.getElementById('export-json-btn-wrap');
-  const syncExportJsonState = () => {
-    const mpId = exportSelect?.value || 'facebook_personal';
+  const syncExportButtonState = () => {
+    const mpId = exportSelect?.value || 'sweetwater';
     state.exportChannel = mpId;
-    const unsupportedReason = EXPORT_JSON_UNSUPPORTED_REASONS[mpId] || '';
+    const meta = getExportChannelMeta(mpId);
+    const csvEnabled = meta ? Boolean(meta.csv_enabled) : true;
+    const jsonEnabled = meta ? Boolean(meta.json_enabled) : !EXPORT_JSON_UNSUPPORTED_REASONS[mpId];
+    const csvReason = csvEnabled ? '' : (meta?.upload_disabled_reason || 'This marketplace has no bulk CSV uploader.');
+    const jsonReason = jsonEnabled
+      ? ''
+      : (meta?.json_disabled_reason || meta?.upload_disabled_reason || EXPORT_JSON_UNSUPPORTED_REASONS[mpId] || 'JSON export is not supported for this marketplace.');
+    if (exportCsvBtn) {
+      exportCsvBtn.disabled = !allItems.length || !csvEnabled;
+      exportCsvBtn.title = csvReason;
+    }
+    if (exportCsvWrap) {
+      exportCsvWrap.title = csvReason;
+      exportCsvWrap.dataset.tooltip = csvReason;
+    }
     if (exportJsonBtn) {
-      exportJsonBtn.disabled = !allItems.length || Boolean(unsupportedReason);
-      exportJsonBtn.title = unsupportedReason;
+      exportJsonBtn.disabled = !allItems.length || !jsonEnabled;
+      exportJsonBtn.title = jsonReason;
     }
     if (exportJsonWrap) {
-      exportJsonWrap.title = unsupportedReason;
-      exportJsonWrap.dataset.tooltip = unsupportedReason;
+      exportJsonWrap.title = jsonReason;
+      exportJsonWrap.dataset.tooltip = jsonReason;
     }
   };
-  exportSelect?.addEventListener('change', syncExportJsonState);
-  syncExportJsonState();
+  exportSelect?.addEventListener('change', syncExportButtonState);
+  syncExportButtonState();
 
-  document.getElementById('btn-export-channel-csv').addEventListener('click', () => {
+  document.getElementById('btn-export-channel-csv')?.addEventListener('click', () => {
     const mpId = document.getElementById('export-channel-select').value;
+    const meta = getExportChannelMeta(mpId);
+    if (meta && !meta.csv_enabled) {
+      showSnackbar(meta.upload_disabled_reason || 'CSV export disabled for this channel.', true);
+      return;
+    }
     exportMarketplaceListings(mpId, 'csv');
   });
-  document.getElementById('btn-export-channel-json').addEventListener('click', () => {
+  document.getElementById('btn-export-channel-json')?.addEventListener('click', () => {
     const mpId = document.getElementById('export-channel-select').value;
-    if (EXPORT_JSON_UNSUPPORTED_REASONS[mpId]) return;
+    const meta = getExportChannelMeta(mpId);
+    if ((meta && !meta.json_enabled) || (!meta && EXPORT_JSON_UNSUPPORTED_REASONS[mpId])) {
+      showSnackbar(meta?.json_disabled_reason || meta?.upload_disabled_reason || EXPORT_JSON_UNSUPPORTED_REASONS[mpId] || 'JSON export disabled for this channel.', true);
+      return;
+    }
     exportMarketplaceListings(mpId, 'json');
   });
   document.getElementById('btn-open-fb-sync')?.addEventListener('click', openFacebookSyncLinksModal);
@@ -2150,31 +2238,87 @@ function openItemDialog(itemId = null) {
 
 function openPricingDialog(itemId) {
   const item = state.data.items.find((i) => i.id === itemId);
+  if (!item) return;
   document.getElementById('pricing-dialog-title').textContent = `Channel Pricing — ${item.title}`;
 
-  const rows = item.channels
+  const enabledChannels = item.channels.filter((ch) => ch.enabled);
+  const visibleChannels = state.pricingShowDisabledChannels
+    ? item.channels
+    : (enabledChannels.length ? enabledChannels : item.channels.slice(0, 4));
+  const hiddenCount = Math.max(0, item.channels.length - visibleChannels.length);
+
+  const globalMpOptions = (enabledChannels.length ? enabledChannels : item.channels)
+    .map((ch) => `<option value="${esc(ch.marketplace_id)}">${esc(ch.marketplace_name)}</option>`)
+    .join('');
+
+  const globalBarHtml = `
+    <div class="m3-card" style="padding:12px 14px;margin-bottom:12px;border-color:rgba(62,207,142,0.35);">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <div>
+          <strong style="font-size:13px;">Global Channel Markup (All Inventory SKUs)</strong>
+          <div style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);">Apply a % of Base Price rule across every non-demo SKU for a channel and push live prices immediately.</div>
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:8px;">
+        <label class="native-select-wrap" style="min-width:170px;flex:1;">
+          <span>Channel</span>
+          <select id="global-pr-mp">${globalMpOptions}</select>
+        </label>
+        <label class="native-select-wrap" style="width:140px;">
+          <span>% of Base Price</span>
+          <input type="number" step="0.5" min="10" max="500" id="global-pr-pct" class="inline-input" value="108" />
+        </label>
+        <md-filled-tonal-button id="btn-apply-global-pr" style="--md-filled-tonal-button-container-height:34px;">
+          <md-icon slot="icon">auto_fix_high</md-icon>
+          Apply to All SKUs &amp; Push Live
+        </md-filled-tonal-button>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+      <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;">
+        <input type="checkbox" id="pr-show-disabled-cb" ${state.pricingShowDisabledChannels ? 'checked' : ''} />
+        Show disabled channels ${hiddenCount ? `(${hiddenCount} hidden)` : ''}
+      </label>
+      <md-filled-button id="btn-save-all-pr" style="--md-filled-button-container-height:34px;">
+        <md-icon slot="icon">publish</md-icon>
+        Save All &amp; Push Live
+      </md-filled-button>
+    </div>
+  `;
+
+  const rows = visibleChannels
     .map((ch) => {
       const otherMps = state.data.marketplaces.filter((m) => m.id !== ch.marketplace_id);
+      const mode = ch.pricing_mode || 'match_base';
+      const showFixed = mode === 'fixed';
+      const showRef = mode === 'percent_of_marketplace';
+      const showPct = mode === 'percent_of_marketplace' || mode === 'percent_of_base';
+      const pctLabel = mode === 'percent_of_base' ? '% of Base Price' : '% of Reference Channel';
       return `
-        <div class="m3-card" style="padding:14px;margin-bottom:10px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <strong>${esc(ch.marketplace_name)} ${ch.enabled ? '(Enabled)' : '(Off)'}</strong>
+        <div class="m3-card pr-channel-card" data-mp="${esc(ch.marketplace_id)}" style="padding:14px;margin-bottom:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+            <div>
+              <strong>${esc(ch.marketplace_name)}</strong>
+              <span class="badge ${ch.enabled ? 'badge-success' : 'badge-secondary'}" style="margin-left:6px;">${ch.enabled ? 'Enabled' : 'Off'}</span>
+              ${ch.is_live_remote ? '<span class="badge badge-primary" style="margin-left:4px;">Live Remote</span>' : ''}
+            </div>
             <span class="badge badge-primary">Resolved: ${money(ch.resolved_price)} | Est. Fees: ${money(ch.estimated_fees.total_fees)}</span>
           </div>
           <div class="form-grid" style="margin-top:8px;">
             <label class="native-select-wrap">
               <span>Pricing Mode</span>
               <select class="pr-mode" data-mp="${esc(ch.marketplace_id)}">
-                <option value="match_base" ${ch.pricing_mode === 'match_base' ? 'selected' : ''}>Match Base (${money(item.base_price)})</option>
-                <option value="fixed" ${ch.pricing_mode === 'fixed' ? 'selected' : ''}>Custom Fixed Price ($)</option>
-                <option value="percent_of_marketplace" ${ch.pricing_mode === 'percent_of_marketplace' ? 'selected' : ''}>% of Another Marketplace</option>
+                <option value="match_base" ${mode === 'match_base' ? 'selected' : ''}>Match Base (${money(item.base_price)})</option>
+                <option value="percent_of_base" ${mode === 'percent_of_base' ? 'selected' : ''}>% of Base Price (Markup / Discount)</option>
+                <option value="fixed" ${mode === 'fixed' ? 'selected' : ''}>Custom Fixed Price ($)</option>
+                <option value="percent_of_marketplace" ${mode === 'percent_of_marketplace' ? 'selected' : ''}>% of Another Marketplace</option>
               </select>
             </label>
-            <label class="native-select-wrap">
+            <label class="native-select-wrap pr-fixed-wrap" data-mp="${esc(ch.marketplace_id)}" style="${showFixed ? '' : 'display:none;'}">
               <span>Fixed Price ($)</span>
               <input type="number" step="0.01" class="inline-input pr-fixed" data-mp="${esc(ch.marketplace_id)}" value="${ch.custom_price ?? item.base_price}" />
             </label>
-            <label class="native-select-wrap">
+            <label class="native-select-wrap pr-ref-wrap" data-mp="${esc(ch.marketplace_id)}" style="${showRef ? '' : 'display:none;'}">
               <span>Reference Marketplace</span>
               <select class="pr-ref" data-mp="${esc(ch.marketplace_id)}">
                 ${otherMps
@@ -2182,46 +2326,139 @@ function openPricingDialog(itemId) {
                   .join('')}
               </select>
             </label>
-            <label class="native-select-wrap">
-              <span>Percentage (%)</span>
-              <input type="number" step="0.1" class="inline-input pr-pct" data-mp="${esc(ch.marketplace_id)}" value="${ch.percent_of_ref ?? 105}" />
+            <label class="native-select-wrap pr-pct-wrap" data-mp="${esc(ch.marketplace_id)}" style="${showPct ? '' : 'display:none;'}">
+              <span class="pr-pct-label">${esc(pctLabel)}</span>
+              <input type="number" step="0.5" class="inline-input pr-pct" data-mp="${esc(ch.marketplace_id)}" value="${ch.percent_of_ref ?? 105}" />
             </label>
           </div>
-          <div style="display:flex;justify-content:flex-end;">
-            <md-filled-tonal-button class="btn-save-pr" data-mp="${esc(ch.marketplace_id)}">Apply Rule</md-filled-tonal-button>
+          <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+            <md-filled-tonal-button class="btn-save-pr" data-mp="${esc(ch.marketplace_id)}">Apply &amp; Push Live</md-filled-tonal-button>
           </div>
         </div>
       `;
     })
     .join('');
 
-  document.getElementById('pricing-dialog-body').innerHTML = rows;
+  document.getElementById('pricing-dialog-body').innerHTML = globalBarHtml + rows;
+
+  const syncCardVisibility = (mpId) => {
+    const mode = document.querySelector(`.pr-mode[data-mp="${mpId}"]`)?.value || 'match_base';
+    const fixedWrap = document.querySelector(`.pr-fixed-wrap[data-mp="${mpId}"]`);
+    const refWrap = document.querySelector(`.pr-ref-wrap[data-mp="${mpId}"]`);
+    const pctWrap = document.querySelector(`.pr-pct-wrap[data-mp="${mpId}"]`);
+    const pctLbl = pctWrap?.querySelector('.pr-pct-label');
+    if (fixedWrap) fixedWrap.style.display = mode === 'fixed' ? '' : 'none';
+    if (refWrap) refWrap.style.display = mode === 'percent_of_marketplace' ? '' : 'none';
+    if (pctWrap) pctWrap.style.display = (mode === 'percent_of_marketplace' || mode === 'percent_of_base') ? '' : 'none';
+    if (pctLbl) pctLbl.textContent = mode === 'percent_of_base' ? '% of Base Price' : '% of Reference Channel';
+  };
+
+  document.querySelectorAll('.pr-mode').forEach((sel) => {
+    sel.addEventListener('change', () => syncCardVisibility(sel.dataset.mp));
+  });
+
+  document.getElementById('pr-show-disabled-cb')?.addEventListener('change', (e) => {
+    state.pricingShowDisabledChannels = Boolean(e.target.checked);
+    openPricingDialog(itemId);
+  });
+
+  const buildPayloadForMp = (mpId) => {
+    const mode = document.querySelector(`.pr-mode[data-mp="${mpId}"]`).value;
+    const fixed = document.querySelector(`.pr-fixed[data-mp="${mpId}"]`).value;
+    const refMp = document.querySelector(`.pr-ref[data-mp="${mpId}"]`).value;
+    const pct = document.querySelector(`.pr-pct[data-mp="${mpId}"]`).value;
+    return {
+      pricing_mode: mode,
+      custom_price: mode === 'fixed' ? Number(fixed) : null,
+      ref_marketplace_id: mode === 'percent_of_marketplace' ? refMp : null,
+      percent_of_ref: (mode === 'percent_of_marketplace' || mode === 'percent_of_base') ? Number(pct) : null,
+    };
+  };
+
   document.querySelectorAll('.btn-save-pr').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const mpId = btn.dataset.mp;
-      const mode = document.querySelector(`.pr-mode[data-mp="${mpId}"]`).value;
-      const fixed = document.querySelector(`.pr-fixed[data-mp="${mpId}"]`).value;
-      const refMp = document.querySelector(`.pr-ref[data-mp="${mpId}"]`).value;
-      const pct = document.querySelector(`.pr-pct[data-mp="${mpId}"]`).value;
+      setBtnBusy(btn, true, 'Saving...');
       try {
         const res = await api(`/api/items/${itemId}/pricing/${mpId}`, {
           method: 'PUT',
-          body: JSON.stringify({
-            pricing_mode: mode,
-            custom_price: mode === 'fixed' ? Number(fixed) : null,
-            ref_marketplace_id: mode === 'percent_of_marketplace' ? refMp : null,
-            percent_of_ref: mode === 'percent_of_marketplace' ? Number(pct) : null,
-          }),
+          body: JSON.stringify(buildPayloadForMp(mpId)),
         });
         state.data = res.state;
         openPricingDialog(itemId);
         renderAll();
-        showSnackbar(`Updated ${mpId} price to ${money(res.resolved_prices[mpId])}`);
+        const pushes = res.live_price_pushes || [];
+        const pushed = pushes.filter((p) => p.pushed).length;
+        const errs = pushes.filter((p) => p.error).length;
+        const syncNote = pushed ? ` (pushed live to ${pushed} channel${pushed > 1 ? 's' : ''})` : errs ? ` (saved locally; ${errs} live push error)` : '';
+        showSnackbar(`Updated ${mpId} price to ${money(res.resolved_prices[mpId])}${syncNote}`, errs > 0);
       } catch (err) {
+        setBtnBusy(btn, false);
         showSnackbar(err.message, true);
       }
     });
   });
+
+  document.getElementById('btn-save-all-pr')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btn-save-all-pr');
+    const mpIds = Array.from(document.querySelectorAll('.pr-channel-card')).map((el) => el.dataset.mp);
+    setBtnBusy(btn, true, 'Saving All...');
+    let totalPushed = 0;
+    let totalErrors = 0;
+    try {
+      let lastRes = null;
+      for (const mpId of mpIds) {
+        lastRes = await api(`/api/items/${itemId}/pricing/${mpId}`, {
+          method: 'PUT',
+          body: JSON.stringify(buildPayloadForMp(mpId)),
+        });
+        const pushes = lastRes.live_price_pushes || [];
+        totalPushed += pushes.filter((p) => p.pushed).length;
+        totalErrors += pushes.filter((p) => p.error).length;
+      }
+      if (lastRes?.state) state.data = lastRes.state;
+      openPricingDialog(itemId);
+      renderAll();
+      showSnackbar(
+        `Saved ${mpIds.length} channel rule(s)${totalPushed ? ` • Pushed live to ${totalPushed} listing(s)` : ''}${totalErrors ? ` • ${totalErrors} live error(s)` : ''}.`,
+        totalErrors > 0
+      );
+    } catch (err) {
+      setBtnBusy(btn, false);
+      showSnackbar(err.message, true);
+    }
+  });
+
+  document.getElementById('btn-apply-global-pr')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btn-apply-global-pr');
+    const mpId = document.getElementById('global-pr-mp')?.value;
+    const pct = Number(document.getElementById('global-pr-pct')?.value || 100);
+    if (!mpId) return;
+    setBtnBusy(btn, true, 'Applying...');
+    try {
+      const res = await api('/api/pricing/global-channel', {
+        method: 'POST',
+        body: JSON.stringify({
+          marketplace_id: mpId,
+          pricing_mode: 'percent_of_base',
+          percent_of_ref: pct,
+          push_live: true,
+        }),
+      });
+      state.data = res.state;
+      openPricingDialog(itemId);
+      renderAll();
+      const errCount = (res.errors || []).length;
+      showSnackbar(
+        `Applied ${pct}% of Base Price on ${mpId} across ${res.updated_items} SKU(s) (${res.live_prices_pushed || 0} pushed live).`,
+        errCount > 0
+      );
+    } catch (err) {
+      setBtnBusy(btn, false);
+      showSnackbar(err.message, true);
+    }
+  });
+
   document.getElementById('pricing-dialog').show();
 }
 
@@ -2440,9 +2677,17 @@ async function runShippingComparison(payload) {
 
 function renderShipping() {
   const items = state.data.items;
+  const panel = document.getElementById('panel-shipping');
+  if (!items.length) {
+    panel.innerHTML = `<div class="m3-card">Add at least one item in <strong>Inventory</strong> to compare multi-carrier shipping rates.</div>`;
+    return;
+  }
   const selected = items.find((i) => i.id === state.selectedShippingItemId) || items[0];
   state.selectedShippingItemId = selected.id;
   const res = state.shippingResult || selected.shipping_preview;
+  const easypostConfigured = Boolean(state.data?.settings?.easypost_configured);
+  const hasLiveRates = Boolean(res.has_live_rates);
+  const buyLabelUrl = res.buy_label_url || 'https://ship.pirateship.com/';
 
   const quotesHtml = res.quotes
     .map(
@@ -2450,7 +2695,10 @@ function renderShipping() {
       <tr class="${q.is_recommended ? 'winner-row' : ''}">
         <td>
           <strong>${esc(q.provider)}</strong>
-          ${q.is_recommended ? '<span class="badge badge-success">LOWEST VERIFIED</span>' : ''}
+          ${q.is_verified_live
+            ? '<span class="badge badge-success">LIVE CARRIER QUOTE</span>'
+            : '<span class="badge badge-secondary">ESTIMATED (Offline)</span>'}
+          ${q.is_recommended ? '<span class="badge badge-primary">Lowest</span>' : ''}
           ${q.is_marketplace_default ? '<span class="badge badge-warning">Marketplace Default</span>' : ''}
         </td>
         <td>${esc(q.carrier)} &bull; ${esc(q.service)}</td>
@@ -2461,13 +2709,25 @@ function renderShipping() {
     )
     .join('');
 
-  document.getElementById('panel-shipping').innerHTML = `
+  panel.innerHTML = `
     <div class="m3-card">
       <div class="section-header" style="margin-top:0;">
         <div>
           <h2>Independent Multi-Carrier Shipping Optimizer</h2>
-          <div class="section-sub">Shops Pirate Ship, Shippo, and EasyPost independently before ever accepting a marketplace's default shipping label.</div>
+          <div class="section-sub">Compares Commercial Plus estimates (Haversine USPS Zone ${res.zone}) and optional live EasyPost carrier rates against marketplace default labels.</div>
         </div>
+        <a class="btn-link-pill btn-link-pill-primary" href="${esc(buyLabelUrl)}" target="_blank" rel="noopener" style="background:var(--md-sys-color-primary);color:var(--md-sys-color-on-primary);border-color:var(--md-sys-color-primary);font-weight:600;">
+          <span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>
+          Buy Label on Pirate Ship
+        </a>
+      </div>
+
+      <div class="fee-box" style="margin-bottom:14px;">
+        ${hasLiveRates
+          ? `<strong>Live EasyPost Carrier Quotes Active</strong> — quotes marked <code>LIVE CARRIER QUOTE</code> came directly from EasyPost's live carrier API.`
+          : easypostConfigured
+            ? `<strong>EasyPost API key configured</strong> — click <strong>Compare Independent Rates</strong> to fetch live carrier quotes for this ZIP pair.`
+            : `<strong>Offline Rate Estimates Active</strong> — rates below are Commercial Plus / Haversine Zone ${res.zone} estimates (not live carrier quotes). Add an optional EasyPost API key in <strong>Settings</strong> for real-time USPS/UPS/FedEx quotes, or purchase discounted postage directly on <strong>Pirate Ship</strong>.`}
       </div>
 
       <div class="form-grid">
@@ -2498,13 +2758,13 @@ function renderShipping() {
           <md-icon slot="icon">search</md-icon>
           Compare Independent Rates
         </md-filled-button>
-        <span class="badge badge-success">
-          Recommended: ${esc(res.recommended.provider)} (${money(res.recommended.cost)})
+        <span class="badge ${res.recommended.is_verified_live ? 'badge-success' : 'badge-primary'}">
+          Lowest ${res.recommended.is_verified_live ? 'Live Quote' : 'Estimate'}: ${esc(res.recommended.provider)} (${money(res.recommended.cost)})
         </span>
         <span class="badge ${res.used_marketplace_default ? 'badge-primary' : 'badge-secondary'}">
           ${res.used_marketplace_default
-            ? 'Marketplace default won (cheapest verified)'
-            : `Independent rate beats marketplace default by ${money(res.savings_vs_marketplace_default)}`}
+            ? 'Marketplace default is lowest'
+            : `Independent rate saves est. ${money(res.savings_vs_marketplace_default)} vs default`}
         </span>
       </div>
 
@@ -2557,16 +2817,20 @@ function openCheckoutDialog(itemId = null, reservationId = null, marketplaceId =
   }
 
   document.getElementById('chk-reservation-id').value = reservationId || '';
-  const salePriceEl = document.getElementById('chk-sale-price');
-  if (salePriceEl) salePriceEl.value = opts?.salePrice ? String(opts.salePrice) : '';
-  if (opts?.buyerName) {
-    const bn = document.getElementById('chk-buyer-name');
-    if (bn) bn.value = opts.buyerName;
-  }
-  if (opts?.shipZip) {
-    const bz = document.getElementById('chk-zip');
-    if (bz) bz.value = opts.shipZip;
-  }
+  const fieldValues = {
+    'chk-sale-price': opts?.salePrice ? String(opts.salePrice) : '',
+    'chk-buyer-name': opts?.buyerName || '',
+    'chk-buyer-email': opts?.buyerEmail || '',
+    'chk-addr': opts?.shipAddress || '',
+    'chk-city': opts?.shipCity || '',
+    'chk-state': opts?.shipState || '',
+    'chk-zip': opts?.shipZip || '',
+  };
+  Object.entries(fieldValues).forEach(([id, val]) => {
+    const el = document.getElementById(id);
+    if (el) el.value = val;
+  });
+
   document.getElementById('chk-item-id').innerHTML = items
     .map((i) => `<option value="${esc(i.id)}" ${i.id === targetItem?.id ? 'selected' : ''}>${esc(i.title)} (Avail: ${i.available_quantity})</option>`)
     .join('');
@@ -2626,8 +2890,8 @@ function openShipOrderDialog(orderId) {
     if (manualNote) {
       manualNote.style.display = 'block';
       manualNote.textContent = supportsPush
-        ? `This ${mpName} order was recorded locally without a linked remote order ID. Saving marks it Shipped locally, updates the buyer email receipt (.eml) with your real tracking number, and enables 1-click Copy Tracking.`
-        : `${mpName} does not provide a public tracking upload API. Saving marks it Shipped locally, updates the buyer email receipt (.eml) with your real tracking number, and enables 1-click Copy Tracking so you can paste it into ${mpName}.`;
+        ? `This ${mpName} order was recorded locally without a linked remote order ID. Saving marks it Shipped locally, updates the buyer receipt with your real tracking number, and enables 1-click Copy Tracking.`
+        : `${mpName} does not provide a public tracking upload API. Saving marks it Shipped locally, updates the buyer receipt with your real tracking number, and enables 1-click Copy Tracking so you can paste it into ${mpName}.`;
     }
     if (submitLbl) submitLbl.textContent = 'Mark Shipped & Save Tracking';
   }
@@ -2641,6 +2905,7 @@ function openShipOrderDialog(orderId) {
 
 function renderOrders() {
   const orders = state.data.orders;
+  const qaMode = isQaDebugMode();
   const cards = orders.length
     ? orders
         .map((o) => {
@@ -2676,6 +2941,16 @@ function renderOrders() {
             : canPushRemote
               ? 'Mark Shipped & Push Tracking'
               : 'Mark Shipped & Add Tracking';
+          const qaRefLabelBtns = qaMode
+            ? `<a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/label.pdf" target="_blank" rel="noopener" title="QA/Debug offline reference label only — not valid paid postage"><span class="material-symbols-rounded" aria-hidden="true">picture_as_pdf</span>Ref Label PDF (Not Postage)</a>
+               <a class="btn-link-pill" href="/api/orders/${esc(o.id)}/materials/label.html" target="_blank" rel="noopener" title="QA/Debug offline reference label only — not valid paid postage"><span class="material-symbols-rounded" aria-hidden="true">print</span>Print Ref Label</a>`
+            : '';
+          const qaEmailBtns = qaMode
+            ? `<md-filled-button class="btn-preview-email" data-order="${esc(o.id)}" style="--md-filled-button-container-height:34px;"><md-icon slot="icon">mail</md-icon>Preview Email Receipt</md-filled-button>
+               <a class="btn-link-pill" href="/api/orders/${esc(o.id)}/materials/email.eml" download><span class="material-symbols-rounded" aria-hidden="true">download</span>.EML</a>`
+            : '';
+          const buyerEmailPart = o.buyer_email ? ` (${esc(o.buyer_email)})` : '';
+          const shipToParts = [o.ship_city, o.ship_state, o.ship_zip].filter((p) => String(p || '').trim()).join(' ');
           return `
           <div class="m3-card">
             <div class="card-top">
@@ -2689,7 +2964,7 @@ function renderOrders() {
                 </div>
                 <div style="font-size:13px;margin-top:4px;"><strong>${esc(o.item_title)}</strong> (${esc(o.item_sku)})</div>
                 <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-top:4px;">
-                  Buyer: ${esc(o.buyer_name)} (${esc(o.buyer_email)}) &bull; Ship To: ${esc(o.ship_city)}, ${esc(o.ship_state)} ${esc(o.ship_zip)}
+                  Buyer: ${esc(o.buyer_name || 'Buyer')}${buyerEmailPart}${shipToParts ? ` &bull; Ship To: ${esc(shipToParts)}` : ''}
                 </div>
               </div>
             </div>
@@ -2705,23 +2980,21 @@ function renderOrders() {
             <div class="btn-row">
               ${officialLabelBtn}
               <md-filled-tonal-button class="btn-ship-order" data-order="${esc(o.id)}" style="--md-filled-tonal-button-container-height:34px;"><md-icon slot="icon">local_shipping</md-icon>${esc(shipBtnLabel)}</md-filled-tonal-button>
-              <a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/label.pdf" target="_blank" rel="noopener" title="Offline reference label only — not valid paid postage"><span class="material-symbols-rounded" aria-hidden="true">picture_as_pdf</span>Ref Label PDF (Not Postage)</a>
-              <a class="btn-link-pill" href="/api/orders/${esc(o.id)}/materials/label.html" target="_blank" rel="noopener" title="Offline reference label only — not valid paid postage"><span class="material-symbols-rounded" aria-hidden="true">print</span>Print Ref Label</a>
+              ${qaRefLabelBtns}
               <a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/insert.pdf" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">description</span>Insert PDF</a>
               <a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/receipt.pdf" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">receipt</span>Receipt PDF</a>
-              <md-filled-button class="btn-preview-email" data-order="${esc(o.id)}" style="--md-filled-button-container-height:34px;"><md-icon slot="icon">mail</md-icon>Preview Email Receipt</md-filled-button>
-              <a class="btn-link-pill" href="/api/orders/${esc(o.id)}/materials/email.eml" download><span class="material-symbols-rounded" aria-hidden="true">download</span>.EML</a>
+              ${qaEmailBtns}
             </div>
           </div>`;
         })
         .join('')
-    : `<div class="m3-card">No orders completed yet. Click <strong>Record Sale &amp; Generate Materials</strong> to complete a sale and generate packing inserts, receipts, email receipts, and reference labels.</div>`;
+    : `<div class="m3-card">No orders completed yet. Click <strong>Record Sale &amp; Generate Materials</strong> to record an order and generate packing inserts and buyer-safe receipts.</div>`;
 
   document.getElementById('panel-orders').innerHTML = `
     <div class="section-header">
       <div>
         <h2>Completed Orders &amp; Fulfillment Materials</h2>
-        <div class="section-sub">Synced channel orders include a 1-click link to buy/print official postage on Reverb, eBay, or Etsy, one-click tracking push &amp; buyer notification, packing inserts, itemized receipts, and local reference labels (not postage).</div>
+        <div class="section-sub">Synced channel orders include a 1-click link to buy/print official postage on Reverb, eBay, or Etsy, one-click tracking push &amp; buyer notification, packing inserts, and buyer-safe itemized receipts.</div>
       </div>
       <md-filled-button id="btn-new-order">
         <md-icon slot="icon">point_of_sale</md-icon>
@@ -2759,12 +3032,16 @@ function renderOrders() {
 function renderOffers() {
   const recs = state.data.offer_recommendations || [];
   const camps = state.data.offer_campaigns || [];
+  const qaMode = isQaDebugMode();
 
   const recCards = recs.length
     ? recs
         .map((r) => {
           const rec = r.recommended;
           const isPrompt = r.should_prompt;
+          const statusBadge = isPrompt
+            ? `<span class="badge badge-success">${esc(rec?.action_label || 'Action Ready')}</span>`
+            : `<span class="badge badge-secondary">Live Listing &bull; #${esc(r.external_listing_id || '')}</span>`;
           return `
             <div class="m3-card ${isPrompt ? 'enabled-card' : ''}" style="margin-bottom:14px;">
               <div class="card-top">
@@ -2773,87 +3050,91 @@ function renderOffers() {
                     <span class="mp-name">${esc(r.title)}</span>
                     <span class="badge badge-primary">${esc(r.marketplace_name)}</span>
                     <span class="badge badge-secondary">SKU: ${esc(r.sku)}</span>
-                    ${isPrompt
-                      ? `<span class="badge badge-success">STATISTICALLY OPTIMAL (+${money(rec.expected_gross_lift)} LIFT)</span>`
-                      : `<span class="badge badge-secondary">Hold Current Price</span>`}
+                    ${statusBadge}
                   </div>
                   <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-top:6px;">
                     Current Price: <strong>${money(r.current_price)}</strong> &bull;
                     Listed: <strong>${r.days_listed}d</strong> &bull;
                     Price Stable: <strong>${r.hours_since_price_change}h</strong> &bull;
                     Watchers: <strong>${r.watchers_count}</strong> &bull;
-                    Views: <strong>${r.views_count}</strong> &bull;
-                    eBay Eligible Buyers: <strong>${r.ebay_eligible_buyers}</strong>
+                    Views: <strong>${r.views_count}</strong>
+                    ${r.marketplace_id === 'ebay' ? `&bull; eBay Eligible Buyers: <strong>${r.ebay_eligible_buyers}</strong>` : ''}
                   </div>
                 </div>
+                ${qaMode ? `
                 <md-outlined-button class="btn-edit-eng" data-item="${esc(r.item_id)}" data-mp="${esc(r.marketplace_id)}">
                   <md-icon slot="icon">analytics</md-icon>
-                  Update Insights
-                </md-outlined-button>
+                  Update Insights (QA)
+                </md-outlined-button>` : ''}
               </div>
 
+              ${rec ? `
               <div class="fee-box">
                 <div class="fee-headline">
-                  <span>Baseline 7d Expected Gross (${r.baseline_7d_conversion_pct}% conv): ${money(r.baseline_expected_gross)}</span>
-                  ${rec
-                    ? `<span style="color:var(--md-sys-color-primary);">Optimal: ${esc(rec.action_label)} &rarr; ${money(rec.expected_gross)} (${rec.expected_gross_lift >= 0 ? '+' : ''}${money(rec.expected_gross_lift)})</span>`
-                    : ''}
+                  <span><strong>${esc(rec.action_label)}</strong> &rarr; ${money(rec.new_price)} (-${rec.discount_pct}%)</span>
+                  <span class="badge ${rec.eligible_now ? 'badge-success' : 'badge-secondary'}">${rec.eligible_now ? 'Eligible Now' : 'Cooldown'}</span>
                 </div>
-                ${rec ? `
-                  <div style="font-size:12px;margin-top:4px;">
-                    New / Offer Price: <strong>${money(rec.new_price)}</strong> (-${rec.discount_pct}%) &bull;
-                    Projected 7d Conversion: <strong>${rec.projected_conversion_pct}%</strong> &bull;
-                    ${esc(rec.eligibility_note)}
-                  </div>` : ''}
-              </div>
+                <div style="font-size:12px;margin-top:4px;">${esc(rec.eligibility_note)}</div>
+              </div>` : ''}
 
               <div class="btn-row">
-                ${rec && rec.eligible_now ? `
-                  <md-filled-button class="btn-dispatch-offer"
-                    data-item="${esc(r.item_id)}"
-                    data-mp="${esc(r.marketplace_id)}"
-                    data-action="${esc(rec.action_type)}"
-                    data-discount="${rec.discount_pct}">
-                    <md-icon slot="icon">send</md-icon>
-                    Execute ${esc(rec.action_label)} (${money(rec.new_price)})
-                  </md-filled-button>` : ''}
                 ${r.marketplace_id === 'reverb' ? `
-                  <md-filled-tonal-button class="btn-dispatch-offer"
-                    data-item="${esc(r.item_id)}"
-                    data-mp="reverb"
-                    data-action="reverb_direct_offer"
-                    data-discount="10">
-                    <md-icon slot="icon">campaign</md-icon>
-                    Send 10% Direct Offer
-                  </md-filled-tonal-button>
-                  <md-outlined-button class="btn-dispatch-offer"
+                  <md-filled-button class="btn-dispatch-offer"
                     data-item="${esc(r.item_id)}"
                     data-mp="reverb"
                     data-action="reverb_price_drop"
                     data-discount="5">
-                    5% Price Drop
-                  </md-outlined-button>` : `
+                    <md-icon slot="icon">trending_down</md-icon>
+                    5% Price Drop (${money(r.current_price * 0.95)})
+                  </md-filled-button>
                   <md-filled-tonal-button class="btn-dispatch-offer"
+                    data-item="${esc(r.item_id)}"
+                    data-mp="reverb"
+                    data-action="reverb_price_drop"
+                    data-discount="10">
+                    <md-icon slot="icon">trending_down</md-icon>
+                    10% Price Drop (${money(r.current_price * 0.90)})
+                  </md-filled-tonal-button>
+                  <md-outlined-button class="btn-dispatch-offer"
+                    data-item="${esc(r.item_id)}"
+                    data-mp="reverb"
+                    data-action="reverb_enable_offers"
+                    data-discount="0"
+                    title="Sets offers_enabled=true on your Reverb listing so buyers can submit offers (Reverb's public API does not send seller-initiated private offers to watchers).">
+                    <md-icon slot="icon">handshake</md-icon>
+                    Enable Buyer Offers on Reverb
+                  </md-outlined-button>
+                  ${r.reverb_insights_url ? `<a class="btn-link-pill" href="${esc(r.reverb_insights_url)}" target="_blank" rel="noopener" title="Send private watcher offers directly inside Reverb's seller dashboard"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Reverb Seller Dashboard</a>` : ''}
+                ` : `
+                  <md-filled-button class="btn-dispatch-offer"
                     data-item="${esc(r.item_id)}"
                     data-mp="ebay"
                     data-action="ebay_send_offer"
                     data-discount="10">
                     <md-icon slot="icon">campaign</md-icon>
-                    Send 10% eBay Offer
-                  </md-filled-tonal-button>
+                    Send 10% eBay Offer (${money(r.current_price * 0.90)})
+                  </md-filled-button>
                   <md-outlined-button class="btn-dispatch-offer"
                     data-item="${esc(r.item_id)}"
                     data-mp="ebay"
                     data-action="ebay_price_drop"
                     data-discount="5">
-                    5% eBay Price Drop
-                  </md-outlined-button>`}
+                    5% eBay Price Drop (${money(r.current_price * 0.95)})
+                  </md-outlined-button>
+                  <md-outlined-button class="btn-dispatch-offer"
+                    data-item="${esc(r.item_id)}"
+                    data-mp="ebay"
+                    data-action="ebay_price_drop"
+                    data-discount="10">
+                    10% eBay Price Drop (${money(r.current_price * 0.90)})
+                  </md-outlined-button>
+                `}
               </div>
             </div>
           `;
         })
         .join('')
-    : `<div class="m3-card">Enable <strong>Reverb</strong> or <strong>eBay</strong> on the Channels tab with active inventory to see Direct Offer &amp; Price-Drop recommendations.</div>`;
+    : `<div class="m3-card">No live published <strong>Reverb</strong> or <strong>eBay</strong> listings found yet. Connect &amp; publish a listing to Reverb or eBay first to run live Price Drops or eBay Negotiation Offers.</div>`;
 
   const campRows = camps.length
     ? camps
@@ -2863,19 +3144,18 @@ function renderOffers() {
             <td class="mono">${new Date(c.created_at * 1000).toLocaleString()}</td>
             <td><strong>${esc(c.sku)}</strong> &bull; ${esc(c.marketplace_name)}</td>
             <td><span class="badge badge-primary">${esc(c.action_type)}</span></td>
-            <td>${money(c.old_price)} &rarr; <strong>${money(c.new_price)}</strong> (-${c.discount_pct}%)</td>
-            <td>+${money(c.expected_gross_lift)}</td>
+            <td>${money(c.old_price)} &rarr; <strong>${money(c.new_price)}</strong>${Number(c.discount_pct || 0) > 0 ? ` (-${c.discount_pct}%)` : ''}</td>
             <td><span class="badge badge-secondary">${esc(c.status)}</span></td>
           </tr>`
         )
         .join('')
-    : '<tr><td colspan="6">No Direct Offers or Price Drops dispatched yet.</td></tr>';
+    : '<tr><td colspan="5">No live Offers or Price Drops dispatched yet.</td></tr>';
 
   document.getElementById('panel-offers').innerHTML = `
     <div class="section-header">
       <div>
-        <h2>Reverb &amp; eBay Direct Offers, Price Drops &amp; Gross-Sales Optimizer</h2>
-        <div class="section-sub">Evaluates listing staleness, watcher demand, and 24h Reverb 5%+ Price-Drop rules to recommend actions maximizing 7-day Expected Gross Sales ($).</div>
+        <h2>Reverb &amp; eBay Live Offers &amp; Price Drops</h2>
+        <div class="section-sub">Shows only real published Reverb &amp; eBay listings. Run live 5%/10% Price Drops, enable Buyer Offers on Reverb, or send private eBay Negotiation API offers to interested buyers.</div>
       </div>
     </div>
     ${recCards}
@@ -2883,7 +3163,7 @@ function renderOffers() {
       <h3 style="margin:0;">Dispatched Offers &amp; Price Drops History</h3>
       <div class="channel-table-wrap">
         <table class="m3-table">
-          <thead><tr><th>Time</th><th>Item &amp; Channel</th><th>Action</th><th>Price Change</th><th>Expected Lift</th><th>Status</th></tr></thead>
+          <thead><tr><th>Time</th><th>Item &amp; Channel</th><th>Action</th><th>Price Change</th><th>Status</th></tr></thead>
           <tbody>${campRows}</tbody>
         </table>
       </div>
@@ -2904,8 +3184,11 @@ function renderOffers() {
         });
         state.data = res.state;
         renderAll();
+        const remote = res.remote_result || {};
+        const note = remote.note ? ` ${remote.note}` : '';
         showSnackbar(
-          `${res.action_type}: ${money(res.old_price)} → ${money(res.new_price)} (-${res.discount_pct}%). Remote: ${res.remote_result?.pushed ? 'Live API Updated' : 'Saved Locally (' + (res.remote_result?.reason || res.remote_result?.error || 'ok') + ')'}`
+          `${res.action_type}: ${money(res.old_price)} → ${money(res.new_price)}. Remote: ${remote.pushed ? 'Live API Updated' : 'Saved Locally (' + (remote.reason || remote.error || 'ok') + ')'}${note}`,
+          Boolean(remote.error)
         );
       } catch (err) {
         showSnackbar(err.message, true);
@@ -2917,7 +3200,7 @@ function renderOffers() {
     b.addEventListener('click', () => {
       const rec = recs.find((x) => x.item_id === b.dataset.item && x.marketplace_id === b.dataset.mp);
       if (!rec) return;
-      document.getElementById('eng-dialog-title').textContent = `Insights & Engagement — ${rec.sku} (${rec.marketplace_name})`;
+      document.getElementById('eng-dialog-title').textContent = `Insights & Engagement (QA) — ${rec.sku} (${rec.marketplace_name})`;
       document.getElementById('eng-item-id').value = rec.item_id;
       document.getElementById('eng-mp-id').value = rec.marketplace_id;
       document.getElementById('eng-watchers').value = rec.watchers_count;
@@ -5226,6 +5509,24 @@ function renderCommunity() {
         .join('')
     : `<div class="m3-card">No BST groups discovered yet. Enter any category above and click <strong>Discover Groups (Async)</strong>, or add a custom Reddit subreddit / Facebook Group below.</div>`;
 
+  const fbSearchLinks = comm.fb_group_search_links || [];
+  const fbSearchCardHtml = fbSearchLinks.length
+    ? `<div class="m3-card" style="padding:12px 14px;margin-bottom:24px;">
+        <div style="font-weight:600;margin-bottom:4px;">Find Facebook BST Groups (Search Links)</div>
+        <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-bottom:10px;">
+          Facebook does not expose a public group directory API. Open a search below, join a real BST group on Facebook, then paste its exact <code>https://www.facebook.com/groups/...</code> URL into <strong>Add Custom Group</strong> above.
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          ${fbSearchLinks
+            .map(
+              (fl) =>
+                `<a class="btn-link-pill" href="${esc(fl.search_url)}" target="_blank" rel="noopener" title="${esc(fl.description || '')}"><span class="material-symbols-rounded" aria-hidden="true">search</span>${esc(fl.name)}</a>`
+            )
+            .join('')}
+        </div>
+      </div>`
+    : '';
+
   const drafts = state.communityDraftsCache[activePostItemId] || [];
   const draftCardsHtml = drafts.length
     ? drafts
@@ -5240,6 +5541,13 @@ function renderCommunity() {
               </div>
               <div class="mono" style="font-size:12px;margin-top:6px;"><strong>Title:</strong> ${esc(dr.post_title)}</div>
               <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-top:4px;white-space:pre-wrap;max-height:110px;overflow:auto;">${esc(dr.post_body)}</div>
+              ${isReddit ? `
+              <div style="margin-top:8px;">
+                <label class="native-select-wrap" style="max-width:480px;">
+                  <span>Timestamp Photo URL (Imgur / Drive — required by Reddit BST AutoMod)</span>
+                  <input type="url" class="inline-input cpost-timestamp-url" data-group="${esc(dr.group_id)}" placeholder="https://imgur.com/a/... (photo with handwritten username &amp; date)" />
+                </label>
+              </div>` : ''}
               <div class="btn-row" style="margin-top:8px;">
                 <md-outlined-button class="btn-copy-cpost" data-group="${esc(dr.group_id)}" style="--md-outlined-button-container-height:32px;"><md-icon slot="icon">content_copy</md-icon>Copy Post</md-outlined-button>
                 <a class="btn-link-pill btn-link-pill-tonal" href="${esc(dr.submit_url)}" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>${isReddit ? 'Open Prefilled Reddit Submit' : 'Open Facebook Group'}</a>
@@ -5255,7 +5563,7 @@ function renderCommunity() {
     <div class="section-header">
       <div>
         <h2>Inbound Offers &amp; Group Messages</h2>
-        <div class="section-sub">Propagate buyer DMs &amp; comments from Reddit BST subreddits and Facebook Buy/Sell/Trade groups. Accepting an offer atomically creates a 60-minute Multi-Paxos cart hold across all channels and preps payment + shipping.</div>
+        <div class="section-sub">Propagate buyer DMs &amp; comments from Reddit BST subreddits and Facebook Buy/Sell/Trade groups. Accepting an offer atomically creates a 60-minute cart hold across all channels and preps payment + shipping.</div>
       </div>
       <div class="btn-row" style="margin-top:0;">
         <md-outlined-button id="btn-sync-reddit-inbox" title="Poll Reddit OAuth2 inbox for new buyer DMs &amp; post replies">
@@ -5279,7 +5587,7 @@ function renderCommunity() {
     <div class="section-header">
       <div>
         <h2>Auto-Discovered &amp; Custom BST Groups</h2>
-        <div class="section-sub">Adding or editing a category triggers background auto-discovery of Reddit BST subreddits &amp; Facebook BST groups. Add custom groups to an entire category or a single SKU.</div>
+        <div class="section-sub">Adding or editing a category triggers background auto-discovery of Reddit BST subreddits. Add custom subreddits or joined Facebook BST groups to an entire category or a single SKU.</div>
       </div>
     </div>
 
@@ -5342,7 +5650,8 @@ function renderCommunity() {
       </div>
     </div>
 
-    <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:24px;">${groupCardsHtml}</div>
+    <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:16px;">${groupCardsHtml}</div>
+    ${fbSearchCardHtml}
 
     <div class="section-header">
       <div>
@@ -5512,8 +5821,14 @@ function renderCommunity() {
     b.addEventListener('click', async () => {
       const dr = drafts.find((d) => d.group_id === b.dataset.group);
       if (!dr) return;
+      const tsInput = document.querySelector(`.cpost-timestamp-url[data-group="${b.dataset.group}"]`);
+      const tsUrl = (tsInput?.value || '').trim();
+      let bodyText = dr.post_body;
+      if (tsUrl) {
+        bodyText = bodyText.replace(/\[Add your handwritten username \+ today's date photo URL here\]/g, tsUrl);
+      }
       try {
-        await copyTextToClipboard(`${dr.post_title}\n\n${dr.post_body}`);
+        await copyTextToClipboard(`${dr.post_title}\n\n${bodyText}`);
         showSnackbar(`Copied formatted post for ${dr.group_name}.`);
       } catch (err) {
         showSnackbar(err.message, true);
@@ -5524,6 +5839,8 @@ function renderCommunity() {
   document.querySelectorAll('.btn-track-cpost, .btn-submit-cpost-live').forEach((b) => {
     b.addEventListener('click', async () => {
       const submitLive = b.classList.contains('btn-submit-cpost-live');
+      const tsInput = document.querySelector(`.cpost-timestamp-url[data-group="${b.dataset.group}"]`);
+      const tsUrl = (tsInput?.value || '').trim();
       try {
         const res = await api('/api/community/posts', {
           method: 'POST',
@@ -5531,6 +5848,7 @@ function renderCommunity() {
             item_id: activePostItemId,
             group_id: b.dataset.group,
             submit_live: submitLive,
+            timestamp_photo_url: tsUrl,
           }),
         });
         state.data = res.state;
@@ -5770,6 +6088,31 @@ function renderSettings() {
       </div>
     </div>
 
+    <div class="m3-card" id="easypost-settings-card" style="margin-top:16px;">
+      <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <h3 style="margin:0;">EasyPost Live Carrier Rates API (Optional)</h3>
+          <div class="section-sub">
+            Add an EasyPost API key to fetch real-time USPS, UPS, and FedEx carrier quotes on the <strong>Shipping</strong> tab (stored Fernet-encrypted at rest and never sent back to the browser). Without a key, SellEverything shows offline Haversine Zone estimates and links directly to Pirate Ship.
+          </div>
+        </div>
+        <span class="badge ${s.easypost_configured ? 'badge-success' : 'badge-secondary'}">
+          ${s.easypost_configured ? 'Configured (Encrypted)' : 'Not Configured (Offline Estimates)'}
+        </span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:12px;">
+        <label class="native-select-wrap" style="flex:1;min-width:260px;">
+          <span>${s.easypost_configured ? 'Replace EasyPost API Key (write-only)' : 'EasyPost API Key (EZAK... / EZTK...)'}</span>
+          <input type="password" id="set-easypost-key" class="inline-input mono" autocomplete="off" placeholder="${s.easypost_configured ? '•••••••••••• (leave blank to keep saved key)' : 'Paste EasyPost API key'}" />
+        </label>
+        <md-filled-tonal-button id="btn-save-easypost-key" type="button">
+          <md-icon slot="icon">key</md-icon>
+          Save Key
+        </md-filled-tonal-button>
+        ${s.easypost_configured ? `<md-outlined-button id="btn-clear-easypost-key" type="button">Clear Key</md-outlined-button>` : ''}
+      </div>
+    </div>
+
     <div class="m3-card" style="margin-top:16px;">
       <h3 style="margin:0;">How Shipping Prices &amp; Terms Are Applied Per Channel</h3>
       <div class="channel-table-wrap" style="margin-top:10px;">
@@ -5790,7 +6133,7 @@ function renderSettings() {
               <td>Etsy Processing Profile (<code>ready_to_ship</code>, <strong>${esc(s.min_processing_days)}–${esc(s.max_processing_days)}d</strong>) &amp; Return Policy (${s.accepts_returns ? `Returns: ${esc(s.return_deadline_days)}d` : 'No returns'}${s.accepts_exchanges ? `, Exchanges: ${esc(s.return_deadline_days)}d` : ''}).</td>
             </tr>
             <tr>
-              <td><strong>Facebook Commerce Catalog</strong></td>
+              <td><strong>Meta Business Commerce Catalog</strong></td>
               <td>Catalog items carry item price, photos, and checkout link; shipping rates &amp; return policies are configured at the catalog/shop level inside Meta Commerce Manager.</td>
               <td>Managed in Meta Commerce Manager &rarr; Settings &rarr; Shipping &amp; Returns.</td>
             </tr>
@@ -5800,9 +6143,9 @@ function renderSettings() {
               <td>Managed in Reverb Shop Policies.</td>
             </tr>
             <tr>
-              <td><strong>CSV/JSON Exports &amp; Shipping Optimizer</strong></td>
-              <td>Calculates carrier quotes from each item's Origin ZIP (default <strong>${esc(s.origin_zip)}</strong>) + package dimensions/weight via Pirate Ship, Shippo, and EasyPost.</td>
-              <td>Included per channel export format (Mercari, OfferUp local ZIP, Depop, Sweetwater GX).</td>
+              <td><strong>Supported Exports &amp; Shipping Optimizer</strong></td>
+              <td>Calculates Haversine USPS Zone estimates (and optional live EasyPost carrier rates) from each item's Origin ZIP (default <strong>${esc(s.origin_zip)}</strong>) + boxed dimensions/weight.</td>
+              <td>Bulk CSV exports enabled for Sweetwater GX, Whatnot (with weight tiers), Poshmark, and Generic Inventory Backup (CSV/JSON).</td>
             </tr>
           </tbody>
         </table>
@@ -5810,6 +6153,28 @@ function renderSettings() {
     </div>
 
     ${state.data?.current_user?.role === 'admin' ? `
+    <div class="m3-card" id="admin-qa-mode-card" style="margin-top:16px;border-color:${s.qa_debug_mode ? 'var(--md-sys-color-warning)' : 'var(--md-sys-color-outline-variant)'};">
+      <div class="row-between" style="flex-wrap:wrap;gap:12px;align-items:center;">
+        <div style="flex:1;min-width:260px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h3 style="margin:0;">QA / Testing / Debug Mode (Admin Only)</h3>
+            <span class="badge ${s.qa_debug_mode ? 'badge-warning' : 'badge-secondary'}">${s.qa_debug_mode ? 'ENABLED' : 'OFF (Production Default)'}</span>
+          </div>
+          <p style="margin:6px 0 0;font-size:13px;color:var(--md-sys-color-on-surface-variant);">
+            Exposes internal simulation, consensus inspection, and offline artifact tools for QA verification:
+            <strong>(1)</strong> External Edit Simulator &amp; local poller,
+            <strong>(2)</strong> Paxos &amp; Carts quorum tab, topbar pill, per-row revision tokens &amp; 60m hold fast-forward,
+            <strong>(3)</strong> Offline <code>.EML</code> Email Receipt preview/download, and
+            <strong>(4)</strong> Non-postage Reference Labels &amp; QA engagement overrides.
+          </p>
+        </div>
+        <label style="display:flex;align-items:center;gap:10px;font-size:13px;font-weight:600;cursor:pointer;">
+          <input type="checkbox" id="set-qa-debug-mode" ${s.qa_debug_mode ? 'checked' : ''} style="width:18px;height:18px;accent-color:var(--md-sys-color-primary);cursor:pointer;" />
+          <span>Enable QA / Debug Mode</span>
+        </label>
+      </div>
+    </div>
+
     <div class="m3-card" id="admin-invites-card" style="margin-top:16px;">
       <div class="row-between" style="flex-wrap:wrap;gap:8px;">
         <div>
@@ -6211,27 +6576,92 @@ function renderSettings() {
     }
   });
 
-  const collectPayload = (syncEtsy) => ({
-    origin_zip: document.getElementById('set-origin-zip').value.trim(),
-    origin_country_iso: document.getElementById('set-origin-country').value.trim().toUpperCase(),
-    seller_name: document.getElementById('set-seller-name').value.trim(),
-    seller_email: document.getElementById('set-seller-email').value.trim(),
-    default_shipping_profile_title: document.getElementById('set-sp-title').value.trim(),
-    default_shipping_primary_cost: Number(document.getElementById('set-sp-primary').value),
-    default_shipping_secondary_cost: Number(document.getElementById('set-sp-secondary').value),
-    min_processing_days: Number(document.getElementById('set-min-proc').value),
-    max_processing_days: Number(document.getElementById('set-max-proc').value),
-    min_delivery_days: Number(document.getElementById('set-min-del').value),
-    max_delivery_days: Number(document.getElementById('set-max-del').value),
-    accepts_returns: !!document.getElementById('set-accepts-returns').checked,
-    accepts_exchanges: !!document.getElementById('set-accepts-exchanges').checked,
-    return_deadline_days: Number(document.getElementById('set-return-deadline').value),
-    etsy_shipping_profile_id: document.getElementById('set-etsy-profile-select')?.value ?? (s.etsy_shipping_profile_id || ''),
-    ebay_verification_token: document.getElementById('set-ebay-verify-token')?.value.trim() ?? (s.ebay_verification_token || ''),
-    apply_to_existing_items: !!document.getElementById('set-apply-existing').checked,
-    apply_to_etsy_listings: !!document.getElementById('set-apply-etsy-listings')?.checked,
-    sync_etsy: syncEtsy,
+  document.getElementById('set-qa-debug-mode')?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    e.target.disabled = true;
+    try {
+      const res = await api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ qa_debug_mode: enabled }),
+      });
+      state.data = res.state;
+      renderAll();
+      showSnackbar(
+        enabled
+          ? 'QA / Testing / Debug Mode enabled — Sim Edit, Paxos & Carts, .EML receipts, and Ref Labels are now visible.'
+          : 'QA / Testing / Debug Mode disabled — production UI restored.'
+      );
+    } catch (err) {
+      e.target.checked = !enabled;
+      e.target.disabled = false;
+      showSnackbar(err.message, true);
+    }
   });
+
+  document.getElementById('btn-save-easypost-key')?.addEventListener('click', async () => {
+    const keyInput = document.getElementById('set-easypost-key');
+    const rawKey = (keyInput?.value || '').trim();
+    if (!rawKey) {
+      showSnackbar('Paste an EasyPost API key before clicking Save Key.', true);
+      return;
+    }
+    try {
+      const res = await api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ easypost_api_key: rawKey }),
+      });
+      state.data = res.state;
+      state.shippingResult = null;
+      renderAll();
+      showSnackbar('Saved EasyPost API key (encrypted at rest). Live carrier quotes are now enabled on the Shipping tab.');
+    } catch (err) {
+      showSnackbar(err.message, true);
+    }
+  });
+
+  document.getElementById('btn-clear-easypost-key')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ clear_easypost_api_key: true }),
+      });
+      state.data = res.state;
+      state.shippingResult = null;
+      renderAll();
+      showSnackbar('Cleared EasyPost API key. Shipping tab reverted to offline Haversine estimates.');
+    } catch (err) {
+      showSnackbar(err.message, true);
+    }
+  });
+
+  const collectPayload = (syncEtsy) => {
+    const typedEasypostKey = (document.getElementById('set-easypost-key')?.value || '').trim();
+    const payload = {
+      origin_zip: document.getElementById('set-origin-zip').value.trim(),
+      origin_country_iso: document.getElementById('set-origin-country').value.trim().toUpperCase(),
+      seller_name: document.getElementById('set-seller-name').value.trim(),
+      seller_email: document.getElementById('set-seller-email').value.trim(),
+      default_shipping_profile_title: document.getElementById('set-sp-title').value.trim(),
+      default_shipping_primary_cost: Number(document.getElementById('set-sp-primary').value),
+      default_shipping_secondary_cost: Number(document.getElementById('set-sp-secondary').value),
+      min_processing_days: Number(document.getElementById('set-min-proc').value),
+      max_processing_days: Number(document.getElementById('set-max-proc').value),
+      min_delivery_days: Number(document.getElementById('set-min-del').value),
+      max_delivery_days: Number(document.getElementById('set-max-del').value),
+      accepts_returns: !!document.getElementById('set-accepts-returns').checked,
+      accepts_exchanges: !!document.getElementById('set-accepts-exchanges').checked,
+      return_deadline_days: Number(document.getElementById('set-return-deadline').value),
+      etsy_shipping_profile_id: document.getElementById('set-etsy-profile-select')?.value ?? (s.etsy_shipping_profile_id || ''),
+      ebay_verification_token: document.getElementById('set-ebay-verify-token')?.value.trim() ?? (s.ebay_verification_token || ''),
+      apply_to_existing_items: !!document.getElementById('set-apply-existing').checked,
+      apply_to_etsy_listings: !!document.getElementById('set-apply-etsy-listings')?.checked,
+      sync_etsy: syncEtsy,
+    };
+    if (typedEasypostKey) {
+      payload.easypost_api_key = typedEasypostKey;
+    }
+    return payload;
+  };
 
   const handleSave = async (syncEtsy) => {
     const saveBtn = document.getElementById('btn-save-settings');

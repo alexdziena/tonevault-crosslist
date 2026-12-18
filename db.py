@@ -353,6 +353,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
             etsy_shipping_profile_id TEXT NOT NULL DEFAULT '',
             ebay_verification_token TEXT NOT NULL DEFAULT '',
             folders_initialized INTEGER NOT NULL DEFAULT 0,
+            qa_debug_mode INTEGER NOT NULL DEFAULT 0,
+            easypost_api_key TEXT NOT NULL DEFAULT '',
             updated_at REAL NOT NULL DEFAULT 0
         );
 
@@ -696,6 +698,13 @@ def init_db(db_path: Optional[Path] = None) -> None:
         """
     )
 
+    # Ensure app_settings has latest columns on existing databases
+    as_cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(app_settings)").fetchall()}
+    if "qa_debug_mode" not in as_cols:
+        conn.execute("ALTER TABLE app_settings ADD COLUMN qa_debug_mode INTEGER NOT NULL DEFAULT 0;")
+    if "easypost_api_key" not in as_cols:
+        conn.execute("ALTER TABLE app_settings ADD COLUMN easypost_api_key TEXT NOT NULL DEFAULT '';")
+
     # Ensure default-owner app_settings row & verification token exist
     conn.execute(
         "INSERT OR IGNORE INTO app_settings (user_id, updated_at) VALUES (?, ?)",
@@ -744,6 +753,76 @@ def init_db(db_path: Optional[Path] = None) -> None:
         if col_name not in lst_cols:
             conn.execute(f"ALTER TABLE item_marketplace_listings ADD COLUMN {col_name} {col_def};")
 
+    # Self-healing repair: SQLite 3.26+ rewrites child FOREIGN KEY clauses to "*_legacy" when
+    # a parent table is renamed without PRAGMA legacy_alter_table=ON. Repair any affected tables
+    # non-destructively BEFORE running any UPDATE/DELETE queries on child tables so existing
+    # migrated databases never hit "no such table: main.items_legacy".
+    _legacy_fk_re = re.compile(
+        r'\bREFERENCES\s+["`\[]?(items|inventory_folders|orders|app_settings|marketplace_credentials|external_orders_processed)_legacy["`\]]?',
+        flags=re.IGNORECASE,
+    )
+    broken_fk_tables = [
+        (str(r["name"]), str(r["sql"]))
+        for r in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL AND sql LIKE '%_legacy%'"
+        ).fetchall()
+        if _legacy_fk_re.search(str(r["sql"]))
+    ]
+    if broken_fk_tables:
+        conn.execute("PRAGMA legacy_alter_table=ON;")
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            for tbl_name, tbl_sql in broken_fk_tables:
+                repaired_sql = _legacy_fk_re.sub(r"REFERENCES \1", tbl_sql)
+                saved_indexes = [
+                    str(idx["sql"])
+                    for idx in conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+                        (tbl_name,),
+                    ).fetchall()
+                ]
+                col_names = [str(c["name"]) for c in conn.execute(f'PRAGMA table_info("{tbl_name}")').fetchall()]
+                quoted_cols = ", ".join(f'"{c}"' for c in col_names)
+                tmp_name = f"{tbl_name}__fk_repair_tmp"
+                conn.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
+                conn.execute(f'ALTER TABLE "{tbl_name}" RENAME TO "{tmp_name}"')
+                conn.execute(repaired_sql)
+                conn.execute(f'INSERT INTO "{tbl_name}" ({quoted_cols}) SELECT {quoted_cols} FROM "{tmp_name}"')
+                conn.execute(f'DROP TABLE "{tmp_name}"')
+                for idx_sql in saved_indexes:
+                    conn.execute(idx_sql)
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.execute("PRAGMA legacy_alter_table=OFF;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+
+    # Remove legacy local shadow-listing illusion: convert fabricated SHA-1 / *-PENDING rows
+    # from status='active' to status='not_listed' with empty external_listing_id while preserving
+    # real remote listings and any custom pricing rules.
+    _synth_re = re.compile(r"^[A-Z]{3}-[0-9A-F]{10}$")
+    shadow_rows = conn.execute(
+        "SELECT id, external_listing_id, status FROM item_marketplace_listings WHERE status IN ('active', 'out_of_stock_held', 'channel_disabled')"
+    ).fetchall()
+    for srow in shadow_rows:
+        sext = str(srow["external_listing_id"] or "").strip()
+        sup = sext.upper()
+        if not sext or sup.endswith("-PENDING") or _synth_re.fullmatch(sup):
+            new_status = "not_listed" if srow["status"] in ("active", "out_of_stock_held") else srow["status"]
+            conn.execute(
+                "UPDATE item_marketplace_listings SET status = ?, external_listing_id = '', listing_url = '', synced_quantity = 0 WHERE id = ?",
+                (new_status, srow["id"]),
+            )
+
+    # Clean up legacy fake Facebook Group search URL rows previously stored in community_groups
+    conn.execute(
+        "DELETE FROM community_groups WHERE platform = 'facebook_group' AND source != 'custom' AND handle_or_url LIKE '%facebook.com/groups/search/%'"
+    )
+
     # Migrate legacy eBay rows saved as 'active' with unpublished SKU IDs or /sh/lst/ Seller Hub URLs to 'draft'
     ebay_legacy_rows = conn.execute(
         """
@@ -755,7 +834,6 @@ def init_db(db_path: Optional[Path] = None) -> None:
     for erow in ebay_legacy_rows:
         e_ext = str(erow["external_listing_id"] or "").strip()
         e_url = str(erow["listing_url"] or "").strip()
-        # Skip synthetic local placeholders (EBA-/EBY-<10-hex> or *-PENDING)
         if not e_ext or e_ext.upper().endswith("-PENDING") or re.fullmatch(r"(?:EBA|EBY)-[0-9A-F]{10}", e_ext.upper()):
             continue
         if not re.fullmatch(r"\d{8,20}", e_ext) or "/sh/lst/" in e_url.lower():
@@ -938,53 +1016,6 @@ def init_db(db_path: Optional[Path] = None) -> None:
             params.append(er["local_order_id"])
             conn.execute(f"UPDATE orders SET {', '.join(updates)} WHERE id = ?", params)
 
-    # Self-healing repair: SQLite 3.26+ rewrites child FOREIGN KEY clauses to "*_legacy" when
-    # a parent table is renamed without PRAGMA legacy_alter_table=ON. Repair any affected tables
-    # non-destructively in-place so existing migrated databases never hit "no such table: main.items_legacy".
-    _legacy_fk_re = re.compile(
-        r'\bREFERENCES\s+["`\[]?(items|inventory_folders|orders|app_settings|marketplace_credentials|external_orders_processed)_legacy["`\]]?',
-        flags=re.IGNORECASE,
-    )
-    broken_fk_tables = [
-        (str(r["name"]), str(r["sql"]))
-        for r in conn.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL AND sql LIKE '%_legacy%'"
-        ).fetchall()
-        if _legacy_fk_re.search(str(r["sql"]))
-    ]
-    if broken_fk_tables:
-        conn.execute("PRAGMA legacy_alter_table=ON;")
-        conn.execute("PRAGMA foreign_keys=OFF;")
-        try:
-            conn.execute("BEGIN IMMEDIATE;")
-            for tbl_name, tbl_sql in broken_fk_tables:
-                repaired_sql = _legacy_fk_re.sub(r"REFERENCES \1", tbl_sql)
-                saved_indexes = [
-                    str(idx["sql"])
-                    for idx in conn.execute(
-                        "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
-                        (tbl_name,),
-                    ).fetchall()
-                ]
-                col_names = [str(c["name"]) for c in conn.execute(f'PRAGMA table_info("{tbl_name}")').fetchall()]
-                quoted_cols = ", ".join(f'"{c}"' for c in col_names)
-                tmp_name = f"{tbl_name}__fk_repair_tmp"
-                conn.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
-                conn.execute(f'ALTER TABLE "{tbl_name}" RENAME TO "{tmp_name}"')
-                conn.execute(repaired_sql)
-                conn.execute(f'INSERT INTO "{tbl_name}" ({quoted_cols}) SELECT {quoted_cols} FROM "{tmp_name}"')
-                conn.execute(f'DROP TABLE "{tmp_name}"')
-                for idx_sql in saved_indexes:
-                    conn.execute(idx_sql)
-            conn.execute("COMMIT;")
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK;")
-            raise
-        finally:
-            conn.execute("PRAGMA legacy_alter_table=OFF;")
-            conn.execute("PRAGMA foreign_keys=ON;")
-
     from marketplaces import MARKETPLACE_CATALOG
 
     now = time.time()
@@ -1034,10 +1065,17 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 "UPDATE marketplaces SET cart_feasibility_note = ? WHERE id = 'depop' AND cart_feasibility_note LIKE '%does not provide a public personal seller API%'",
                 (mp["cart_feasibility_note"],),
             )
-        if mp["id"] == "facebook":
+        if mp["id"] in ("facebook", "facebook_personal", "bonanza", "stockx"):
             conn.execute(
-                "UPDATE marketplaces SET name = ?, domain = ?, cart_feasibility_note = ? WHERE id = 'facebook' AND name = 'Facebook Marketplace'",
-                (mp["name"], mp["domain"], mp["cart_feasibility_note"]),
+                "UPDATE marketplaces SET name = ?, domain = ?, is_primary = ?, cart_feasibility_note = ?, config_json = ? WHERE id = ?",
+                (
+                    mp["name"],
+                    mp["domain"],
+                    1 if mp["is_primary"] else 0,
+                    mp["cart_feasibility_note"],
+                    json.dumps(mp.get("extra_config", {})),
+                    mp["id"],
+                ),
             )
 
     # Backfill per-user marketplace state for default-owner from existing global marketplaces table (non-destructive)
@@ -1347,6 +1385,9 @@ def get_app_settings(db_path: Optional[Path] = None, user_id: Optional[str] = No
     d.pop("user_id", None)
     d["accepts_returns"] = bool(d.get("accepts_returns"))
     d["accepts_exchanges"] = bool(d.get("accepts_exchanges"))
+    d["qa_debug_mode"] = bool(d.get("qa_debug_mode"))
+    raw_ep = str(d.pop("easypost_api_key", "") or "").strip()
+    d["easypost_configured"] = bool(raw_ep or os.environ.get("EASYPOST_API_KEY", "").strip())
     d["default_shipping_primary_cost"] = round(float(d.get("default_shipping_primary_cost") or 0.0), 2)
     d["default_shipping_secondary_cost"] = round(float(d.get("default_shipping_secondary_cost") or 0.0), 2)
     d["min_processing_days"] = int(d.get("min_processing_days") or 1)
@@ -1373,15 +1414,39 @@ def get_app_settings(db_path: Optional[Path] = None, user_id: Optional[str] = No
     return d
 
 
+def get_decrypted_easypost_api_key(db_path: Optional[Path] = None, user_id: Optional[str] = None) -> str:
+    """Return the active user's decrypted EasyPost API key (backend-only; never serialized to API responses)."""
+    from auth import decrypt_secret
+
+    uid = get_active_user_id(user_id)
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT easypost_api_key FROM app_settings WHERE user_id = ?", (uid,)).fetchone()
+    raw = str(row["easypost_api_key"] or "").strip() if row else ""
+    if raw:
+        return decrypt_secret(raw).strip()
+    return os.environ.get("EASYPOST_API_KEY", "").strip()
+
+
 def update_app_settings(
     updates: Dict[str, Any],
     apply_to_existing_items: bool = False,
     db_path: Optional[Path] = None,
     user_id: Optional[str] = None,
+    is_admin: bool = True,
 ) -> Dict[str, Any]:
     """Validate and save per-user shipping/policy settings; optionally update origin ZIP & seller fields on user's items."""
+    from auth import encrypt_secret
+
     uid = get_active_user_id(user_id)
     cur = get_app_settings(db_path=db_path, user_id=uid)
+
+    if "qa_debug_mode" in updates:
+        requested_qa = bool(updates.get("qa_debug_mode"))
+        if requested_qa != bool(cur.get("qa_debug_mode")) and not is_admin:
+            raise PermissionError("Only Administrators can toggle QA / Testing / Debug Mode.")
+        qa_debug_mode = requested_qa
+    else:
+        qa_debug_mode = bool(cur.get("qa_debug_mode"))
 
     raw_zip = str(updates.get("origin_zip", cur["origin_zip"])).strip()
     clean_zip = "".join(ch for ch in raw_zip if ch.isdigit())[:5]
@@ -1428,8 +1493,19 @@ def update_app_settings(
         )
     final_ebay_tok = raw_ebay_tok or cur.get("ebay_verification_token") or secrets.token_urlsafe(36)
 
-    now = time.time()
     conn = get_connection(db_path)
+    existing_ep_row = conn.execute("SELECT easypost_api_key FROM app_settings WHERE user_id = ?", (uid,)).fetchone()
+    final_easypost_enc = str(existing_ep_row["easypost_api_key"] or "") if existing_ep_row else ""
+    if "easypost_api_key" in updates:
+        ep_in = str(updates.get("easypost_api_key") or "").strip()
+        if updates.get("clear_easypost_api_key"):
+            final_easypost_enc = ""
+        elif ep_in:
+            final_easypost_enc = encrypt_secret(ep_in)
+    elif updates.get("clear_easypost_api_key"):
+        final_easypost_enc = ""
+
+    now = time.time()
     conn.execute(
         """
         UPDATE app_settings
@@ -1438,7 +1514,7 @@ def update_app_settings(
             default_shipping_secondary_cost = ?, min_processing_days = ?, max_processing_days = ?,
             min_delivery_days = ?, max_delivery_days = ?, accepts_returns = ?,
             accepts_exchanges = ?, return_deadline_days = ?, etsy_shipping_profile_id = ?,
-            ebay_verification_token = ?, updated_at = ?
+            ebay_verification_token = ?, qa_debug_mode = ?, easypost_api_key = ?, updated_at = ?
         WHERE user_id = ?
         """,
         (
@@ -1458,6 +1534,8 @@ def update_app_settings(
             return_deadline,
             raw_etsy_sp,
             final_ebay_tok,
+            1 if qa_debug_mode else 0,
+            final_easypost_enc,
             now,
             uid,
         ),
@@ -1474,9 +1552,10 @@ def update_app_settings(
     log_sync_event(
         "settings_updated",
         f"Updated store settings: origin ZIP {clean_zip}, shipping ${primary_cost:.2f}/${secondary_cost:.2f}, "
-        f"processing {min_proc}-{max_proc}d, delivery {min_del}-{max_del}d, returns={'yes' if accepts_returns else 'no'} ({return_deadline}d)"
+        f"processing {min_proc}-{max_proc}d, delivery {min_del}-{max_del}d, returns={'yes' if accepts_returns else 'no'} ({return_deadline}d), "
+        f"qa_debug_mode={'on' if qa_debug_mode else 'off'}"
         + (f"; updated {updated_items} existing item(s)." if apply_to_existing_items else "."),
-        details={"origin_zip": clean_zip, "updated_items": updated_items},
+        details={"origin_zip": clean_zip, "updated_items": updated_items, "qa_debug_mode": qa_debug_mode},
         db_path=db_path,
         user_id=uid,
     )

@@ -61,6 +61,7 @@ from community_bst import (
 from db import (
     get_app_settings,
     get_connection,
+    get_decrypted_easypost_api_key,
     init_db,
     list_active_tenant_user_ids,
     log_sync_event,
@@ -75,6 +76,7 @@ from inventory_ops import (
     delete_inventory,
     export_marketplace_listings,
     export_sweetwater_gx_csv,
+    get_export_channel_capabilities,
     list_fb_pending_actions,
     list_folders,
     move_items_to_folder,
@@ -137,7 +139,12 @@ from paxos_consensus import (
     reserve_cart_item,
     release_cart_reservation,
 )
-from pricing import CircularPricingError, resolve_all_marketplace_prices, update_marketplace_pricing_rule
+from pricing import (
+    CircularPricingError,
+    apply_global_channel_pricing_rule,
+    resolve_all_marketplace_prices,
+    update_marketplace_pricing_rule,
+)
 from shipping_optimizer import compare_shipping_options, compute_boxed_dimensions, get_item_shipping_policy_warnings
 from spellcheck_engine import (
     add_user_dictionary_word,
@@ -335,14 +342,13 @@ def mark_facebook_personal_listing(
     now = time.time()
 
     if clear:
-        placeholder_id = f"FAC-{uuid.uuid4().hex[:10].upper()}"
         conn.execute(
             """
             UPDATE item_marketplace_listings
-            SET external_listing_id = ?, listing_url = '', status = 'local_draft', last_synced_at = ?
+            SET external_listing_id = '', listing_url = '', status = 'not_listed', synced_quantity = 0, last_synced_at = ?
             WHERE item_id = ? AND marketplace_id = 'facebook_personal'
             """,
-            (placeholder_id, now, item_id),
+            (now, item_id),
         )
         conn.commit()
         log_sync_event(
@@ -1010,6 +1016,7 @@ def build_dashboard_state(
         },
         "settings": get_app_settings(db_path=db_path, user_id=uid),
         "marketplaces": mps,
+        "export_channels": get_export_channel_capabilities(),
         "folders": folders,
         "fb_pending_actions": list_fb_pending_actions(status="pending", db_path=db_path, user_id=uid),
         "items": items,
@@ -1172,9 +1179,8 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
         tracking_number = real_tracking
         tracking_is_real = 1
     else:
-        tracking_seed = hashlib.sha1(order_number.encode()).hexdigest()[:14].upper()
-        prefix = "1Z999AA1" if best_ship["carrier"] == "UPS" else ("94001118" if best_ship["carrier"] == "USPS" else "7890")
-        tracking_number = f"{prefix}{tracking_seed[:12]}"
+        tracking_seed = hashlib.sha1(order_number.encode()).hexdigest()[:10].upper()
+        tracking_number = f"REF-LOCAL-{tracking_seed}"
         tracking_is_real = 0
 
     real_carrier = str(payload.get("shipping_carrier") or "").strip()
@@ -1198,12 +1204,12 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
         "order_number": order_number,
         "item_id": item_id,
         "marketplace_id": marketplace_id,
-        "buyer_name": payload.get("buyer_name") or "Alex Mercer",
-        "buyer_email": payload.get("buyer_email") or "buyer@example.com",
-        "ship_street": payload.get("ship_street") or "742 Sunset Blvd",
-        "ship_city": payload.get("ship_city") or "Los Angeles",
-        "ship_state": payload.get("ship_state") or "CA",
-        "ship_zip": ship_zip,
+        "buyer_name": str(payload.get("buyer_name") or "").strip() or "Direct / Local Buyer",
+        "buyer_email": str(payload.get("buyer_email") or "").strip(),
+        "ship_street": str(payload.get("ship_street") or "").strip(),
+        "ship_city": str(payload.get("ship_city") or "").strip(),
+        "ship_state": str(payload.get("ship_state") or "").strip(),
+        "ship_zip": str(payload.get("ship_zip") or "").strip(),
         "sale_price": round(sale_price, 2),
         "buyer_shipping_paid": round(buyer_shipping_paid, 2),
         "estimated_tax": fee_calc["estimated_tax"],
@@ -2258,6 +2264,11 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/items/([^/]+)/simulate-external-edit", path)
             if m:
+                if not get_app_settings().get("qa_debug_mode"):
+                    return self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "Sim Edit requires Administrator QA / Testing / Debug Mode enabled in Settings."},
+                    )
                 item_id = m.group(1)
                 res = simulate_external_marketplace_edit(
                     item_id=item_id,
@@ -2271,7 +2282,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/poller/run":
                 token_refresh = refresh_expiring_oauth_tokens()
-                detected = poll_marketplaces_for_attribute_changes()
+                detected = poll_marketplaces_for_attribute_changes() if get_app_settings().get("qa_debug_mode") else []
                 expired = expire_stale_cart_reservations()
                 live_orders = poll_live_marketplace_orders()
                 ebay_offers = refresh_ebay_eligible_offers()
@@ -2287,6 +2298,15 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
 
+            if path == "/api/pricing/global-channel":
+                res = apply_global_channel_pricing_rule(
+                    marketplace_id=str(body["marketplace_id"]),
+                    pricing_mode=str(body["pricing_mode"]),
+                    percent_of_ref=float(body["percent_of_ref"]) if body.get("percent_of_ref") not in (None, "") else None,
+                    ref_marketplace_id=body.get("ref_marketplace_id"),
+                )
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
+
             if path == "/api/offers/dispatch":
                 res = dispatch_offer_or_price_drop(
                     item_id=body["item_id"],
@@ -2294,11 +2314,16 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     action_type=body["action_type"],
                     discount_pct=float(body["discount_pct"]) if body.get("discount_pct") not in (None, "") else None,
                     new_price=float(body["new_price"]) if body.get("new_price") not in (None, "") else None,
-                    message=str(body.get("message") or "Thanks for watching! Here is a special offer on this gear."),
+                    message=str(body.get("message") or "Thanks for watching! Here is a special offer on this item."),
                 )
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
 
             if path == "/api/offers/engagement":
+                if not get_app_settings().get("qa_debug_mode"):
+                    return self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "Manual engagement overrides require Administrator QA / Testing / Debug Mode enabled in Settings."},
+                    )
                 res = update_listing_engagement(
                     item_id=body["item_id"],
                     marketplace_id=body["marketplace_id"],
@@ -2327,6 +2352,11 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/inventory/cart-hold/([^/]+)/fast-forward", path)
             if m:
+                if not get_app_settings().get("qa_debug_mode"):
+                    return self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "Fast-forward hold expiry requires Administrator QA / Testing / Debug Mode enabled in Settings."},
+                    )
                 res = fast_forward_reservation(m.group(1), seconds=int(body.get("seconds") or 3600))
                 return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state()})
 
@@ -2347,6 +2377,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     dest_zip=str(body.get("dest_zip", "90210")),
                     marketplace_id=str(body.get("marketplace_id", "reverb")),
                     declared_value=float(body.get("declared_value", 500.0)),
+                    easypost_api_key=get_decrypted_easypost_api_key(),
                 )
                 return self._send_json(HTTPStatus.OK, res)
 
@@ -2563,6 +2594,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 saved = update_app_settings(
                     body,
                     apply_to_existing_items=bool(body.get("apply_to_existing_items")),
+                    is_admin=(str(user.get("role") or "") == "admin"),
                 )
                 etsy_sync = None
                 if body.get("sync_etsy"):
@@ -2573,6 +2605,8 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.OK,
                     {"settings": saved, "etsy_sync": etsy_sync, "state": build_dashboard_state(current_user=user)},
                 )
+            except PermissionError as exc:
+                return self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
             except MarketplaceAuthError as exc:
                 return self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc)})
             except (ValueError, KeyError) as exc:
@@ -2599,7 +2633,7 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
 
 
 def start_background_workers(stop_event: threading.Event) -> threading.Thread:
-    """Run periodic 60-min cart lease expiration, OAuth refresh, and per-tenant marketplace polling."""
+    """Run periodic cart lease expiration, OAuth refresh, and per-tenant live marketplace polling."""
 
     def _loop() -> None:
         tick = 0
@@ -2611,7 +2645,8 @@ def start_background_workers(stop_event: threading.Event) -> threading.Thread:
                     for uid in list_active_tenant_user_ids():
                         with user_scope(uid):
                             try:
-                                poll_marketplaces_for_attribute_changes(user_id=uid)
+                                if get_app_settings(user_id=uid).get("qa_debug_mode"):
+                                    poll_marketplaces_for_attribute_changes(user_id=uid)
                                 poll_live_marketplace_orders()
                                 poll_reddit_bst_messages(user_id=uid)
                             except Exception:

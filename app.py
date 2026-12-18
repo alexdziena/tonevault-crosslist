@@ -78,6 +78,7 @@ from live_sync import (
     list_etsy_shipping_profiles,
     poll_live_marketplace_orders,
     publish_item_to_marketplace,
+    push_live_shipment_tracking,
     sync_etsy_shipping_and_policies,
     sync_item_live_channels,
 )
@@ -1158,6 +1159,12 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
 
     net_payout = round(sale_price + buyer_shipping_paid - fee_calc["total_fees"] - best_ship["cost"], 2)
     now = time.time()
+    fulfillment_status = (
+        "shipped" if str(payload.get("fulfillment_status") or "").strip().lower() == "shipped" else "unshipped"
+    )
+    shipped_at: Optional[float] = (
+        float(payload.get("shipped_at") or now) if fulfillment_status == "shipped" else None
+    )
 
     order_dict = {
         "id": order_id,
@@ -1185,6 +1192,8 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
         "tracking_is_real": tracking_is_real,
         "external_order_id": external_order_id,
         "external_order_url": external_order_url,
+        "fulfillment_status": fulfillment_status,
+        "shipped_at": shipped_at,
         "net_payout": net_payout,
         "created_at": now,
     }
@@ -1202,9 +1211,9 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
             marketplace_fee_total, marketplace_fee_breakdown_json,
             shipping_carrier, shipping_service, shipping_provider, shipping_cost,
             shipping_savings_vs_default, tracking_number, tracking_is_real,
-            external_order_id, external_order_url, net_payout,
+            external_order_id, external_order_url, fulfillment_status, shipped_at, net_payout,
             label_pdf_path, insert_pdf_path, receipt_pdf_path, email_eml_path, email_sent, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             order_id,
@@ -1235,6 +1244,8 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
             tracking_is_real,
             external_order_id,
             external_order_url,
+            fulfillment_status,
+            shipped_at,
             net_payout,
             mats["label_pdf_path"],
             mats["insert_pdf_path"],
@@ -1265,6 +1276,153 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
     saved["email_status"] = smtp_res
     saved["email_html"] = mats["email_html"]
     return saved
+
+
+def mark_order_shipped(
+    order_id: str,
+    payload: Dict[str, Any],
+    db_path: Optional[Path] = None,
+    materials_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Mark an order shipped with real carrier + tracking, regenerate receipt/EML, and optionally push tracking live."""
+    uid = get_active_user_id()
+    conn = get_connection(db_path)
+
+    raw_carrier = re.sub(r"[\r\n\t]+", " ", str(payload.get("carrier") or "")).strip()[:40]
+    raw_tracking = re.sub(r"[\r\n\t]+", "", str(payload.get("tracking_number") or "")).strip()[:80]
+    if not raw_carrier:
+        raise ValueError("Shipping carrier is required (e.g. USPS, UPS, FedEx, DHL).")
+    if not raw_tracking:
+        raise ValueError("Tracking number is required.")
+
+    ord_row = conn.execute(
+        "SELECT * FROM orders WHERE id = ? AND user_id = ?",
+        (order_id, uid),
+    ).fetchone()
+    if not ord_row:
+        raise LookupError(f"Order {order_id} not found.")
+    order = row_to_dict(ord_row)
+
+    # Reconstruct item context (even if item was later deleted — preserves order history)
+    item: Dict[str, Any] = {}
+    if order.get("item_id"):
+        irow = conn.execute("SELECT * FROM items WHERE id = ? AND user_id = ?", (order["item_id"], uid)).fetchone()
+        if irow:
+            item = row_to_dict(irow)
+    if not item:
+        try:
+            item = json.loads(order.get("item_snapshot_json") or "{}")
+        except Exception:
+            item = {}
+    app_cfg = get_app_settings(db_path=db_path, user_id=uid)
+    item.setdefault("title", order.get("item_title_snapshot") or "Sold Item")
+    item.setdefault("sku", order.get("item_sku_snapshot") or "SKU")
+    item.setdefault("brand", "")
+    item.setdefault("model", "")
+    item.setdefault("category", "General")
+    item.setdefault("year", "")
+    item.setdefault("finish_color", "")
+    item.setdefault("condition", "Used")
+    item.setdefault("serial_number", "")
+    item.setdefault("weight_lbs", 5.0)
+    item.setdefault("length_in", 12.0)
+    item.setdefault("width_in", 10.0)
+    item.setdefault("height_in", 6.0)
+    item.setdefault("origin_zip", app_cfg.get("origin_zip") or "37203")
+    item.setdefault("seller_name", app_cfg.get("seller_name") or "SellEverything Seller")
+    item.setdefault("seller_email", app_cfg.get("seller_email") or "orders@selleverything.local")
+
+    mp = get_user_marketplace(order["marketplace_id"], db_path=db_path, user_id=uid)
+    mp_name = mp["name"] if mp else str(order["marketplace_id"])
+
+    now = time.time()
+    fee_breakdown = json.loads(order.get("marketplace_fee_breakdown_json") or "{}")
+    updated_order_dict = {
+        **order,
+        "marketplace_fee_breakdown": fee_breakdown,
+        "shipping_carrier": raw_carrier,
+        "tracking_number": raw_tracking,
+        "tracking_is_real": 1,
+        "fulfillment_status": "shipped",
+        "shipped_at": now,
+    }
+
+    mats = generate_order_materials(updated_order_dict, item, mp_name, base_dir=materials_dir)
+    smtp_res = try_send_smtp_email(mats["email_eml_path"])
+
+    conn.execute(
+        """
+        UPDATE orders
+        SET shipping_carrier = ?,
+            tracking_number = ?,
+            tracking_is_real = 1,
+            fulfillment_status = 'shipped',
+            shipped_at = ?,
+            label_pdf_path = ?,
+            insert_pdf_path = ?,
+            receipt_pdf_path = ?,
+            email_eml_path = ?,
+            email_sent = ?
+        WHERE id = ? AND user_id = ?
+        """,
+        (
+            raw_carrier,
+            raw_tracking,
+            now,
+            mats["label_pdf_path"],
+            mats["insert_pdf_path"],
+            mats["receipt_pdf_path"],
+            mats["email_eml_path"],
+            1 if smtp_res["sent"] else 0,
+            order_id,
+            uid,
+        ),
+    )
+
+    push_to_mp = bool(payload.get("push_to_marketplace", True))
+    send_notif = bool(payload.get("send_notification", True))
+    if push_to_mp:
+        remote_push = push_live_shipment_tracking(
+            updated_order_dict,
+            carrier=raw_carrier,
+            tracking_number=raw_tracking,
+            send_notification=send_notif,
+            db_path=db_path,
+        )
+    else:
+        remote_push = {
+            "pushed": False,
+            "marketplace_id": order["marketplace_id"],
+            "reason": "skipped_by_user",
+            "message": "Marked Shipped locally (marketplace push unchecked).",
+        }
+
+    push_summary = remote_push.get("message") or ("Pushed to marketplace." if remote_push.get("pushed") else "Local only.")
+    log_sync_event(
+        "order_marked_shipped",
+        f"Order {order['order_number']} marked Shipped ({raw_carrier} {raw_tracking}). {push_summary}",
+        item_id=order.get("item_id"),
+        marketplace_id=order["marketplace_id"],
+        details={
+            "order_id": order_id,
+            "order_number": order["order_number"],
+            "carrier": raw_carrier,
+            "tracking_number": raw_tracking,
+            "remote_push": remote_push,
+            "email_mode": smtp_res.get("mode"),
+        },
+        db_path=db_path,
+        user_id=uid,
+    )
+
+    saved = row_to_dict(conn.execute("SELECT * FROM orders WHERE id = ? AND user_id = ?", (order_id, uid)).fetchone())
+    saved["marketplace_fee_breakdown"] = fee_breakdown
+    saved["email_status"] = smtp_res
+    return {
+        "order": saved,
+        "remote_push": remote_push,
+        "email_status": smtp_res,
+    }
 
 
 _PUBLIC_GET_EXACT = {
@@ -2142,6 +2300,11 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 order = create_order_and_materials(body)
                 return self._send_json(HTTPStatus.CREATED, {"order": order, "state": build_dashboard_state()})
 
+            m_ship = re.fullmatch(r"/api/orders/([^/]+)/ship", path)
+            if m_ship:
+                res = mark_order_shipped(m_ship.group(1), body)
+                return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
+
             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
         except AdminRequiredError as exc:
@@ -2158,6 +2321,8 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             return self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
         except (ValueError, CircularPricingError, KeyError) as exc:
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except LookupError as exc:
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
         except Exception as exc:
             return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 

@@ -3817,3 +3817,208 @@ def test_reverb_order_polling_product_id_links_pending_review_and_read_orders_sc
         "SELECT event_type, summary FROM sync_events WHERE event_type = 'live_order_poll_error' ORDER BY id DESC LIMIT 1"
     ).fetchone()
     assert err_ev is not None and "read_orders" in err_ev["summary"]
+
+
+def test_mark_order_shipped_and_push_live_tracking_all_channels(isolated_env) -> None:
+    """Verify mark_order_shipped + push_live_shipment_tracking for Reverb, eBay (Fulfillment->Trading fallback), Etsy, manual channels, and demo gate."""
+    import io
+    import urllib.error
+
+    from app import create_item_record, create_order_and_materials, mark_order_shipped
+    from marketplaces import toggle_marketplace
+
+    db_path, mats_dir = isolated_env
+    for mp in ("reverb", "ebay", "etsy", "facebook_personal"):
+        toggle_marketplace(mp, enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    conn = get_connection(db_path)
+    now = time.time()
+    conn.execute(
+        "INSERT INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('reverb', 'token', 'rev-tok', 'ReverbShop', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO marketplace_credentials (marketplace_id, auth_mode, access_token, account_label, verified_at) VALUES ('ebay', 'oauth', 'eb-tok', 'eBayShop', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO marketplace_credentials (marketplace_id, auth_mode, api_key, access_token, shop_or_user_id, account_label, verified_at) VALUES ('etsy', 'oauth', 'et-key', 'et-tok', '55443322', 'EtsyShop', ?)",
+        (now,),
+    )
+    conn.commit()
+
+    def _make_real_order(sku: str, mp_id: str, ext_id: str, raw_json: dict | None = None):
+        it = create_item_record(
+            {
+                "sku": sku,
+                "title": f"Real Gear {sku}",
+                "brand": "Boss",
+                "model": "DD-7",
+                "category": "Effects Pedals",
+                "condition": "Excellent",
+                "base_price": 120.0,
+                "total_quantity": 1,
+                "is_demo": False,
+            },
+            db_path=db_path,
+        )
+        ord_rec = create_order_and_materials(
+            {
+                "item_id": it["id"],
+                "marketplace_id": mp_id,
+                "external_order_id": ext_id,
+                "buyer_name": "Jordan Buyer",
+                "buyer_email": "jordan@example.com",
+                "ship_street": "123 Tone Way",
+                "ship_city": "Brooklyn",
+                "ship_state": "NY",
+                "ship_zip": "11218",
+            },
+            db_path=db_path,
+            materials_dir=mats_dir,
+        )
+        if raw_json is not None:
+            conn.execute(
+                """
+                INSERT INTO external_orders_processed (
+                    id, user_id, marketplace_id, external_order_id, order_state, item_id,
+                    local_order_id, raw_order_json, processed_at
+                ) VALUES (?, 'default-owner', ?, ?, 'paid', ?, ?, ?, ?)
+                """,
+                (f"ext-{sku}", mp_id, ext_id, it["id"], ord_rec["id"], json.dumps(raw_json), now),
+            )
+            conn.commit()
+        return ord_rec
+
+    rev_order = _make_real_order("SHIP-REV-1", "reverb", "27068964")
+    eb_order = _make_real_order(
+        "SHIP-EB-1",
+        "ebay",
+        "12-15575-16432",
+        raw_json={"orderId": "12-15575-16432", "lineItems": [{"lineItemId": "LI-99", "quantity": 1}]},
+    )
+    et_order = _make_real_order("SHIP-ET-1", "etsy", "3344556677", raw_json={"receipt_id": 3344556677})
+    fb_order = _make_real_order("SHIP-FB-1", "facebook_personal", "")
+
+    # 1. Reverb push succeeds + sends send_notification=True
+    captured = []
+
+    def fake_ship_http(req, timeout=15.0, **kwargs):
+        url = req.full_url
+        body_txt = req.data.decode("utf-8") if req.data else ""
+        captured.append((req.get_method(), url, body_txt, dict(req.header_items())))
+        if "/my/orders/selling/27068964/ship" in url:
+            return MockHttpResponse(200, {"message": "Order marked as shipped"})
+        if "/sell/fulfillment/v1/order/12-15575-16432/shipping_fulfillment" in url:
+            raise urllib.error.HTTPError(url, 403, "Forbidden", hdrs=None, fp=io.BytesIO(b'{"errors":[{"message":"Missing sell.fulfillment scope"}]}'))
+        if "/ws/api.dll" in url:
+            return MockHttpResponse(
+                200,
+                "<CompleteSaleResponse xmlns='urn:ebay:apis:eBLBaseComponents'><Ack>Success</Ack></CompleteSaleResponse>",
+            )
+        if "/shops/55443322/receipts/3344556677/tracking" in url:
+            return MockHttpResponse(200, {"receipt_id": 3344556677})
+        raise AssertionError(f"Unexpected HTTP call: {url}")
+
+    with patch("urllib.request.urlopen", side_effect=fake_ship_http):
+        res_rev = mark_order_shipped(
+            rev_order["id"],
+            {"carrier": "USPS", "tracking_number": "9400111899223344556677", "push_to_marketplace": True},
+            db_path=db_path,
+            materials_dir=mats_dir,
+        )
+        assert res_rev["order"]["fulfillment_status"] == "shipped"
+        assert res_rev["order"]["shipped_at"] is not None
+        assert int(res_rev["order"]["tracking_is_real"]) == 1
+        assert res_rev["remote_push"]["pushed"] is True
+        assert res_rev["remote_push"]["method"] == "reverb_ship_api"
+        rev_body = json.loads(captured[0][2])
+        assert rev_body == {"provider": "USPS", "tracking_number": "9400111899223344556677", "send_notification": True}
+
+        # 2. eBay Sell Fulfillment 403 -> automatic Trading API CompleteSale fallback
+        res_eb = mark_order_shipped(
+            eb_order["id"],
+            {"carrier": "UPS", "tracking_number": "1Z999AA10123456784", "push_to_marketplace": True},
+            db_path=db_path,
+            materials_dir=mats_dir,
+        )
+        assert res_eb["order"]["fulfillment_status"] == "shipped"
+        assert res_eb["remote_push"]["pushed"] is True
+        assert res_eb["remote_push"]["method"] == "ebay_trading_complete_sale"
+        xml_sent = captured[-1][2]
+        assert "<OrderID>12-15575-16432</OrderID>" in xml_sent
+        assert "<Shipped>true</Shipped>" in xml_sent
+        assert "<ShipmentTrackingNumber>1Z999AA10123456784</ShipmentTrackingNumber>" in xml_sent
+        assert "<ShippingCarrierUsed>UPS</ShippingCarrierUsed>" in xml_sent
+
+        # 3. Etsy receipt tracking upload
+        res_et = mark_order_shipped(
+            et_order["id"],
+            {"carrier": "FedEx", "tracking_number": "789012345678", "push_to_marketplace": True},
+            db_path=db_path,
+            materials_dir=mats_dir,
+        )
+        assert res_et["remote_push"]["pushed"] is True
+        assert res_et["remote_push"]["method"] == "etsy_receipt_tracking_api"
+        et_body = json.loads(captured[-1][2])
+        assert et_body == {"tracking_code": "789012345678", "carrier_name": "fedex", "send_bcc": False}
+
+        # 4. Manual channel (Facebook Marketplace Personal): local-only + updated .eml receipt with real tracking
+        calls_before_fb = len(captured)
+        res_fb = mark_order_shipped(
+            fb_order["id"],
+            {"carrier": "USPS", "tracking_number": "9205590416480800478251", "push_to_marketplace": True},
+            db_path=db_path,
+            materials_dir=mats_dir,
+        )
+        assert len(captured) == calls_before_fb
+        assert res_fb["order"]["fulfillment_status"] == "shipped"
+        assert int(res_fb["order"]["tracking_is_real"]) == 1
+        assert res_fb["remote_push"]["pushed"] is False
+        assert res_fb["remote_push"]["reason"] == "no_public_tracking_api"
+        eml_text = Path(res_fb["order"]["email_eml_path"]).read_text(encoding="utf-8", errors="ignore")
+        assert "9205590416480800478251" in eml_text
+
+        # 5. Demo item order MUST be strictly blocked from pushing tracking live
+        demo_order = create_order_and_materials(
+            {
+                "item_id": "item-fender-strat-62",
+                "marketplace_id": "reverb",
+                "external_order_id": "99999999",
+                "buyer_name": "Demo Buyer",
+                "buyer_email": "demo@example.com",
+                "ship_street": "1 Demo Ln",
+                "ship_city": "Nashville",
+                "ship_state": "TN",
+                "ship_zip": "37203",
+            },
+            db_path=db_path,
+            materials_dir=mats_dir,
+        )
+        calls_before_demo = len(captured)
+        res_demo = mark_order_shipped(
+            demo_order["id"],
+            {"carrier": "USPS", "tracking_number": "9400111899999999999999", "push_to_marketplace": True},
+            db_path=db_path,
+            materials_dir=mats_dir,
+        )
+        assert len(captured) == calls_before_demo
+        assert res_demo["remote_push"]["pushed"] is False
+        assert res_demo["remote_push"]["reason"] == "demo_item_blocked"
+
+    # 6. Reverb HTTP 403 surfaces actionable write_orders scope hint
+    def fake_rev_403(req, timeout=15.0, **kwargs):
+        raise urllib.error.HTTPError(
+            req.full_url, 403, "Forbidden", hdrs=None, fp=io.BytesIO(b'{"message":"Missing write_orders"}')
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_rev_403):
+        res_403 = mark_order_shipped(
+            rev_order["id"],
+            {"carrier": "USPS", "tracking_number": "9400111899223344556677", "push_to_marketplace": True},
+            db_path=db_path,
+            materials_dir=mats_dir,
+        )
+        assert res_403["remote_push"]["pushed"] is False
+        assert "write_orders" in res_403["remote_push"]["error"]
+

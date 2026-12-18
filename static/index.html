@@ -433,6 +433,37 @@
     </div>
   </md-dialog>
 
+  <!-- Mark Order Shipped & Push Tracking Dialog -->
+  <md-dialog id="ship-order-dialog">
+    <div slot="headline">Mark Shipped &amp; Share Tracking</div>
+    <div slot="content" class="form-stack">
+      <div id="ship-order-summary" style="font-size:13px;color:var(--md-sys-color-on-surface-variant);"></div>
+      <div class="field-group">
+        <label class="field-label" for="ship-carrier-select">Shipping Carrier</label>
+        <select id="ship-carrier-select" class="m3-select">
+          <option value="USPS">USPS</option>
+          <option value="UPS">UPS</option>
+          <option value="FedEx">FedEx</option>
+          <option value="DHL">DHL</option>
+          <option value="Other">Other</option>
+        </select>
+      </div>
+      <md-outlined-text-field label="Tracking Number" id="ship-tracking-input" placeholder="e.g. 9400111899223344556677"></md-outlined-text-field>
+      <label id="ship-push-row" style="display:flex;align-items:center;gap:10px;font-size:13px;cursor:pointer;">
+        <input type="checkbox" id="ship-push-channel" checked />
+        <span id="ship-push-label">Push tracking to marketplace &amp; notify buyer automatically</span>
+      </label>
+      <div id="ship-manual-note" style="display:none;font-size:12px;color:var(--md-sys-color-on-surface-variant);line-height:1.45;"></div>
+    </div>
+    <div slot="actions">
+      <md-text-button id="btn-ship-cancel">Cancel</md-text-button>
+      <md-filled-button id="btn-ship-submit">
+        <md-icon slot="icon">local_shipping</md-icon>
+        <span id="ship-submit-label">Mark Shipped &amp; Push Tracking</span>
+      </md-filled-button>
+    </div>
+  </md-dialog>
+
   <!-- Marketplace Account Authentication Dialog -->
   <md-dialog id="auth-dialog" class="wide-dialog">
     <div slot="headline" id="auth-dialog-title">Authenticate Marketplace Seller Account</div>

@@ -1176,10 +1176,10 @@ def _process_external_order_event(
             )
             return {"action": "released_cancelled_checkout", "item_sku": item["sku"]}
 
-        # Backfill real carrier/tracking/order URL onto already-paid local order if newly available on marketplace
+        # Backfill real carrier/tracking/order URL/shipped status onto already-paid local order if newly available on marketplace
         if ex["order_state"] == "paid" and ex.get("local_order_id"):
             ord_row = conn.execute(
-                "SELECT external_order_id, external_order_url, tracking_number, tracking_is_real, shipping_carrier FROM orders WHERE id = ? AND user_id = ?",
+                "SELECT external_order_id, external_order_url, tracking_number, tracking_is_real, shipping_carrier, fulfillment_status, shipped_at FROM orders WHERE id = ? AND user_id = ?",
                 (ex["local_order_id"], uid),
             ).fetchone()
             if ord_row:
@@ -1199,6 +1199,14 @@ def _process_external_order_event(
                     if real_car:
                         upd_cols.append("shipping_carrier = ?")
                         upd_vals.append(real_car)
+                if (
+                    str(buyer_info.get("fulfillment_status") or "").lower() == "shipped"
+                    and str(ord_row["fulfillment_status"] or "unshipped") != "shipped"
+                ):
+                    upd_cols.append("fulfillment_status = 'shipped'")
+                    if not ord_row["shipped_at"]:
+                        upd_cols.append("shipped_at = ?")
+                        upd_vals.append(float(buyer_info.get("shipped_at") or now))
                 if upd_cols:
                     upd_vals.extend([ex["local_order_id"], uid])
                     conn.execute(f"UPDATE orders SET {', '.join(upd_cols)} WHERE id = ? AND user_id = ?", upd_vals)
@@ -1349,6 +1357,8 @@ def poll_live_marketplace_orders(
                     buyer_info["tracking_number"] = rev_tracking
                 if rev_carrier:
                     buyer_info["shipping_carrier"] = rev_carrier
+                if st in ("shipped", "picked_up", "received") or bool(ord_obj.get("shipped_at")):
+                    buyer_info["fulfillment_status"] = "shipped"
                 rev_ext_id, rev_sku = _extract_reverb_order_identifiers(ord_obj)
                 res = _process_external_order_event(
                     marketplace_id="reverb",
@@ -1396,6 +1406,7 @@ def poll_live_marketplace_orders(
                     ((ord_obj.get("fulfillmentStartInstructions") or [{}])[0].get("shippingStep") or {}).get("shipTo") or {}
                 )
                 addr = ship_to.get("contactAddress") or {}
+                eb_ful_shipped = str(ord_obj.get("orderFulfillmentStatus") or "").upper() == "FULFILLED"
                 for li in ord_obj.get("lineItems", []):
                     buyer_info = {
                         "buyer_name": ship_to.get("fullName") or (ord_obj.get("buyer") or {}).get("username") or "eBay Buyer",
@@ -1406,6 +1417,8 @@ def poll_live_marketplace_orders(
                         "ship_zip": addr.get("postalCode") or "90210",
                         "sale_price": float((li.get("lineItemCost") or {}).get("value") or 0) or None,
                     }
+                    if eb_ful_shipped:
+                        buyer_info["fulfillment_status"] = "shipped"
                     res = _process_external_order_event(
                         marketplace_id="ebay",
                         external_order_id=f"{ord_obj['orderId']}-{li.get('lineItemId', '1')}",
@@ -1461,6 +1474,7 @@ def poll_live_marketplace_orders(
                 else:
                     continue
                 addr_el = ord_el.find("e:ShippingAddress", namespaces=ns)
+                shipped_time = (ord_el.findtext("e:ShippedTime", default="", namespaces=ns) or "").strip()
                 eb_tracking = (
                     ord_el.findtext(".//e:ShippingDetails/e:ShipmentTrackingDetails/e:ShipmentTrackingNumber", default="", namespaces=ns)
                     or ""
@@ -1484,6 +1498,7 @@ def poll_live_marketplace_orders(
                 for tx in ord_el.findall(".//e:TransactionArray/e:Transaction", namespaces=ns):
                     item_id_eb = tx.findtext("e:Item/e:ItemID", default="", namespaces=ns)
                     sku_eb = tx.findtext("e:Item/e:SKU", default="", namespaces=ns)
+                    tx_shipped_time = (tx.findtext("e:ShippedTime", default="", namespaces=ns) or shipped_time).strip()
                     tx_tracking = (
                         tx.findtext(".//e:ShippingDetails/e:ShipmentTrackingDetails/e:ShipmentTrackingNumber", default="", namespaces=ns)
                         or eb_tracking
@@ -1497,6 +1512,8 @@ def poll_live_marketplace_orders(
                         tx_buyer["tracking_number"] = tx_tracking
                     if tx_carrier:
                         tx_buyer["shipping_carrier"] = tx_carrier
+                    if tx_shipped_time or tx_tracking:
+                        tx_buyer["fulfillment_status"] = "shipped"
                     res = _process_external_order_event(
                         marketplace_id="ebay",
                         external_order_id=oid,
@@ -1508,6 +1525,7 @@ def poll_live_marketplace_orders(
                             "OrderID": oid,
                             "OrderStatus": ostatus,
                             "AmountPaid": paid_amt,
+                            "ShippedTime": tx_shipped_time,
                             "tracking_number": tx_tracking,
                             "shipping_carrier": tx_carrier,
                         },
@@ -1550,6 +1568,7 @@ def poll_live_marketplace_orders(
                         et_tracking = str(sh["tracking_code"]).strip()
                         et_carrier = str(sh.get("carrier_name") or "").strip()
                         break
+                et_shipped = bool(rec.get("is_shipped")) or bool(et_tracking)
                 for tx in rec.get("transactions", []):
                     buyer_info = {
                         "buyer_name": rec.get("name") or "Etsy Buyer",
@@ -1563,6 +1582,8 @@ def poll_live_marketplace_orders(
                         buyer_info["tracking_number"] = et_tracking
                     if et_carrier:
                         buyer_info["shipping_carrier"] = et_carrier
+                    if et_shipped:
+                        buyer_info["fulfillment_status"] = "shipped"
                     res = _process_external_order_event(
                         marketplace_id="etsy",
                         external_order_id=f"{rec['receipt_id']}-{tx.get('transaction_id', '1')}",
@@ -1605,6 +1626,7 @@ def poll_live_marketplace_orders(
                 purchase_id = str(ord_obj.get("purchase_id") or "")
                 dp_tracking = str(ord_obj.get("tracking_number") or "").strip()
                 dp_carrier = str(ord_obj.get("shipping_provider") or "").strip()
+                dp_shipped = st in ("SHIPPED", "DELIVERED")
                 for li in ord_obj.get("line_items") or []:
                     buyer_info = {
                         "buyer_name": addr.get("name") or "Depop Buyer",
@@ -1619,6 +1641,8 @@ def poll_live_marketplace_orders(
                         buyer_info["tracking_number"] = dp_tracking
                     if dp_carrier:
                         buyer_info["shipping_carrier"] = dp_carrier
+                    if dp_shipped:
+                        buyer_info["fulfillment_status"] = "shipped"
                     res = _process_external_order_event(
                         marketplace_id="depop",
                         external_order_id=f"{purchase_id}-{li.get('purchase_item_id', '1')}",
@@ -3905,5 +3929,313 @@ def bulk_activate_ebay_drafts(
     }
 
 
+def _normalize_carrier_for_channel(marketplace_id: str, carrier: str) -> str:
+    raw = str(carrier or "").strip()
+    low = raw.lower()
+    if marketplace_id == "etsy":
+        if "usps" in low or "postal" in low:
+            return "usps"
+        if "ups" in low:
+            return "ups"
+        if "fedex" in low or "fed ex" in low:
+            return "fedex"
+        if "dhl" in low:
+            return "dhl"
+        return low or "other"
+    if marketplace_id == "ebay":
+        if "usps" in low or "postal" in low:
+            return "USPS"
+        if "ups" in low:
+            return "UPS"
+        if "fedex" in low or "fed ex" in low:
+            return "FedEx"
+        if "dhl" in low:
+            return "DHL"
+        return raw or "Other"
+    # Reverb expects human-readable provider names (USPS, UPS, FedEx, DHL, etc.)
+    if "usps" in low or "postal" in low:
+        return "USPS"
+    if "ups" in low:
+        return "UPS"
+    if "fedex" in low or "fed ex" in low:
+        return "FedEx"
+    if "dhl" in low:
+        return "DHL"
+    return raw or "Other"
 
 
+def push_live_shipment_tracking(
+    order: Dict[str, Any],
+    carrier: str,
+    tracking_number: str,
+    send_notification: bool = True,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Push carrier + tracking number to a live marketplace order and notify the buyer.
+
+    Supports:
+    - Reverb: POST /my/orders/selling/{order_number}/ship (with send_notification)
+    - eBay: Sell Fulfillment API shipping_fulfillment with automatic Trading API CompleteSale fallback
+    - Etsy: POST /v3/application/shops/{shop_id}/receipts/{receipt_id}/tracking
+    Manual/CSV channels return a structured local-only result without failing.
+    """
+    mp_id = str(order.get("marketplace_id") or "").strip().lower()
+    item_id = order.get("item_id")
+    sku = str(order.get("item_sku_snapshot") or order.get("item_sku") or "").strip()
+
+    # Hard gate: demo items can NEVER push tracking or mutations to live marketplaces (even if item was later deleted)
+    snap_is_demo = False
+    try:
+        snap_obj = json.loads(order.get("item_snapshot_json") or "{}")
+        snap_is_demo = bool(snap_obj.get("is_demo"))
+    except Exception:
+        snap_is_demo = False
+    title_snap = str(order.get("item_title_snapshot") or order.get("item_title") or "")
+    if snap_is_demo or "[TEST/DEMO]" in title_snap or is_demo_item(item_id=item_id, sku=sku, db_path=db_path):
+        return {
+            "pushed": False,
+            "marketplace_id": mp_id,
+            "reason": "demo_item_blocked",
+            "message": "Demo items are strictly blocked from pushing tracking to live marketplaces.",
+        }
+
+    if mp_id not in ("reverb", "ebay", "etsy"):
+        return {
+            "pushed": False,
+            "marketplace_id": mp_id,
+            "reason": "no_public_tracking_api",
+            "message": (
+                f"{mp_id} does not support automated tracking uploads via API. "
+                "Marked Shipped locally and updated email receipt — use Copy Tracking to paste into the channel."
+            ),
+        }
+
+    uid = get_active_user_id()
+    conn = get_connection(db_path)
+    ext_id = str(order.get("external_order_id") or "").strip()
+    raw_order: Dict[str, Any] = {}
+    ext_row = conn.execute(
+        """
+        SELECT external_order_id, raw_order_json
+        FROM external_orders_processed
+        WHERE local_order_id = ? AND user_id = ?
+        ORDER BY processed_at DESC LIMIT 1
+        """,
+        (order.get("id"), uid),
+    ).fetchone()
+    if ext_row:
+        if not ext_id:
+            ext_id = str(ext_row["external_order_id"] or "").strip()
+        try:
+            raw_order = json.loads(ext_row["raw_order_json"] or "{}")
+        except Exception:
+            raw_order = {}
+
+    if not ext_id:
+        return {
+            "pushed": False,
+            "marketplace_id": mp_id,
+            "reason": "no_external_order_id",
+            "message": (
+                "This order was recorded locally without a linked marketplace order ID. "
+                "Marked Shipped locally and updated email receipt."
+            ),
+        }
+
+    cred = _get_live_cred(mp_id, db_path=db_path)
+    if not cred:
+        return {
+            "pushed": False,
+            "marketplace_id": mp_id,
+            "reason": "not_authenticated",
+            "message": f"Authenticate {mp_id} on the Channels tab to push tracking automatically.",
+        }
+
+    norm_carrier = _normalize_carrier_for_channel(mp_id, carrier)
+    clean_tracking = str(tracking_number or "").strip()
+
+    try:
+        if mp_id == "reverb":
+            base = "https://sandbox.reverb.com/api" if cred.get("use_sandbox") else "https://api.reverb.com/api"
+            q_oid = urllib.parse.quote(ext_id, safe="")
+            payload = {
+                "provider": norm_carrier,
+                "tracking_number": clean_tracking,
+                "send_notification": bool(send_notification),
+            }
+            _http_request(
+                f"{base}/my/orders/selling/{q_oid}/ship",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {cred['access_token']}",
+                    "Accept-Version": "3.0",
+                    "Accept": "application/hal+json",
+                    "Content-Type": "application/hal+json",
+                },
+                body=json.dumps(payload).encode("utf-8"),
+            )
+            return {
+                "pushed": True,
+                "marketplace_id": "reverb",
+                "external_order_id": ext_id,
+                "method": "reverb_ship_api",
+                "buyer_notified": bool(send_notification),
+                "message": f"Marked Reverb order #{ext_id} Shipped ({norm_carrier} {clean_tracking}) and notified buyer.",
+            }
+
+        if mp_id == "ebay":
+            base = "https://api.sandbox.ebay.com" if cred.get("use_sandbox") else "https://api.ebay.com"
+            base_oid = str(raw_order.get("orderId") or raw_order.get("OrderID") or ext_id).strip()
+            fulfillment_err: Optional[str] = None
+            raw_line_items = raw_order.get("lineItems") or []
+            if raw_line_items:
+                line_items_payload = [
+                    {
+                        "lineItemId": str(li.get("lineItemId") or ""),
+                        "quantity": int(li.get("quantity") or 1),
+                    }
+                    for li in raw_line_items
+                    if li.get("lineItemId")
+                ]
+                if line_items_payload:
+                    try:
+                        q_oid = urllib.parse.quote(base_oid, safe="")
+                        ful_payload = {
+                            "lineItems": line_items_payload,
+                            "shippedDate": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                            "shippingCarrierCode": norm_carrier,
+                            "trackingNumber": clean_tracking,
+                        }
+                        _http_request(
+                            f"{base}/sell/fulfillment/v1/order/{q_oid}/shipping_fulfillment",
+                            method="POST",
+                            headers={
+                                "Authorization": f"Bearer {cred['access_token']}",
+                                "Accept": "application/json",
+                                "Content-Type": "application/json",
+                            },
+                            body=json.dumps(ful_payload).encode("utf-8"),
+                        )
+                        return {
+                            "pushed": True,
+                            "marketplace_id": "ebay",
+                            "external_order_id": base_oid,
+                            "method": "ebay_fulfillment_api",
+                            "buyer_notified": True,
+                            "message": f"Marked eBay order #{base_oid} Shipped ({norm_carrier} {clean_tracking}) via Fulfillment API.",
+                        }
+                    except Exception as f_exc:
+                        fulfillment_err = str(f_exc)
+
+            # Fallback to eBay Trading API CompleteSale (works with standard Trading/IAF tokens)
+            xml_body = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<CompleteSaleRequest xmlns="urn:ebay:apis:eBLBaseComponents">'
+                f"<OrderID>{xml_escape(base_oid)}</OrderID>"
+                "<Shipped>true</Shipped>"
+                "<Shipment>"
+                "<ShipmentTrackingDetails>"
+                f"<ShipmentTrackingNumber>{xml_escape(clean_tracking)}</ShipmentTrackingNumber>"
+                f"<ShippingCarrierUsed>{xml_escape(norm_carrier)}</ShippingCarrierUsed>"
+                "</ShipmentTrackingDetails>"
+                "</Shipment>"
+                "</CompleteSaleRequest>"
+            ).encode("utf-8")
+            _, raw_xml = _http_request(
+                f"{base}/ws/api.dll",
+                method="POST",
+                headers={
+                    "X-EBAY-API-CALL-NAME": "CompleteSale",
+                    "X-EBAY-API-SITEID": "0",
+                    "X-EBAY-API-COMPATIBILITY-LEVEL": "1271",
+                    "X-EBAY-API-IAF-TOKEN": cred["access_token"],
+                    "Content-Type": "text/xml",
+                },
+                body=xml_body,
+            )
+            root = ET.fromstring(raw_xml)
+            ns = {"e": "urn:ebay:apis:eBLBaseComponents"}
+            ack = (root.findtext("e:Ack", default="", namespaces=ns) or "").strip()
+            if ack in ("Success", "Warning"):
+                return {
+                    "pushed": True,
+                    "marketplace_id": "ebay",
+                    "external_order_id": base_oid,
+                    "method": "ebay_trading_complete_sale",
+                    "buyer_notified": True,
+                    "message": f"Marked eBay order #{base_oid} Shipped ({norm_carrier} {clean_tracking}) and notified buyer.",
+                }
+            err_msg = (
+                root.findtext(".//e:Errors/e:LongMessage", default="", namespaces=ns)
+                or root.findtext(".//e:Errors/e:ShortMessage", default="", namespaces=ns)
+                or f"eBay CompleteSale returned Ack={ack or 'Unknown'}"
+            )
+            if fulfillment_err:
+                err_msg = f"{err_msg} (Fulfillment API error: {fulfillment_err})"
+            return {
+                "pushed": False,
+                "marketplace_id": "ebay",
+                "external_order_id": base_oid,
+                "reason": "upstream_error",
+                "error": err_msg,
+                "message": f"Marked Shipped locally, but eBay rejected tracking upload: {err_msg}",
+            }
+
+        if mp_id == "etsy":
+            shop_id = str(cred.get("shop_or_user_id") or "").strip()
+            if not shop_id:
+                return {
+                    "pushed": False,
+                    "marketplace_id": "etsy",
+                    "reason": "missing_shop_id",
+                    "message": "Etsy Shop ID is missing. Re-authenticate Etsy on the Channels tab.",
+                }
+            receipt_id = str(raw_order.get("receipt_id") or ext_id.split("-", 1)[0]).strip()
+            q_shop = urllib.parse.quote(shop_id, safe="")
+            q_receipt = urllib.parse.quote(receipt_id, safe="")
+            payload = {
+                "tracking_code": clean_tracking,
+                "carrier_name": norm_carrier,
+                "send_bcc": False,
+            }
+            _http_request(
+                f"https://openapi.etsy.com/v3/application/shops/{q_shop}/receipts/{q_receipt}/tracking",
+                method="POST",
+                headers={
+                    "x-api-key": cred["api_key"],
+                    "Authorization": f"Bearer {cred['access_token']}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps(payload).encode("utf-8"),
+            )
+            return {
+                "pushed": True,
+                "marketplace_id": "etsy",
+                "external_order_id": receipt_id,
+                "method": "etsy_receipt_tracking_api",
+                "buyer_notified": True,
+                "message": f"Marked Etsy receipt #{receipt_id} Shipped ({norm_carrier.upper()} {clean_tracking}) and notified buyer.",
+            }
+    except Exception as exc:
+        err_msg = str(exc)
+        if mp_id == "reverb" and ("HTTP 401" in err_msg or "HTTP 403" in err_msg):
+            err_msg = (
+                f"{err_msg} — Ensure your Reverb Personal Access Token includes the "
+                "'write_orders' scope in Reverb -> Account -> API & Integrations."
+            )
+        return {
+            "pushed": False,
+            "marketplace_id": mp_id,
+            "external_order_id": ext_id,
+            "reason": "upstream_error",
+            "error": err_msg,
+            "message": f"Marked Shipped locally, but failed to push tracking to {mp_id}: {err_msg}",
+        }
+
+    return {
+        "pushed": False,
+        "marketplace_id": mp_id,
+        "reason": "unsupported",
+        "message": "Marked Shipped locally.",
+    }

@@ -303,12 +303,39 @@ def test_shipping_offers_and_order_materials_endpoints(api_client: requests.Sess
     assert email_html.status_code == 200
     assert "Casey Studio" in email_html.text
 
-    # Delete the sold item and verify order PDFs/receipts remain accessible
+    # Mark order shipped & add real carrier tracking via API
+    bad_ship = api_client.post(f"{live_server_url}/api/orders/{order_id}/ship", json={"carrier": "UPS", "tracking_number": ""})
+    assert bad_ship.status_code == 400
+    missing_ship = api_client.post(f"{live_server_url}/api/orders/ord-nonexistent/ship", json={"carrier": "UPS", "tracking_number": "1Z999"})
+    assert missing_ship.status_code == 404
+
+    ship_ok = api_client.post(
+        f"{live_server_url}/api/orders/{order_id}/ship",
+        json={"carrier": "UPS", "tracking_number": "1Z999AA10123456784", "push_to_marketplace": True},
+    )
+    assert ship_ok.status_code == 200
+    ship_body = ship_ok.json()
+    assert ship_body["order"]["fulfillment_status"] == "shipped"
+    assert ship_body["order"]["shipped_at"] is not None
+    assert int(ship_body["order"]["tracking_is_real"]) == 1
+    assert ship_body["order"]["shipping_carrier"] == "UPS"
+    assert ship_body["order"]["tracking_number"] == "1Z999AA10123456784"
+    email_html_shipped = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/email.html")
+    assert email_html_shipped.status_code == 200
+    assert "1Z999AA10123456784" in email_html_shipped.text
+
+    # Delete the sold item and verify order PDFs/receipts remain accessible (and can still update tracking!)
     api_client.post(f"{live_server_url}/api/inventory/delete", json={"scope": "sku", "sku": "SYN-SEQ-REV2-8V"})
     pdf_after = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/receipt.pdf")
     assert pdf_after.status_code == 200
     html_after = api_client.get(f"{live_server_url}/api/orders/{order_id}/materials/insert.html")
     assert html_after.status_code == 200
+    ship_after_del = api_client.post(
+        f"{live_server_url}/api/orders/{order_id}/ship",
+        json={"carrier": "FedEx", "tracking_number": "789012345678", "push_to_marketplace": False},
+    )
+    assert ship_after_del.status_code == 200
+    assert ship_after_del.json()["order"]["tracking_number"] == "789012345678"
 
 
 @pytest.mark.integration

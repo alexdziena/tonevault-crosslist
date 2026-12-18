@@ -2543,6 +2543,69 @@ function openCheckoutDialog(itemId = null, reservationId = null, marketplaceId =
   document.getElementById('checkout-dialog').show();
 }
 
+let activeShipOrderId = null;
+
+function openShipOrderDialog(orderId) {
+  const o = (state.data?.orders || []).find((x) => x.id === orderId);
+  if (!o) return;
+  activeShipOrderId = orderId;
+  const mpId = String(o.marketplace_id || '').toLowerCase();
+  const mpName = o.marketplace_name || o.marketplace_id || 'Marketplace';
+  const extId = String(o.external_order_id || '').trim();
+  const supportsPush = ['reverb', 'ebay', 'etsy'].includes(mpId);
+  const canPushRemote = supportsPush && Boolean(extId);
+
+  const summaryEl = document.getElementById('ship-order-summary');
+  if (summaryEl) {
+    summaryEl.innerHTML = `<strong>${esc(o.order_number)}</strong> &bull; ${esc(o.item_title)}<br/>Buyer: ${esc(o.buyer_name)} &bull; Channel: <strong>${esc(mpName)}</strong>${extId ? ` (<span class="mono">#${esc(extId)}</span>)` : ''}`;
+  }
+
+  const carrierSel = document.getElementById('ship-carrier-select');
+  if (carrierSel) {
+    const rawCar = String(o.shipping_carrier || 'USPS').trim().toUpperCase();
+    const matchOpt = Array.from(carrierSel.options).find((opt) => opt.value.toUpperCase() === rawCar);
+    carrierSel.value = matchOpt ? matchOpt.value : 'USPS';
+  }
+
+  const trkInput = document.getElementById('ship-tracking-input');
+  if (trkInput) {
+    trkInput.value = o.tracking_is_real ? String(o.tracking_number || '') : '';
+  }
+
+  const pushRow = document.getElementById('ship-push-row');
+  const pushChk = document.getElementById('ship-push-channel');
+  const pushLbl = document.getElementById('ship-push-label');
+  const manualNote = document.getElementById('ship-manual-note');
+  const submitLbl = document.getElementById('ship-submit-label');
+
+  if (canPushRemote) {
+    if (pushRow) pushRow.style.display = 'flex';
+    if (pushChk) pushChk.checked = true;
+    if (pushLbl) pushLbl.textContent = `Push tracking to ${mpName} (#${extId}) & notify buyer automatically`;
+    if (manualNote) {
+      manualNote.style.display = 'none';
+      manualNote.textContent = '';
+    }
+    if (submitLbl) submitLbl.textContent = 'Mark Shipped & Push Tracking';
+  } else {
+    if (pushRow) pushRow.style.display = 'none';
+    if (pushChk) pushChk.checked = false;
+    if (manualNote) {
+      manualNote.style.display = 'block';
+      manualNote.textContent = supportsPush
+        ? `This ${mpName} order was recorded locally without a linked remote order ID. Saving marks it Shipped locally, updates the buyer email receipt (.eml) with your real tracking number, and enables 1-click Copy Tracking.`
+        : `${mpName} does not provide a public tracking upload API. Saving marks it Shipped locally, updates the buyer email receipt (.eml) with your real tracking number, and enables 1-click Copy Tracking so you can paste it into ${mpName}.`;
+    }
+    if (submitLbl) submitLbl.textContent = 'Mark Shipped & Save Tracking';
+  }
+
+  const submitBtn = document.getElementById('btn-ship-submit');
+  const cancelBtn = document.getElementById('btn-ship-cancel');
+  if (submitBtn) submitBtn.disabled = false;
+  if (cancelBtn) cancelBtn.disabled = false;
+  document.getElementById('ship-order-dialog')?.show();
+}
+
 function renderOrders() {
   const orders = state.data.orders;
   const cards = orders.length
@@ -2552,14 +2615,22 @@ function renderOrders() {
           const extUrl = String(o.external_order_url || '').trim();
           const hasSafeExtUrl = /^https?:\/\//i.test(extUrl);
           const isRealTracking = Boolean(o.tracking_is_real);
+          const isShipped = String(o.fulfillment_status || 'unshipped').toLowerCase() === 'shipped';
+          const shippedDateStr = o.shipped_at ? new Date(Number(o.shipped_at) * 1000).toLocaleDateString() : '';
+          const mpId = String(o.marketplace_id || '').toLowerCase();
           const mpName = o.marketplace_name || o.marketplace_id || 'Marketplace';
+          const canPushRemote = ['reverb', 'ebay', 'etsy'].includes(mpId) && Boolean(extId);
           const extBadge = extId
             ? `<span class="badge badge-secondary mono">${esc(mpName)} #${esc(extId)}</span>`
             : '';
+          const fulfillmentBadge = isShipped
+            ? `<span class="badge badge-success">Shipped${shippedDateStr ? ` &bull; ${esc(shippedDateStr)}` : ''}</span>`
+            : `<span class="badge badge-warning">Awaiting Shipment</span>`;
           const trackingHtml = isRealTracking
             ? `<div class="mono" style="font-size:12px;margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <span>Carrier Tracking (${esc(o.shipping_carrier || 'Carrier')}): <strong>${esc(o.tracking_number)}</strong></span>
                 <span class="badge badge-success" style="font-size:10px;">Verified from ${esc(mpName)}</span>
+                <button type="button" class="btn-link-pill btn-copy-tracking" data-tracking="${esc(o.tracking_number)}" data-carrier="${esc(o.shipping_carrier || 'Carrier')}" style="height:24px;padding:0 9px;font-size:11px;" title="Copy tracking number to clipboard to paste into Facebook Messenger, Sweetwater GX, Mercari, etc."><span class="material-symbols-rounded" aria-hidden="true" style="font-size:14px;">content_copy</span>Copy Tracking</button>
               </div>`
             : `<div class="mono" style="font-size:12px;margin-top:4px;color:var(--md-sys-color-on-surface-variant);">
                 Ref #: ${esc(o.tracking_number)} <span style="font-family:inherit;">(No paid carrier label yet — buy official postage on ${esc(mpName)} or Pirate Ship)</span>
@@ -2567,6 +2638,11 @@ function renderOrders() {
           const officialLabelBtn = hasSafeExtUrl
             ? `<a class="btn-link-pill btn-link-pill-primary" href="${esc(extUrl)}" target="_blank" rel="noopener" style="background:var(--md-sys-color-primary);color:var(--md-sys-color-on-primary);border-color:var(--md-sys-color-primary);font-weight:600;"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Open Order &amp; Get Label on ${esc(mpName)}</a>`
             : '';
+          const shipBtnLabel = isShipped
+            ? 'Update Tracking'
+            : canPushRemote
+              ? 'Mark Shipped & Push Tracking'
+              : 'Mark Shipped & Add Tracking';
           return `
           <div class="m3-card">
             <div class="card-top">
@@ -2575,6 +2651,7 @@ function renderOrders() {
                   <span class="mp-name">${esc(o.order_number)}</span>
                   <span class="badge badge-primary">${esc(mpName)}</span>
                   ${extBadge}
+                  ${fulfillmentBadge}
                   <span class="badge badge-success">Net Payout: ${money(o.net_payout)}</span>
                 </div>
                 <div style="font-size:13px;margin-top:4px;"><strong>${esc(o.item_title)}</strong> (${esc(o.item_sku)})</div>
@@ -2594,6 +2671,7 @@ function renderOrders() {
 
             <div class="btn-row">
               ${officialLabelBtn}
+              <md-filled-tonal-button class="btn-ship-order" data-order="${esc(o.id)}" style="--md-filled-tonal-button-container-height:34px;"><md-icon slot="icon">local_shipping</md-icon>${esc(shipBtnLabel)}</md-filled-tonal-button>
               <a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/label.pdf" target="_blank" rel="noopener" title="Offline reference label only — not valid paid postage"><span class="material-symbols-rounded" aria-hidden="true">picture_as_pdf</span>Ref Label PDF (Not Postage)</a>
               <a class="btn-link-pill" href="/api/orders/${esc(o.id)}/materials/label.html" target="_blank" rel="noopener" title="Offline reference label only — not valid paid postage"><span class="material-symbols-rounded" aria-hidden="true">print</span>Print Ref Label</a>
               <a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/insert.pdf" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">description</span>Insert PDF</a>
@@ -2610,7 +2688,7 @@ function renderOrders() {
     <div class="section-header">
       <div>
         <h2>Completed Orders &amp; Fulfillment Materials</h2>
-        <div class="section-sub">Synced channel orders include a 1-click link to buy/print official postage on Reverb, eBay, or Etsy, alongside real tracking numbers, packing inserts, itemized receipts, and local reference labels (not postage).</div>
+        <div class="section-sub">Synced channel orders include a 1-click link to buy/print official postage on Reverb, eBay, or Etsy, one-click tracking push &amp; buyer notification, packing inserts, itemized receipts, and local reference labels (not postage).</div>
       </div>
       <md-filled-button id="btn-new-order">
         <md-icon slot="icon">point_of_sale</md-icon>
@@ -2621,6 +2699,21 @@ function renderOrders() {
   `;
 
   document.getElementById('btn-new-order').onclick = () => openCheckoutDialog();
+  document.querySelectorAll('.btn-ship-order').forEach((b) => {
+    b.addEventListener('click', () => openShipOrderDialog(b.dataset.order));
+  });
+  document.querySelectorAll('.btn-copy-tracking').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const trk = b.dataset.tracking || '';
+      const carrier = b.dataset.carrier || 'Carrier';
+      try {
+        await copyTextToClipboard(trk);
+        showSnackbar(`Copied ${carrier} tracking ${trk} to clipboard.`);
+      } catch (err) {
+        showSnackbar(err.message || 'Could not copy tracking number.', true);
+      }
+    });
+  });
   document.querySelectorAll('.btn-preview-email').forEach((b) => {
     b.addEventListener('click', async () => {
       const html = await fetch(`/api/orders/${b.dataset.order}/materials/email.html`).then((r) => r.text());
@@ -2859,6 +2952,56 @@ document.getElementById('btn-disclosure-cancel').addEventListener('click', () =>
 document.getElementById('btn-pricing-close').addEventListener('click', () => document.getElementById('pricing-dialog').close());
 document.getElementById('btn-ext-cancel').addEventListener('click', () => document.getElementById('ext-edit-dialog').close());
 document.getElementById('btn-chk-cancel').addEventListener('click', () => document.getElementById('checkout-dialog').close());
+document.getElementById('btn-ship-cancel')?.addEventListener('click', () => document.getElementById('ship-order-dialog').close());
+document.getElementById('btn-ship-submit')?.addEventListener('click', async () => {
+  if (!activeShipOrderId) return;
+  const carrier = (document.getElementById('ship-carrier-select')?.value || 'USPS').trim();
+  const trackingNumber = (document.getElementById('ship-tracking-input')?.value || '').trim();
+  if (!trackingNumber) {
+    showSnackbar('Please enter a tracking number before marking shipped.', true);
+    return;
+  }
+  const pushRow = document.getElementById('ship-push-row');
+  const pushChk = document.getElementById('ship-push-channel');
+  const pushToMarketplace = Boolean(pushChk?.checked && pushRow && pushRow.style.display !== 'none');
+
+  const submitBtn = document.getElementById('btn-ship-submit');
+  const cancelBtn = document.getElementById('btn-ship-cancel');
+  const submitLbl = document.getElementById('ship-submit-label');
+  const prevLabel = submitLbl ? submitLbl.textContent : 'Mark Shipped';
+  if (submitBtn) submitBtn.disabled = true;
+  if (cancelBtn) cancelBtn.disabled = true;
+  if (submitLbl) submitLbl.textContent = pushToMarketplace ? 'Pushing Tracking...' : 'Saving...';
+
+  try {
+    const res = await api(`/api/orders/${encodeURIComponent(activeShipOrderId)}/ship`, {
+      method: 'POST',
+      body: JSON.stringify({
+        carrier,
+        tracking_number: trackingNumber,
+        push_to_marketplace: pushToMarketplace,
+        send_notification: true,
+      }),
+    });
+    document.getElementById('ship-order-dialog').close();
+    state.data = res.state;
+    renderAll();
+    const rp = res.remote_push || {};
+    if (rp.pushed) {
+      showSnackbar(rp.message || `Marked order shipped & pushed ${carrier} ${trackingNumber}.`);
+    } else if (rp.reason === 'upstream_error' || rp.reason === 'demo_item_blocked' || rp.reason === 'not_authenticated') {
+      showSnackbar(rp.message || rp.error || 'Marked shipped locally, but remote push failed.', true);
+    } else {
+      showSnackbar(`Marked ${res.order?.order_number || 'order'} Shipped (${carrier} ${trackingNumber}) & updated buyer receipt.`);
+    }
+  } catch (err) {
+    showSnackbar(err.message || 'Failed to mark order shipped.', true);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (submitLbl) submitLbl.textContent = prevLabel;
+  }
+});
 document.getElementById('btn-email-close').addEventListener('click', () => document.getElementById('email-preview-dialog').close());
 document.getElementById('btn-import-cancel').addEventListener('click', () => document.getElementById('import-dialog').close());
 document.getElementById('btn-auth-close').addEventListener('click', () => document.getElementById('auth-dialog').close());

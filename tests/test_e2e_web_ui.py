@@ -378,12 +378,29 @@ def test_e2e_paxos_cart_hold_shipping_offers_and_orders(ui_page: Page) -> None:
     expect(page.locator("#panel-orders")).to_contain_text("Open Order & Get Label on Reverb")
     expect(page.locator("#panel-orders")).to_contain_text("9205590416480800478251")
     expect(page.locator("#panel-orders")).to_contain_text("Verified from Reverb")
+    expect(page.locator("#panel-orders")).to_contain_text("Awaiting Shipment")
+    expect(page.locator("#panel-orders")).to_contain_text("Copy Tracking")
     expect(page.locator("#panel-orders a[href='https://reverb.com/my/selling/orders/27068964']")).to_be_visible()
+
+    # Open Mark Shipped & Push Tracking dialog, enter real tracking, and submit
+    page.locator(".btn-ship-order").first.click()
+    expect(page.locator("#ship-order-dialog")).to_be_visible()
+    page.locator("#ship-carrier-select").select_option("UPS")
+    _fill_md(page, "ship-tracking-input", "1Z999AA10123456784")
+    # Uncheck remote push so test does not hit live Reverb API (demo item would also be blocked)
+    page.locator("#ship-push-channel").uncheck()
+    page.locator("#btn-ship-submit").click()
+    expect(page.locator("#ship-order-dialog")).not_to_be_visible()
+    expect(page.locator("#panel-orders")).to_contain_text("Shipped")
+    expect(page.locator("#panel-orders")).to_contain_text("1Z999AA10123456784")
+    expect(page.locator("#panel-orders")).to_contain_text("Update Tracking")
+    expect(page.locator(".btn-copy-tracking").first).to_be_visible()
 
     page.locator(".btn-preview-email").first.click()
     expect(page.locator("#email-preview-dialog")).to_be_visible()
     email_frame = page.frame_locator("#email-preview-body iframe")
     expect(email_frame.locator("body")).to_contain_text("Order Confirmation")
+    expect(email_frame.locator("body")).to_contain_text("1Z999AA10123456784")
     page.locator("#btn-email-close").click()
 
 

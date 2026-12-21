@@ -1,5 +1,5 @@
-// ToneVault Crosslist -> Facebook Marketplace v1.2.0 MV3 Service Worker
-// Fetches & resolves pending Delete / Mark-as-Sold actions from ToneVault using the user's browser session.
+// SellAnything v1.4.0 MV3 Service Worker
+// Syncs pending FB actions, Community BST messages, and Pirate Ship tracking with SellAnything.
 
 const DEFAULT_TONEVAULT_ORIGIN = 'https://tonevault.alexdziena.com';
 
@@ -105,7 +105,7 @@ async function fetchPendingActions(explicitOrigin) {
         auth_required: true,
         origin,
         actions: cached,
-        error: `ToneVault returned non-JSON (HTTP ${resp.status}). Sign in to ${origin} or paste a ToneVault API Token in the Sync tab.`,
+        error: `SellAnything returned non-JSON (HTTP ${resp.status}). Sign in to ${origin} or paste a SellAnything API Token in the Sync tab.`,
       };
     }
     if (!resp.ok) {
@@ -189,7 +189,7 @@ async function markOrderShipped(orderId, carrier, trackingNumber, pushToMarketpl
       ok: false,
       needs_permission: true,
       origin,
-      error: `Grant host access to ${origin} from the extension popup (Sync Links tab) to push tracking back to SellEverything.`,
+      error: `Grant host access to ${origin} from the extension popup (Sync Links tab) to push tracking back to SellAnything.`,
     };
   }
   try {
@@ -214,7 +214,7 @@ async function markOrderShipped(orderId, carrier, trackingNumber, pushToMarketpl
         ok: false,
         auth_required: true,
         origin,
-        error: `SellEverything login required at ${origin} (HTTP ${resp.status}). Paste a SellEverything API Token in the extension Sync Links tab.`,
+        error: `SellAnything login required at ${origin} (HTTP ${resp.status}). Paste a SellAnything API Token in the extension Sync Links tab.`,
       };
     }
     if (!resp.ok) {

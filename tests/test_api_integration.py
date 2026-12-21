@@ -929,12 +929,13 @@ def test_facebook_personal_helper_endpoints(live_server_url: str, api_client: re
     from unittest.mock import patch
 
     # 1. Chrome Extension ZIP download
-    ext_resp = api_client.get(f"{live_server_url}/api/extensions/fb-marketplace-autofill.zip")
+    ext_resp = api_client.get(f"{live_server_url}/api/extensions/sellanything-extension.zip")
     assert ext_resp.status_code == 200
     assert ext_resp.headers["Content-Type"] == "application/zip"
+    assert 'filename="sellanything-extension.zip"' in ext_resp.headers.get("Content-Disposition", "")
     with zipfile.ZipFile(io.BytesIO(ext_resp.content), "r") as zf:
-        assert "tonevault-fb-autofill/manifest.json" in zf.namelist()
-        assert "tonevault-fb-autofill/content.js" in zf.namelist()
+        assert "sellanything-extension/manifest.json" in zf.namelist()
+        assert "sellanything-extension/content.js" in zf.namelist()
 
     # 2. Enable Facebook Marketplace (Personal) & create real SKU with photos
     api_client.post(
@@ -1213,13 +1214,15 @@ def test_fb_pending_actions_api_and_extension_v12_zip(
 
     db_path, _ = isolated_env
 
-    # 1. Extension ZIP includes background.js and manifest version 1.2.0
+    # 1. Legacy extension ZIP alias also serves SellAnything v1.4.0 bundle
     zresp = api_client.get(f"{live_server_url}/api/extensions/fb-marketplace-autofill.zip")
     assert zresp.status_code == 200
+    assert 'filename="sellanything-extension.zip"' in zresp.headers.get("Content-Disposition", "")
     with zipfile.ZipFile(io.BytesIO(zresp.content), "r") as zf:
         names = set(zf.namelist())
-        assert "tonevault-fb-autofill/background.js" in names
-        manifest = _json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
+        assert "sellanything-extension/background.js" in names
+        manifest = _json.loads(zf.read("sellanything-extension/manifest.json").decode("utf-8"))
+        assert manifest["name"] == "SellAnything"
         assert manifest["version"] == "1.4.0"
         assert manifest["background"]["service_worker"] == "background.js"
         assert "https://ship.pirateship.com/*" in manifest["host_permissions"]

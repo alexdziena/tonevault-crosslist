@@ -2491,16 +2491,17 @@ def test_facebook_personal_photo_zip_extension_bundle_and_mark_live(isolated_env
     with zipfile.ZipFile(io.BytesIO(ext_bytes), "r") as zf:
         ext_names = set(zf.namelist())
         for expected in (
-            "tonevault-fb-autofill/manifest.json",
-            "tonevault-fb-autofill/content.js",
-            "tonevault-fb-autofill/popup.html",
-            "tonevault-fb-autofill/popup.css",
-            "tonevault-fb-autofill/popup.js",
-            "tonevault-fb-autofill/README.md",
+            "sellanything-extension/manifest.json",
+            "sellanything-extension/content.js",
+            "sellanything-extension/popup.html",
+            "sellanything-extension/popup.css",
+            "sellanything-extension/popup.js",
+            "sellanything-extension/README.md",
         ):
             assert expected in ext_names
-        manifest = json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
+        manifest = json.loads(zf.read("sellanything-extension/manifest.json").decode("utf-8"))
         assert manifest["manifest_version"] == 3
+        assert manifest["name"] == "SellAnything"
         assert manifest["host_permissions"] == [
             "https://www.facebook.com/marketplace/create/*",
             "https://www.facebook.com/marketplace/you/*",
@@ -2685,8 +2686,8 @@ def test_bulk_sync_facebook_personal_listings_and_extension_v11(isolated_env) ->
     # 1. Extension ZIP includes v1.1.0 manifest with /marketplace/you/* and /marketplace/item/* scanner support
     raw_zip = build_fb_autofill_extension_zip()
     with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
-        manifest = _json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
-        content_js = zf.read("tonevault-fb-autofill/content.js").decode("utf-8")
+        manifest = _json.loads(zf.read("sellanything-extension/manifest.json").decode("utf-8"))
+        content_js = zf.read("sellanything-extension/content.js").decode("utf-8")
         assert manifest["version"] == "1.4.0"
         assert "https://www.facebook.com/marketplace/you/*" in manifest["host_permissions"]
         assert "https://www.facebook.com/marketplace/item/*" in manifest["host_permissions"]

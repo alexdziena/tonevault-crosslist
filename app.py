@@ -300,7 +300,7 @@ def build_item_photos_zip(
 
 
 def build_fb_autofill_extension_zip() -> bytes:
-    """Package the local unpacked Facebook Marketplace Auto-Fill Chrome extension as a ZIP."""
+    """Package the local unpacked SellAnything Chrome extension as a ZIP."""
     allowed_files = ["manifest.json", "background.js", "content.js", "popup.html", "popup.css", "popup.js", "README.md"]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -308,7 +308,7 @@ def build_fb_autofill_extension_zip() -> bytes:
             fpath = FB_AUTOFILL_EXT_DIR / name
             if not fpath.is_file():
                 raise FileNotFoundError(f"Missing Chrome extension asset: {name}")
-            zf.write(fpath, arcname=f"tonevault-fb-autofill/{name}")
+            zf.write(fpath, arcname=f"sellanything-extension/{name}")
     return buf.getvalue()
 
 
@@ -1478,6 +1478,7 @@ _PUBLIC_GET_EXACT = {
     "/terms",
     "/api/auth/config",
     "/api/webhooks/ebay/account-deletion",
+    "/api/extensions/sellanything-extension.zip",
     "/api/extensions/fb-marketplace-autofill.zip",
     "/",
     "/index.html",
@@ -1814,14 +1815,14 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(raw)
                 return
 
-            if path == "/api/extensions/fb-marketplace-autofill.zip":
+            if path in ("/api/extensions/sellanything-extension.zip", "/api/extensions/fb-marketplace-autofill.zip"):
                 raw_zip = build_fb_autofill_extension_zip()
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/zip")
                 self.send_header("Content-Length", str(len(raw_zip)))
                 self.send_header(
                     "Content-Disposition",
-                    'attachment; filename="tonevault-fb-marketplace-autofill-extension.zip"',
+                    'attachment; filename="sellanything-extension.zip"',
                 )
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()

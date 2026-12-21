@@ -126,7 +126,7 @@ function renderPreview(payload) {
     if (titleEl) titleEl.textContent = 'Loaded Payload';
     if (btnSyncTrk) btnSyncTrk.hidden = true;
     body.innerHTML =
-      'Click <strong>Copy for Extension</strong> (FB Marketplace) or <strong>Buy Label on Pirate Ship</strong> inside SellEverything, then click <strong>Read Clipboard</strong> (or paste JSON below).';
+      'Click <strong>Copy for Extension</strong> (FB Marketplace) or <strong>Buy Label on Pirate Ship</strong> inside SellAnything, then click <strong>Read Clipboard</strong> (or paste JSON below).';
     return;
   }
   currentPayload = payload;
@@ -205,7 +205,7 @@ async function readFromClipboard(silent) {
     if (!silent) {
       setStatus(
         'warn',
-        'Clipboard does not contain a SellEverything payload yet. Click <strong>Buy Label on Pirate Ship</strong> or <strong>Copy for Extension</strong> inside SellEverything first.'
+        'Clipboard does not contain a SellAnything payload yet. Click <strong>Buy Label on Pirate Ship</strong> or <strong>Copy for Extension</strong> inside SellAnything first.'
       );
     }
   } catch (err) {
@@ -295,7 +295,7 @@ async function runAutofill() {
 
   const filledHtml = (res.filled || []).length
     ? `<div><strong>Filled:</strong> ${res.filled.map(esc).join(', ')}</div>`
-    : '<div><strong>Filled:</strong> None (Facebook DOM may have changed — use the field copy buttons in SellEverything).</div>';
+    : '<div><strong>Filled:</strong> None (Facebook DOM may have changed — use the field copy buttons in SellAnything).</div>';
   const manualHtml = (res.manualNeeded || []).length
     ? `<div style="margin-top:4px;"><strong>Complete manually:</strong> ${res.manualNeeded.map(esc).join(', ')}</div>`
     : '';
@@ -305,7 +305,7 @@ async function runAutofill() {
 
 async function syncPirateShipTrackingToSellEverything() {
   if (!isPirateShipPayload(currentPayload) || !currentPayload.order_id) {
-    setStatus('warn', 'Start from an Order card\'s <strong>Buy Label on Pirate Ship</strong> button in SellEverything to link an Order ID.');
+    setStatus('warn', 'Start from an Order card\'s <strong>Buy Label on Pirate Ship</strong> button in SellAnything to link an Order ID.');
     return;
   }
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -333,7 +333,7 @@ async function syncPirateShipTrackingToSellEverything() {
     hasPerm = await chrome.permissions.request({ origins: [permPattern] }).catch(() => false);
   }
   if (!hasPerm) {
-    setStatus('warn', `Allow access to <strong>${esc(origin)}</strong> to push tracking back to SellEverything.`);
+    setStatus('warn', `Allow access to <strong>${esc(origin)}</strong> to push tracking back to SellAnything.`);
     return;
   }
   const resp = await new Promise((resolve) =>
@@ -352,13 +352,13 @@ async function syncPirateShipTrackingToSellEverything() {
   if (resp?.ok) {
     const remoteMsg = resp.remote_push?.pushed
       ? ` and pushed live to <strong>${esc(currentPayload.marketplace_name || 'marketplace')}</strong>!`
-      : ' in SellEverything.';
+      : ' in SellAnything.';
     setStatus(
       'ok',
       `Marked <strong>${esc(currentPayload.order_number || currentPayload.order_id)}</strong> Shipped (${esc(scanned.carrier)} <code>${esc(scanned.tracking_number)}</code>)${remoteMsg}`
     );
   } else {
-    setStatus('err', esc(resp?.error || 'Failed to sync tracking to SellEverything.'));
+    setStatus('err', esc(resp?.error || 'Failed to sync tracking to SellAnything.'));
   }
 }
 
@@ -366,7 +366,7 @@ function updateSyncButtons() {
   const count = selectedFbIds.size;
   const syncBtn = document.getElementById('btn-sync-to-tv');
   const copyBtn = document.getElementById('btn-copy-sync-json');
-  syncBtn.textContent = `Sync ${count} Link${count === 1 ? '' : 's'} to ToneVault`;
+  syncBtn.textContent = `Sync ${count} Link${count === 1 ? '' : 's'} to SellAnything`;
   syncBtn.disabled = count === 0;
   copyBtn.disabled = count === 0;
 }
@@ -450,7 +450,7 @@ async function scanActiveFacebookTab(silent = false) {
     if (scannedListings.length) {
       setStatus(
         'ok',
-        `Found <strong>${scannedListings.length}</strong> listing${scannedListings.length === 1 ? '' : 's'} (${selectedFbIds.size} active selected). Click <strong>Sync to ToneVault</strong>.`
+        `Found <strong>${scannedListings.length}</strong> listing${scannedListings.length === 1 ? '' : 's'} (${selectedFbIds.size} active selected). Click <strong>Sync to SellAnything</strong>.`
       );
     } else {
       setStatus('warn', 'No listing links found yet. Scroll down on <strong>Your Listings</strong> and click <strong>Rescan Page</strong>.');
@@ -476,7 +476,7 @@ async function syncDirectlyToToneVault() {
   const rawOrigin = document.getElementById('tv-origin-input').value;
   const origin = normalizeToneVaultOrigin(rawOrigin);
   if (!origin) {
-    setStatus('err', 'Enter a valid ToneVault HTTPS URL (e.g. <code>https://tonevault.alexdziena.com</code>) or <code>http://127.0.0.1:8765</code>.');
+    setStatus('err', 'Enter a valid SellAnything HTTPS URL (e.g. <code>https://tonevault.alexdziena.com</code>) or <code>http://127.0.0.1:8765</code>.');
     return;
   }
   await saveOrigin(origin);
@@ -489,7 +489,7 @@ async function syncDirectlyToToneVault() {
       if (!granted) {
         setStatus(
           'warn',
-          'Site access was declined. Click <strong>Copy Sync JSON</strong> below and paste it into ToneVault\'s <strong>Sync FB Links</strong> modal instead.'
+          'Site access was declined. Click <strong>Copy Sync JSON</strong> below and paste it into SellAnything\'s <strong>Sync FB Links</strong> modal instead.'
         );
         return;
       }
@@ -505,7 +505,7 @@ async function syncDirectlyToToneVault() {
   const syncBtn = document.getElementById('btn-sync-to-tv');
   const origText = syncBtn.textContent;
   syncBtn.disabled = true;
-  syncBtn.textContent = 'Syncing to ToneVault...';
+  syncBtn.textContent = 'Syncing to SellAnything...';
 
   try {
     const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
@@ -524,7 +524,7 @@ async function syncDirectlyToToneVault() {
     if (resp.status === 401 || resp.status === 403 || !contentType.includes('application/json')) {
       setStatus(
         'warn',
-        `ToneVault login required at <strong>${esc(origin)}</strong>. Sign in to ToneVault or paste a <strong>ToneVault API Token</strong> (from Settings &rarr; Chrome Extension API Tokens) above, then retry.`
+        `SellAnything login required at <strong>${esc(origin)}</strong>. Sign in to SellAnything or paste a <strong>SellAnything API Token</strong> (from Settings &rarr; Chrome Extension API Tokens) above, then retry.`
       );
       return;
     }
@@ -545,7 +545,7 @@ async function syncDirectlyToToneVault() {
       )
       .join('');
     const unmatchedNote = r.unmatched_count
-      ? `<div style="margin-top:4px;">Skipped ${r.unmatched_count} unmatched non-gear FB listing${r.unmatched_count === 1 ? '' : 's'} (use ToneVault's <strong>Sync FB Links</strong> modal to assign manually if needed).</div>`
+      ? `<div style="margin-top:4px;">Skipped ${r.unmatched_count} unmatched non-gear FB listing${r.unmatched_count === 1 ? '' : 's'} (use SellAnything's <strong>Sync FB Links</strong> modal to assign manually if needed).</div>`
       : '';
 
     setStatus(
@@ -557,7 +557,7 @@ async function syncDirectlyToToneVault() {
   } catch (err) {
     setStatus(
       'err',
-      `Could not reach ${esc(origin)} (${esc(err.message)}). Verify ToneVault is reachable or click <strong>Copy Sync JSON</strong> and paste inside ToneVault.`
+      `Could not reach ${esc(origin)} (${esc(err.message)}). Verify SellAnything is reachable or click <strong>Copy Sync JSON</strong> and paste inside SellAnything.`
     );
   } finally {
     syncBtn.disabled = false;
@@ -578,7 +578,7 @@ async function copySyncJson() {
     await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
     setStatus(
       'ok',
-      `Copied <strong>${toSync.length}</strong> FB listing${toSync.length === 1 ? '' : 's'} to clipboard! In ToneVault Inventory, click <strong>Sync FB Links</strong> &rarr; <strong>Read Clipboard</strong>.`
+      `Copied <strong>${toSync.length}</strong> FB listing${toSync.length === 1 ? '' : 's'} to clipboard! In SellAnything Inventory, click <strong>Sync FB Links</strong> &rarr; <strong>Read Clipboard</strong>.`
     );
   } catch (err) {
     setStatus('err', `Clipboard write failed: ${esc(err.message)}`);
@@ -602,7 +602,7 @@ function renderPendingQueue() {
   if (!pendingActions.length) {
     selectedPendingIds.clear();
     container.innerHTML =
-      '<div class="muted">No pending Delete or Mark-as-Sold actions in ToneVault. You&rsquo;re all caught up!</div>';
+      '<div class="muted">No pending Delete or Mark-as-Sold actions in SellAnything. You&rsquo;re all caught up!</div>';
     updatePendingButtons();
     return;
   }
@@ -624,7 +624,7 @@ function renderPendingQueue() {
                   <span class="chip ${chipClass}">${chipLabel}</span>
                   <span class="chip chip-muted">${esc(a.sku)}</span>
                   <a href="${esc(a.listing_url)}" target="_blank" rel="noopener" style="color:#0f5c5c;font-weight:600;text-decoration:none;">Open &nearr;</a>
-                  <button type="button" class="pending-mini-btn btn-pending-done" data-action-id="${esc(a.id)}" title="Mark already completed in ToneVault">Done</button>
+                  <button type="button" class="pending-mini-btn btn-pending-done" data-action-id="${esc(a.id)}" title="Mark already completed in SellAnything">Done</button>
                   <button type="button" class="pending-mini-btn btn-pending-dismiss" data-action-id="${esc(a.id)}" title="Dismiss from queue">Dismiss</button>
                 </div>
               </div>
@@ -654,9 +654,9 @@ function renderPendingQueue() {
     if (res?.ok) {
       pendingActions = Array.isArray(res.actions) ? res.actions : pendingActions.filter((x) => x.id !== aid);
       renderPendingQueue();
-      setStatus('ok', `Marked action ${status === 'dismissed' ? 'dismissed' : 'completed'} in ToneVault.`);
+      setStatus('ok', `Marked action ${status === 'dismissed' ? 'dismissed' : 'completed'} in SellAnything.`);
     } else {
-      setStatus('err', `Could not update ToneVault: ${esc(res?.error || 'Unknown error')}`);
+      setStatus('err', `Could not update SellAnything: ${esc(res?.error || 'Unknown error')}`);
     }
   };
 
@@ -681,7 +681,7 @@ function renderPendingQueue() {
 async function fetchPendingQueue(silent, allowPermissionPrompt) {
   const origin = normalizeToneVaultOrigin(document.getElementById('tv-origin-input')?.value || DEFAULT_TONEVAULT_ORIGIN);
   if (!origin) {
-    if (!silent) setStatus('err', 'Enter a valid ToneVault URL first.');
+    if (!silent) setStatus('err', 'Enter a valid SellAnything URL first.');
     return [];
   }
   await saveOrigin(origin);
@@ -711,8 +711,8 @@ async function fetchPendingQueue(silent, allowPermissionPrompt) {
       setStatus(
         'ok',
         pendingActions.length
-          ? `Loaded <strong>${pendingActions.length}</strong> pending action${pendingActions.length === 1 ? '' : 's'} from ToneVault.`
-          : 'No pending Facebook Marketplace actions in ToneVault.'
+          ? `Loaded <strong>${pendingActions.length}</strong> pending action${pendingActions.length === 1 ? '' : 's'} from SellAnything.`
+          : 'No pending Facebook Marketplace actions in SellAnything.'
       );
     }
     return pendingActions;
@@ -721,7 +721,7 @@ async function fetchPendingQueue(silent, allowPermissionPrompt) {
   pendingActions = Array.isArray(res?.actions) ? res.actions : [];
   renderPendingQueue();
   if (!silent) {
-    setStatus('warn', esc(res?.error || 'Could not load pending actions from ToneVault.'));
+    setStatus('warn', esc(res?.error || 'Could not load pending actions from SellAnything.'));
   }
   return pendingActions;
 }
@@ -772,7 +772,7 @@ async function runSelectedPendingActionsOnPage() {
   await fetchPendingQueue(true, false);
 
   if (failedItems.length === 0) {
-    setStatus('ok', `Completed <strong>${completed}</strong> Facebook Marketplace action${completed === 1 ? '' : 's'} and updated ToneVault!`);
+    setStatus('ok', `Completed <strong>${completed}</strong> Facebook Marketplace action${completed === 1 ? '' : 's'} and updated SellAnything!`);
   } else {
     const listHtml = failedItems
       .map(
@@ -803,7 +803,7 @@ document.getElementById('btn-read-clip').addEventListener('click', () => readFro
 document.getElementById('btn-parse-text').addEventListener('click', () => {
   const parsed = parseToneVaultPayload(document.getElementById('payload-textarea').value);
   if (!parsed) {
-    setStatus('err', 'Invalid JSON payload. Copy using "Copy for Extension" in ToneVault.');
+    setStatus('err', 'Invalid JSON payload. Copy using "Copy for Extension" or "Buy Label on Pirate Ship" in SellAnything.');
     return;
   }
   renderPreview(parsed);

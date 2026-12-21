@@ -2783,7 +2783,7 @@ function renderShipping() {
             : isCustomSaved
               ? '<span class="badge badge-success">Saved Custom Boxed Dimensions</span> Using exact boxed dimensions saved on this item (no auto-padding applied).'
               : '<span class="badge badge-secondary">Auto-derived from Inventory Dimensions (+10% / +2 lbs)</span> Edit any boxed field below to compare your exact box without overriding.'}
-          &nbsp;&bull;&nbsp;Clicking <strong>Buy Label on Pirate Ship</strong> copies your box &amp; address for <a class="listing-link" href="/api/extensions/fb-marketplace-autofill.zip" download>Chrome Extension v1.4 Auto-Fill</a>.
+          &nbsp;&bull;&nbsp;Clicking <strong>Buy Label on Pirate Ship</strong> copies your box &amp; address for <a class="listing-link" href="/api/extensions/sellanything-extension.zip" download="sellanything-extension.zip">SellAnything Chrome Extension v1.4</a>.
         </div>
       </div>
 
@@ -3213,7 +3213,7 @@ function renderOrders() {
     <div class="section-header">
       <div>
         <h2>Completed Orders &amp; Fulfillment Materials</h2>
-        <div class="section-sub">Synced channel orders include a 1-click link to buy/print official postage on Reverb, eBay, Etsy, or Pirate Ship (auto-filled via <a class="listing-link" href="/api/extensions/fb-marketplace-autofill.zip" download>Chrome Extension v1.4</a>), one-click tracking push &amp; buyer notification, packing inserts, and buyer-safe itemized receipts.</div>
+        <div class="section-sub">Synced channel orders include a 1-click link to buy/print official postage on Reverb, eBay, Etsy, or Pirate Ship (auto-filled via <a class="listing-link" href="/api/extensions/sellanything-extension.zip" download="sellanything-extension.zip">SellAnything Chrome Extension v1.4</a>), one-click tracking push &amp; buyer notification, packing inserts, and buyer-safe itemized receipts.</div>
       </div>
       <md-filled-button id="btn-new-order">
         <md-icon slot="icon">point_of_sale</md-icon>
@@ -3781,13 +3781,13 @@ function openFacebookPersonalModal(itemId) {
   bodyEl.innerHTML = `
     <div class="fb-helper-section fb-helper-ext-banner">
       <div class="fb-helper-section-title">
-        <span>Fast Path: Chrome Extension Auto-Fill</span>
-        <a href="/api/extensions/fb-marketplace-autofill.zip" download="tonevault-fb-marketplace-autofill-extension.zip" class="listing-link" style="font-size:12px;">
-          Download Chrome Extension (.zip)
+        <span>Fast Path: SellAnything Chrome Extension Auto-Fill</span>
+        <a href="/api/extensions/sellanything-extension.zip" download="sellanything-extension.zip" class="listing-link" style="font-size:12px;">
+          Download SellAnything Extension (.zip)
         </a>
       </div>
       <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-bottom:8px;">
-        Copies structured JSON for the SellEverything Chrome extension to auto-fill Title, Price, Description, Category &amp; Condition in one click.
+        Copies structured JSON for the SellAnything Chrome extension to auto-fill Title, Price, Description, Category &amp; Condition in one click.
       </div>
       <div class="btn-row">
         <md-filled-button id="btn-fb-copy-ext-payload" style="--md-filled-button-container-height:34px;">
@@ -3802,10 +3802,10 @@ function openFacebookPersonalModal(itemId) {
       <details style="margin-top:6px;font-size:12px;color:var(--md-sys-color-on-surface-variant);">
         <summary style="cursor:pointer;font-weight:600;color:var(--md-sys-color-primary);">One-time 30-second Chrome setup</summary>
         <ol style="margin:6px 0 0 18px;padding:0;line-height:1.5;">
-          <li>Click <strong>Download Chrome Extension (.zip)</strong> above and unzip it.</li>
+          <li>Click <strong>Download SellAnything Extension (.zip)</strong> above and unzip it.</li>
           <li>Open <code>chrome://extensions</code> and enable <strong>Developer mode</strong> (top right).</li>
-          <li>Click <strong>Load unpacked</strong> and select the unzipped <code>tonevault-fb-autofill</code> folder.</li>
-          <li>On <code>facebook.com/marketplace/create/item</code>, click the <strong>SellEverything FB Auto-Fill</strong> extension icon and hit <strong>Auto-Fill Facebook Form</strong>.</li>
+          <li>Click <strong>Load unpacked</strong> and select the unzipped <code>sellanything-extension</code> folder.</li>
+          <li>On <code>facebook.com/marketplace/create/item</code>, click the <strong>SellAnything</strong> extension icon and hit <strong>Auto-Fill Facebook Form</strong>.</li>
         </ol>
       </details>
     </div>
@@ -4177,13 +4177,13 @@ function openFacebookSyncLinksModal() {
   bodyEl.innerHTML = `
     <div class="fb-helper-section fb-helper-ext-banner">
       <div class="fb-helper-section-title">
-        <span>Fastest Path: Chrome Extension v1.2 (1-Click Sync &amp; Pending Delete / Mark Sold)</span>
-        <a href="/api/extensions/fb-marketplace-autofill.zip" download="tonevault-fb-marketplace-autofill-extension.zip" style="font-size:12px;font-weight:600;color:var(--md-sys-color-primary);text-decoration:none;">
-          Download Extension v1.2 (.zip)
+        <span>Fastest Path: SellAnything Chrome Extension v1.4 (1-Click Sync, Pirate Ship &amp; Pending Actions)</span>
+        <a href="/api/extensions/sellanything-extension.zip" download="sellanything-extension.zip" style="font-size:12px;font-weight:600;color:var(--md-sys-color-primary);text-decoration:none;">
+          Download SellAnything Extension v1.4 (.zip)
         </a>
       </div>
       <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-bottom:8px;">
-        Open <strong>facebook.com/marketplace/you/selling</strong>, click the <strong>SellEverything FB Sync &amp; Auto-Fill</strong> extension icon, and click <strong>Sync Links to SellEverything</strong> (or click <strong>Copy Sync JSON</strong> and paste below).
+        Open <strong>facebook.com/marketplace/you/selling</strong>, click the <strong>SellAnything</strong> extension icon, and click <strong>Sync Links to SellAnything</strong> (or click <strong>Copy Sync JSON</strong> and paste below).
       </div>
       <div class="btn-row">
         <a class="btn-link-pill" href="https://www.facebook.com/marketplace/you/selling" target="_blank" rel="noopener">

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>SellEverything FB Sync &amp; Auto-Fill</title>
+  <title>SellAnything</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -16,7 +16,7 @@
             <ellipse cx="32" cy="32" rx="22" ry="11" transform="rotate(120 32 32)" opacity="0.86" />
           </g>
         </svg>
-        <span>SellEverything Companion</span>
+        <span>SellAnything</span>
       </div>
       <span class="ver-pill">v1.4</span>
     </div>
@@ -37,19 +37,19 @@
         <button type="button" id="btn-read-clip" class="btn-secondary">Read Clipboard</button>
       </div>
       <div id="preview-body" class="muted">
-        Click <strong>Copy for Extension</strong> (FB Marketplace) or <strong>Buy Label on Pirate Ship</strong> inside SellEverything, then click <strong>Read Clipboard</strong> (or paste JSON below).
+        Click <strong>Copy for Extension</strong> (FB Marketplace) or <strong>Buy Label on Pirate Ship</strong> inside SellAnything, then click <strong>Read Clipboard</strong> (or paste JSON below).
       </div>
     </section>
 
     <details class="paste-wrap" id="paste-details">
-      <summary>Or paste SellEverything JSON payload manually</summary>
+      <summary>Or paste SellAnything JSON payload manually</summary>
       <textarea id="payload-textarea" rows="4" placeholder='{"__tonevault_pirateship":1,...} or {"__tonevault_fb":1,...}'></textarea>
       <button type="button" id="btn-parse-text" class="btn-secondary" style="margin-top:6px;width:100%;">Load Pasted Payload</button>
     </details>
 
     <div class="actions">
       <button type="button" id="btn-autofill" class="btn-primary" disabled>Auto-Fill Active Form</button>
-      <button type="button" id="btn-ps-sync-tracking" class="btn-secondary" hidden>Detect &amp; Sync Tracking to SellEverything</button>
+      <button type="button" id="btn-ps-sync-tracking" class="btn-secondary" hidden>Detect &amp; Sync Tracking to SellAnything</button>
       <div class="btn-pair">
         <button type="button" id="btn-open-fb" class="btn-link" style="flex:1;">FB Create Item &nearr;</button>
         <button type="button" id="btn-open-ps" class="btn-link" style="flex:1;">Pirate Ship &nearr;</button>
@@ -57,7 +57,7 @@
     </div>
   </div>
 
-  <!-- Mode 2: Scan & Sync Live FB Marketplace Links Back to SellEverything -->
+  <!-- Mode 2: Scan & Sync Live FB Marketplace Links Back to SellAnything -->
   <div id="pane-sync" hidden>
     <section class="card">
       <div class="row-between">
@@ -70,7 +70,7 @@
     </section>
 
     <section class="card">
-      <label class="field-label" for="tv-origin-input">SellEverything App URL</label>
+      <label class="field-label" for="tv-origin-input">SellAnything App URL</label>
       <input
         type="url"
         id="tv-origin-input"
@@ -78,7 +78,7 @@
         placeholder="https://tonevault.alexdziena.com"
         value="https://tonevault.alexdziena.com"
       />
-      <label class="field-label" for="tv-api-token-input" style="margin-top:8px;">SellEverything API Token (Optional — Multi-User)</label>
+      <label class="field-label" for="tv-api-token-input" style="margin-top:8px;">SellAnything API Token (Optional — Multi-User)</label>
       <input
         type="password"
         id="tv-api-token-input"
@@ -87,12 +87,12 @@
         autocomplete="off"
       />
       <div class="muted" style="margin-top:4px;font-size:11px;">
-        Direct sync uses your SellEverything API Token (recommended) or active browser session cookie.
+        Direct sync uses your SellAnything API Token (recommended) or active browser session cookie.
       </div>
     </section>
 
     <div class="actions">
-      <button type="button" id="btn-sync-to-tv" class="btn-primary" disabled>Sync 0 Links to SellEverything</button>
+      <button type="button" id="btn-sync-to-tv" class="btn-primary" disabled>Sync 0 Links to SellAnything</button>
       <div class="btn-pair">
         <button type="button" id="btn-copy-sync-json" class="btn-secondary" style="flex:1;" disabled>Copy Sync JSON</button>
         <button type="button" id="btn-open-fb-selling" class="btn-link" style="flex:1;">Your FB Listings &nearr;</button>
@@ -108,7 +108,7 @@
         <button type="button" id="btn-refresh-pending" class="btn-secondary">Refresh Queue</button>
       </div>
       <div id="pending-list-body" class="muted">
-        Click <strong>Refresh Queue</strong> to fetch deleted SKUs (Delete) and sold-out SKUs (Mark as Sold) from SellEverything.
+        Click <strong>Refresh Queue</strong> to fetch deleted SKUs (Delete) and sold-out SKUs (Mark as Sold) from SellAnything.
       </div>
     </section>
 

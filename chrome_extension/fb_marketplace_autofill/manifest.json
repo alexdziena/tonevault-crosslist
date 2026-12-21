@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "SellEverything -> Facebook Marketplace & Pirate Ship Auto-Fill",
+  "name": "SellAnything",
   "version": "1.4.0",
-  "description": "Auto-fills Facebook Marketplace, BST Groups, and Pirate Ship Single Label forms, syncs live listing links & purchased tracking numbers back to SellEverything, and runs 1-click pending FB Delete & Mark-as-Sold actions.",
+  "description": "Auto-fills Facebook Marketplace, BST Groups, and Pirate Ship Single Label forms, syncs live listing links & purchased tracking numbers back to SellAnything, and runs 1-click pending FB Delete & Mark-as-Sold actions.",
   "background": {
     "service_worker": "background.js"
   },
@@ -27,7 +27,7 @@
     "http://localhost/*"
   ],
   "action": {
-    "default_title": "SellEverything Auto-Fill & Sync",
+    "default_title": "SellAnything Auto-Fill & Sync",
     "default_popup": "popup.html"
   },
   "content_scripts": [

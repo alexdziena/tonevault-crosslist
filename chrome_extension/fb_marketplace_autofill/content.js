@@ -1,5 +1,5 @@
-// ToneVault Crosslist -> Facebook Marketplace (Personal) Auto-Fill Content Script
-// Scoped strictly to https://www.facebook.com/marketplace/create/*
+// SellAnything Chrome Extension v1.4.0 Content Script
+// Scoped to Facebook Marketplace, Groups, Messenger, and Pirate Ship
 
 if (!window.__tonevaultFbAutofillLoaded) {
   window.__tonevaultFbAutofillLoaded = true;
@@ -674,7 +674,7 @@ if (!window.__tonevaultFbAutofillLoaded) {
     const banner = document.createElement('div');
     banner.id = 'tonevault-pending-banner';
     banner.setAttribute('role', 'region');
-    banner.setAttribute('aria-label', 'ToneVault Pending Facebook Marketplace Actions');
+    banner.setAttribute('aria-label', 'SellAnything Pending Facebook Marketplace Actions');
     banner.style.cssText = [
       'position:fixed',
       'top:72px',
@@ -718,10 +718,10 @@ if (!window.__tonevaultFbAutofillLoaded) {
     banner.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:#0f766e;color:#ffffff;">
         <div>
-          <div style="font-weight:700;font-size:13px;">ToneVault Pending FB Actions (${list.length})</div>
+          <div style="font-weight:700;font-size:13px;">SellAnything Pending FB Actions (${list.length})</div>
           <div style="font-size:11px;opacity:0.9;">1-click Delete (deleted SKUs) &amp; Mark Sold (sold-out SKUs)</div>
         </div>
-        <button type="button" id="tv-pa-close" aria-label="Close ToneVault banner" style="border:none;background:transparent;color:#ffffff;cursor:pointer;font-size:18px;line-height:1;padding:2px 4px;">&times;</button>
+        <button type="button" id="tv-pa-close" aria-label="Close SellAnything banner" style="border:none;background:transparent;color:#ffffff;cursor:pointer;font-size:18px;line-height:1;padding:2px 4px;">&times;</button>
       </div>
       <div style="padding:8px 12px;max-height:220px;overflow-y:auto;">
         ${rowsHtml}
@@ -794,7 +794,7 @@ if (!window.__tonevaultFbAutofillLoaded) {
       if (!remaining.length) {
         if (statusEl) {
           statusEl.style.color = '#0f766e';
-          statusEl.textContent = `Done! Completed ${succeeded} action(s) and updated ToneVault.`;
+          statusEl.textContent = `Done! Completed ${succeeded} action(s) and updated SellAnything.`;
         }
         setTimeout(() => banner.remove(), 2400);
       } else {
@@ -1238,7 +1238,7 @@ if (!window.__tonevaultFbAutofillLoaded) {
     const bar = document.createElement('div');
     bar.id = 'tonevault-pirateship-bar';
     bar.setAttribute('role', 'region');
-    bar.setAttribute('aria-label', 'SellEverything Pirate Ship Auto-Fill');
+    bar.setAttribute('aria-label', 'SellAnything Pirate Ship Auto-Fill');
     bar.style.cssText = [
       'position:fixed',
       'bottom:18px',
@@ -1258,22 +1258,22 @@ if (!window.__tonevaultFbAutofillLoaded) {
 
     const titleText = cachedPayload?.order_number
       ? `${cachedPayload.order_number} · ${cachedPayload.item_title || cachedPayload.sku || 'Order'}`
-      : cachedPayload?.item_title || 'Ready to read SellEverything clipboard';
+      : cachedPayload?.item_title || 'Ready to read SellAnything clipboard';
 
     bar.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:9px 12px;background:#1c1c1c;border-bottom:1px solid #2e2e2e;">
         <div>
-          <div style="font-weight:700;font-size:12.5px;color:#3ecf8e;">SellEverything &rarr; Pirate Ship</div>
+          <div style="font-weight:700;font-size:12.5px;color:#3ecf8e;">SellAnything &rarr; Pirate Ship</div>
           <div id="tv-ps-sub" style="font-size:11px;color:#a0a0a0;max-width:255px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(titleText)}</div>
         </div>
-        <button type="button" id="tv-ps-close" aria-label="Close SellEverything Pirate Ship bar" style="border:none;background:transparent;color:#a0a0a0;cursor:pointer;font-size:18px;line-height:1;padding:2px 4px;">&times;</button>
+        <button type="button" id="tv-ps-close" aria-label="Close SellAnything Pirate Ship bar" style="border:none;background:transparent;color:#a0a0a0;cursor:pointer;font-size:18px;line-height:1;padding:2px 4px;">&times;</button>
       </div>
       <div style="padding:10px 12px;display:flex;flex-direction:column;gap:8px;">
         <div style="display:flex;gap:8px;">
           <button type="button" id="tv-ps-autofill" style="flex:1;border:none;border-radius:8px;padding:8px 10px;font-weight:700;font-size:12px;cursor:pointer;background:#3ecf8e;color:#081c13;">
             Auto-Fill Single Label
           </button>
-          <button type="button" id="tv-ps-sync-trk" style="border:1px solid #383838;border-radius:8px;padding:8px 10px;font-weight:600;font-size:11.5px;cursor:pointer;background:#222222;color:#ededed;" title="Detect purchased tracking number on this page and push to SellEverything">
+          <button type="button" id="tv-ps-sync-trk" style="border:1px solid #383838;border-radius:8px;padding:8px 10px;font-weight:600;font-size:11.5px;cursor:pointer;background:#222222;color:#ededed;" title="Detect purchased tracking number on this page and push to SellAnything">
             Sync Tracking
           </button>
         </div>
@@ -1315,7 +1315,7 @@ if (!window.__tonevaultFbAutofillLoaded) {
     bar.querySelector('#tv-ps-autofill')?.addEventListener('click', async () => {
       const payload = await loadPayload();
       if (!payload) {
-        setBarStatus('Click "Buy Label on Pirate Ship" inside SellEverything first so shipment details are copied.', '#f59e0b');
+        setBarStatus('Click "Buy Label on Pirate Ship" inside SellAnything first so shipment details are copied.', '#f59e0b');
         return;
       }
       if (subEl) {
@@ -1335,7 +1335,7 @@ if (!window.__tonevaultFbAutofillLoaded) {
     bar.querySelector('#tv-ps-sync-trk')?.addEventListener('click', async () => {
       const payload = await loadPayload();
       if (!payload?.order_id) {
-        setBarStatus('No SellEverything Order ID loaded. Start from an Order card\'s "Buy Label on Pirate Ship" button to sync tracking back.', '#f59e0b');
+        setBarStatus('No SellAnything Order ID loaded. Start from an Order card\'s "Buy Label on Pirate Ship" button to sync tracking back.', '#f59e0b');
         return;
       }
       const scanned = scanPirateShipTracking();
@@ -1343,7 +1343,7 @@ if (!window.__tonevaultFbAutofillLoaded) {
         setBarStatus('No USPS/UPS tracking number detected on this page yet. Buy the label first, then click Sync Tracking.', '#f59e0b');
         return;
       }
-      setBarStatus(`Pushing ${scanned.carrier} ${scanned.tracking_number} to SellEverything...`, '#a0a0a0');
+      setBarStatus(`Pushing ${scanned.carrier} ${scanned.tracking_number} to SellAnything...`, '#a0a0a0');
       chrome.runtime.sendMessage(
         {
           type: 'TONEVAULT_MARK_ORDER_SHIPPED',
@@ -1361,10 +1361,10 @@ if (!window.__tonevaultFbAutofillLoaded) {
           if (resp?.ok) {
             const remoteNote = resp.remote_push?.pushed
               ? ` & pushed live to ${payload.marketplace_name || 'marketplace'}!`
-              : ' (saved in SellEverything).';
+              : ' (saved in SellAnything).';
             setBarStatus(`Marked ${payload.order_number || payload.order_id} Shipped (${scanned.carrier} ${scanned.tracking_number})${remoteNote}`, '#3ecf8e');
           } else {
-            setBarStatus(resp?.error || 'Could not sync tracking to SellEverything.', '#f87171');
+            setBarStatus(resp?.error || 'Could not sync tracking to SellAnything.', '#f87171');
           }
         }
       );

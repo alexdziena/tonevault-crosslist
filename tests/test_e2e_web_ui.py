@@ -705,7 +705,7 @@ def test_e2e_facebook_personal_post_helper_modal_and_extension_autofill(ui_page:
     dlg = page.locator("#fb-personal-dialog")
     expect(dlg).to_be_visible()
     expect(dlg).to_contain_text("Post to Facebook Marketplace (Personal) — FB-UI-PEDAL-1")
-    expect(dlg).to_contain_text("Download Chrome Extension (.zip)")
+    expect(dlg).to_contain_text("Download SellAnything Extension (.zip)")
     expect(dlg).to_contain_text("Musical Instruments")
     expect(dlg).to_contain_text("Used - Like New")
     expect(dlg).to_contain_text("Classic green overdrive pedal in minty shape.")

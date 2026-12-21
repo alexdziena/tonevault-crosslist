@@ -25,7 +25,11 @@ from marketplace_auth import (
     _http_request,
     refresh_marketplace_token,
 )
-from shipping_optimizer import compute_boxed_dimensions, validate_ebay_fulfillment_policy_for_item
+from shipping_optimizer import (
+    compute_boxed_dimensions,
+    resolve_item_boxed_dimensions,
+    validate_ebay_fulfillment_policy_for_item,
+)
 
 
 _SYNTHETIC_LOCAL_RE = re.compile(
@@ -102,12 +106,7 @@ def _build_ebay_inventory_item_body(
     image_urls: List[str],
 ) -> Dict[str, Any]:
     """Build an eBay Sell Inventory Item payload including boxed package dimensions, packageType, and Brand/Model/Type aspects."""
-    boxed = compute_boxed_dimensions(
-        float(item.get("weight_lbs") or 10.0),
-        float(item.get("length_in") or 12.0),
-        float(item.get("width_in") or 12.0),
-        float(item.get("height_in") or 6.0),
-    )
+    boxed = resolve_item_boxed_dimensions(item)
     brand_val = str(item.get("brand") or "Unbranded").strip()[:65] or "Unbranded"
     model_val = str(item.get("model") or item["title"]).strip()[:65]
     mpn_val = (model_val or "Does Not Apply")[:65]
@@ -2497,6 +2496,7 @@ def sync_etsy_shipping_and_policies(
         rows = conn.execute(
             """
             SELECT i.id AS item_id, i.sku, i.is_demo, i.weight_lbs, i.length_in, i.width_in, i.height_in,
+                   i.boxed_weight_lbs, i.boxed_length_in, i.boxed_width_in, i.boxed_height_in,
                    l.external_listing_id
             FROM item_marketplace_listings l
             JOIN items i ON i.id = l.item_id
@@ -2510,12 +2510,7 @@ def sync_etsy_shipping_and_policies(
                 continue
             if r["is_demo"] or is_demo_item(item_id=r["item_id"], sku=r["sku"], db_path=db_path):
                 continue
-            boxed = compute_boxed_dimensions(
-                float(r["weight_lbs"] or 5.0),
-                float(r["length_in"] or 12.0),
-                float(r["width_in"] or 10.0),
-                float(r["height_in"] or 6.0),
-            )
+            boxed = resolve_item_boxed_dimensions(dict(r))
             patch_payload: Dict[str, Any] = {
                 "shipping_profile_id": int(sp_id),
                 "item_weight": boxed["weight_lbs"],
@@ -2672,12 +2667,7 @@ def publish_item_to_marketplace(
             db_path=db_path,
         )
 
-        boxed = compute_boxed_dimensions(
-            float(item.get("weight_lbs") or 5.0),
-            float(item.get("length_in") or 12.0),
-            float(item.get("width_in") or 10.0),
-            float(item.get("height_in") or 6.0),
-        )
+        boxed = resolve_item_boxed_dimensions(item)
         form_fields: Dict[str, Any] = {
             "quantity": str(avail_qty),
             "title": str(item["title"])[:140],
@@ -3088,12 +3078,7 @@ def push_live_attributes_to_marketplace(
             brand=item.get("brand", ""),
             model=item.get("model", ""),
         )
-        boxed = compute_boxed_dimensions(
-            float(item.get("weight_lbs") or 5.0),
-            float(item.get("length_in") or 12.0),
-            float(item.get("width_in") or 10.0),
-            float(item.get("height_in") or 6.0),
-        )
+        boxed = resolve_item_boxed_dimensions(item)
         patch_payload: Dict[str, Any] = {
             "title": str(item["title"])[:140],
             "description": str(item["description"] or item["title"]),
@@ -3600,12 +3585,7 @@ def _publish_ebay_via_sell_inventory_offer(
     settings: Dict[str, Any],
 ) -> Tuple[str, List[str]]:
     """Create (or reuse) an eBay Sell Inventory Offer and publish it, returning (live listingId, policy_warnings)."""
-    boxed = compute_boxed_dimensions(
-        float(item.get("weight_lbs") or 10.0),
-        float(item.get("length_in") or 12.0),
-        float(item.get("width_in") or 12.0),
-        float(item.get("height_in") or 6.0),
-    )
+    boxed = resolve_item_boxed_dimensions(item)
     policy_check = validate_ebay_fulfillment_policy_for_item(
         policies.get("fulfillment_policy"),
         boxed,
@@ -3718,12 +3698,7 @@ def _publish_ebay_via_trading_api(
     settings: Dict[str, Any],
 ) -> str:
     """Publish a live fixed-price listing via eBay Trading API AddFixedPriceItem (no Business Policies required)."""
-    boxed = compute_boxed_dimensions(
-        float(item.get("weight_lbs") or 10.0),
-        float(item.get("length_in") or 12.0),
-        float(item.get("width_in") or 12.0),
-        float(item.get("height_in") or 6.0),
-    )
+    boxed = resolve_item_boxed_dimensions(item)
     weight_major = int(boxed["weight_lbs"])
     weight_minor = max(0, int(round((boxed["weight_lbs"] - weight_major) * 16.0)))
     if weight_minor >= 16:

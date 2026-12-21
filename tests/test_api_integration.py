@@ -1603,3 +1603,79 @@ def test_new_marketplaces_exports_and_community_bst_api_workflow(
     assert api_client.patch(f"{live_server_url}/api/community/groups/{g2_id}", json={"enabled": False}).status_code == 200
     assert api_client.delete(f"{live_server_url}/api/community/groups/{g2_id}").status_code == 200
 
+
+def test_api_custom_boxed_dimensions_and_shipping_compare(
+    live_server_url: str, api_client: requests.Session
+) -> None:
+    """Verify explicit boxed dimensions on create/PATCH are never auto-padded and /api/shipping/compare echoes exact inputs."""
+    r_create = api_client.post(
+        f"{live_server_url}/api/items",
+        json={
+            "sku": "BOX-EXACT-01",
+            "title": "Boss DD-7 Delay Pedal",
+            "brand": "Boss",
+            "model": "DD-7",
+            "category": "Effects Pedals",
+            "condition": "Excellent",
+            "base_price": 135.0,
+            "total_quantity": 1,
+            "weight_lbs": 1.0,
+            "length_in": 5.0,
+            "width_in": 3.0,
+            "height_in": 2.0,
+            "boxed_weight_lbs": 2.4,
+            "boxed_length_in": 8.0,
+            "boxed_width_in": 6.0,
+            "boxed_height_in": 4.0,
+        },
+    )
+    assert r_create.status_code == 201
+    created_id = r_create.json()["item"]["id"]
+    item_state = next(i for i in r_create.json()["state"]["items"] if i["id"] == created_id)
+    assert item_state["has_custom_boxed_dimensions"] is True
+    assert item_state["boxed_dimensions"] == {
+        "weight_lbs": 2.4,
+        "length_in": 8.0,
+        "width_in": 6.0,
+        "height_in": 4.0,
+    }
+
+    # Clear custom boxed dimensions -> reverts to +10% / +2 lbs on inventory dimensions
+    r_clear = api_client.patch(
+        f"{live_server_url}/api/items/{created_id}",
+        json={
+            "boxed_weight_lbs": None,
+            "boxed_length_in": None,
+            "boxed_width_in": None,
+            "boxed_height_in": None,
+        },
+    )
+    assert r_clear.status_code == 200
+    item_auto = next(i for i in r_clear.json()["state"]["items"] if i["id"] == created_id)
+    assert item_auto["has_custom_boxed_dimensions"] is False
+    assert item_auto["boxed_dimensions"] == {
+        "weight_lbs": 3.0,
+        "length_in": 6,
+        "width_in": 4,
+        "height_in": 3,
+    }
+
+    # /api/shipping/compare preserves exact boxed inputs
+    r_cmp = api_client.post(
+        f"{live_server_url}/api/shipping/compare",
+        json={
+            "weight_lbs": 14.3,
+            "length_in": 20.5,
+            "width_in": 15.0,
+            "height_in": 8.5,
+            "origin_zip": "11218",
+            "dest_zip": "94107",
+            "marketplace_id": "reverb",
+        },
+    )
+    assert r_cmp.status_code == 200
+    body = r_cmp.json()
+    assert body["weight_lbs"] == 14.3
+    assert body["length_in"] == 20.5
+    assert body["width_in"] == 15.0
+    assert body["height_in"] == 8.5

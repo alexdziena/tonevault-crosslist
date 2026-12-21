@@ -1767,3 +1767,36 @@ def test_e2e_new_marketplaces_and_community_bst_offer_accept_workflow(ui_page: P
     expect(page.locator("#panel-orders")).to_be_visible()
     expect(page.locator("#panel-orders")).to_contain_text("$1550.00")
 
+
+def test_e2e_shipping_tab_preserves_and_saves_custom_boxed_dimensions(ui_page: Page) -> None:
+    """Verify editing Boxed Weight/Length/Width/Height on the Shipping tab is NOT overridden on Compare Independent Rates, and Save persists exact values."""
+    page = ui_page
+    page.locator("button.rail-item[data-tab='shipping']").click()
+    expect(page.locator("#panel-shipping")).to_be_visible()
+
+    # Edit boxed dimensions to exact custom box values and compare rates
+    _fill_md(page, "ship-w", "14.5")
+    _fill_md(page, "ship-l", "23.5")
+    _fill_md(page, "ship-wi", "15")
+    _fill_md(page, "ship-h", "8.5")
+    _fill_md(page, "ship-dest", "10001")
+    page.locator("#btn-compare-shipping").click()
+
+    # Wait for comparison update and verify user-entered boxed dimensions were NOT overwritten
+    expect(page.locator("#panel-shipping")).to_contain_text("Custom Boxed Dimensions (Edited)")
+    expect(page.locator("#ship-w input")).to_have_value("14.5")
+    expect(page.locator("#ship-l input")).to_have_value("23.5")
+    expect(page.locator("#ship-wi input")).to_have_value("15")
+    expect(page.locator("#ship-h input")).to_have_value("8.5")
+    expect(page.locator("#ship-dest input")).to_have_value("10001")
+
+    # Save exact boxed dimensions to the item -> persists across reload with zero +10%/+2 lbs auto-padding
+    page.locator("#btn-save-boxed-dims").click()
+    expect(page.locator("#panel-shipping")).to_contain_text("Saved Custom Boxed Dimensions")
+    page.reload(wait_until="networkidle")
+    page.locator("button.rail-item[data-tab='shipping']").click()
+    expect(page.locator("#panel-shipping")).to_contain_text("Saved Custom Boxed Dimensions")
+    expect(page.locator("#ship-w input")).to_have_value("14.5")
+    expect(page.locator("#ship-l input")).to_have_value("23.5")
+    expect(page.locator("#ship-wi input")).to_have_value("15")
+    expect(page.locator("#ship-h input")).to_have_value("8.5")

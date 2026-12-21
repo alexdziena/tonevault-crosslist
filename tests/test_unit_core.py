@@ -4508,4 +4508,81 @@ def test_audit_fixes_qa_mode_haversine_pricing_stockx_bonanza_and_smtp(isolated_
         assert try_send_smtp_email(eml_bad)["sent"] is False
 
 
+def test_custom_boxed_dimensions_not_overridden_only_inventory_dims_auto_padded(isolated_env) -> None:
+    """Explicit boxed dimensions are preserved verbatim; +10%/+2 lbs applies ONLY to unboxed inventory dimensions."""
+    from marketplaces import update_item_attributes
+    from shipping_optimizer import compare_shipping_options, resolve_item_boxed_dimensions
+
+    db_path, _ = isolated_env
+
+    # 1. No custom boxed dimensions -> auto-derived from inventory dimensions (+10% ceil, +2 lbs)
+    auto_res = resolve_item_boxed_dimensions(
+        {"weight_lbs": 10.0, "length_in": 20.0, "width_in": 10.0, "height_in": 5.0}
+    )
+    assert auto_res["is_custom_boxed"] is False
+    assert auto_res["weight_lbs"] == 12.0
+    assert (auto_res["length_in"], auto_res["width_in"], auto_res["height_in"]) == (22, 11, 6)
+
+    # 2. Explicit boxed dimensions -> preserved verbatim with ZERO +10% or +2 lbs override
+    custom_res = resolve_item_boxed_dimensions(
+        {
+            "weight_lbs": 10.0,
+            "length_in": 20.0,
+            "width_in": 10.0,
+            "height_in": 5.0,
+            "boxed_weight_lbs": 11.2,
+            "boxed_length_in": 21.5,
+            "boxed_width_in": 12.0,
+            "boxed_height_in": 7.0,
+        }
+    )
+    assert custom_res["is_custom_boxed"] is True
+    assert custom_res["weight_lbs"] == 11.2
+    assert (custom_res["length_in"], custom_res["width_in"], custom_res["height_in"]) == (21.5, 12.0, 7.0)
+
+    # 3. Updating item boxed dimensions persists exact values and clearing with None reverts to auto-padding
+    updated = update_item_attributes(
+        "item-fender-strat-62",
+        {
+            "boxed_weight_lbs": 18.4,
+            "boxed_length_in": 43.0,
+            "boxed_width_in": 16.0,
+            "boxed_height_in": 5.5,
+        },
+        db_path=db_path,
+    )
+    resolved_saved = resolve_item_boxed_dimensions(updated)
+    assert resolved_saved["is_custom_boxed"] is True
+    assert resolved_saved["weight_lbs"] == 18.4
+    assert (resolved_saved["length_in"], resolved_saved["width_in"], resolved_saved["height_in"]) == (43.0, 16.0, 5.5)
+
+    cleared = update_item_attributes(
+        "item-fender-strat-62",
+        {
+            "boxed_weight_lbs": None,
+            "boxed_length_in": None,
+            "boxed_width_in": None,
+            "boxed_height_in": None,
+        },
+        db_path=db_path,
+    )
+    resolved_cleared = resolve_item_boxed_dimensions(cleared)
+    assert resolved_cleared["is_custom_boxed"] is False
+    assert resolved_cleared["weight_lbs"] == round(float(cleared["weight_lbs"]) + 2.0, 2)
+
+    # 4. compare_shipping_options echoes the exact package dimensions compared
+    cmp = compare_shipping_options(
+        weight_lbs=11.2,
+        length_in=21.5,
+        width_in=12.0,
+        height_in=7.0,
+        origin_zip="11218",
+        dest_zip="90210",
+    )
+    assert cmp["weight_lbs"] == 11.2
+    assert cmp["length_in"] == 21.5
+    assert cmp["width_in"] == 12.0
+    assert cmp["height_in"] == 7.0
+
+
 

@@ -159,6 +159,10 @@ def init_db(db_path: Optional[Path] = None) -> None:
             length_in REAL NOT NULL DEFAULT 44.0,
             width_in REAL NOT NULL DEFAULT 17.0,
             height_in REAL NOT NULL DEFAULT 6.0,
+            boxed_weight_lbs REAL,
+            boxed_length_in REAL,
+            boxed_width_in REAL,
+            boxed_height_in REAL,
             base_price REAL NOT NULL,
             total_quantity INTEGER NOT NULL CHECK(total_quantity >= 0),
             reserved_quantity INTEGER NOT NULL DEFAULT 0 CHECK(reserved_quantity >= 0),
@@ -600,6 +604,10 @@ def init_db(db_path: Optional[Path] = None) -> None:
         )
         conn.execute("PRAGMA legacy_alter_table=OFF;")
         conn.execute("PRAGMA foreign_keys=ON;")
+    item_cols = _table_cols("items")
+    for bcol in ("boxed_weight_lbs", "boxed_length_in", "boxed_width_in", "boxed_height_in"):
+        if bcol not in item_cols:
+            conn.execute(f"ALTER TABLE items ADD COLUMN {bcol} REAL;")
 
     # 4. Migrate legacy marketplace_credentials (PK marketplace_id -> PK (user_id, marketplace_id))
     cred_cols = _table_cols("marketplace_credentials")

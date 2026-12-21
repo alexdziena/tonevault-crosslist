@@ -145,7 +145,12 @@ from pricing import (
     resolve_all_marketplace_prices,
     update_marketplace_pricing_rule,
 )
-from shipping_optimizer import compare_shipping_options, compute_boxed_dimensions, get_item_shipping_policy_warnings
+from shipping_optimizer import (
+    compare_shipping_options,
+    compute_boxed_dimensions,
+    get_item_shipping_policy_warnings,
+    resolve_item_boxed_dimensions,
+)
 from spellcheck_engine import (
     add_user_dictionary_word,
     list_user_dictionary_words,
@@ -904,13 +909,14 @@ def build_dashboard_state(
         item["is_demo"] = bool(item.get("is_demo"))
         item["image_urls"] = json.loads(item.get("image_urls_json") or "[]")
         item["channels"] = channels
-        boxed = compute_boxed_dimensions(
-            float(item["weight_lbs"]),
-            float(item["length_in"]),
-            float(item["width_in"]),
-            float(item["height_in"]),
-        )
-        item["boxed_dimensions"] = boxed
+        boxed = resolve_item_boxed_dimensions(item)
+        item["boxed_dimensions"] = {
+            "weight_lbs": boxed["weight_lbs"],
+            "length_in": boxed["length_in"],
+            "width_in": boxed["width_in"],
+            "height_in": boxed["height_in"],
+        }
+        item["has_custom_boxed_dimensions"] = bool(boxed.get("is_custom_boxed"))
         item["shipping_warnings"] = get_item_shipping_policy_warnings(boxed)
         from category_matcher import match_channel_category
         from inventory_ops import _map_channel_condition, _strip_html_plain
@@ -1058,16 +1064,24 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             raise ValueError(f"Folder not found: {raw_folder_id}")
         folder_id = raw_folder_id
 
+    from marketplaces import _parse_optional_boxed_float
+
+    boxed_weight_lbs = _parse_optional_boxed_float(payload.get("boxed_weight_lbs"), "boxed_weight_lbs")
+    boxed_length_in = _parse_optional_boxed_float(payload.get("boxed_length_in"), "boxed_length_in")
+    boxed_width_in = _parse_optional_boxed_float(payload.get("boxed_width_in"), "boxed_width_in")
+    boxed_height_in = _parse_optional_boxed_float(payload.get("boxed_height_in"), "boxed_height_in")
+
     item_category = str(payload.get("category") or "Electric Guitars").strip() or "Electric Guitars"
     conn.execute(
         """
         INSERT INTO items (
             id, user_id, sku, title, description, brand, model, category, condition,
             year, finish_color, serial_number, weight_lbs, length_in, width_in, height_in,
+            boxed_weight_lbs, boxed_length_in, boxed_width_in, boxed_height_in,
             base_price, total_quantity, reserved_quantity, sold_quantity,
             attribute_revision, origin_zip, seller_name, seller_email, is_demo, image_urls_json,
             folder_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             item_id,
@@ -1086,6 +1100,10 @@ def create_item_record(payload: Dict[str, Any], db_path: Optional[Path] = None) 
             float(payload.get("length_in") or 44.0),
             float(payload.get("width_in") or 17.0),
             float(payload.get("height_in") or 6.0),
+            boxed_weight_lbs,
+            boxed_length_in,
+            boxed_width_in,
+            boxed_height_in,
             base_price,
             total_qty,
             payload.get("origin_zip") or app_cfg["origin_zip"],
@@ -1141,12 +1159,7 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
     sale_price = float(payload.get("sale_price") or prices.get(marketplace_id, item["base_price"]))
     ship_zip = str(payload.get("ship_zip") or "90210").strip()
 
-    boxed = compute_boxed_dimensions(
-        float(item["weight_lbs"]),
-        float(item["length_in"]),
-        float(item["width_in"]),
-        float(item["height_in"]),
-    )
+    boxed = resolve_item_boxed_dimensions(item)
     ship_opt = compare_shipping_options(
         weight_lbs=boxed["weight_lbs"],
         length_in=boxed["length_in"],

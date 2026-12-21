@@ -43,6 +43,46 @@ def compute_boxed_dimensions(
     }
 
 
+def _positive_optional_float(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0.0:
+        return None
+    return num
+
+
+def resolve_item_boxed_dimensions(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Return effective boxed dimensions for an item.
+
+    Explicit user-entered boxed dimensions (boxed_weight_lbs / boxed_length_in /
+    boxed_width_in / boxed_height_in) are ALWAYS preserved as-is without adding
+    +10% or +2 lbs. The automatic +10% (rounded up) and +2 lbs rule is ONLY
+    applied to unboxed inventory dimensions when no explicit boxed value is set.
+    """
+    auto_boxed = compute_boxed_dimensions(
+        float(item.get("weight_lbs") or 10.0),
+        float(item.get("length_in") or 12.0),
+        float(item.get("width_in") or 12.0),
+        float(item.get("height_in") or 6.0),
+    )
+    custom_w = _positive_optional_float(item.get("boxed_weight_lbs"))
+    custom_l = _positive_optional_float(item.get("boxed_length_in"))
+    custom_wi = _positive_optional_float(item.get("boxed_width_in"))
+    custom_h = _positive_optional_float(item.get("boxed_height_in"))
+    is_custom = any(v is not None for v in (custom_w, custom_l, custom_wi, custom_h))
+    return {
+        "weight_lbs": round(custom_w, 2) if custom_w is not None else auto_boxed["weight_lbs"],
+        "length_in": round(custom_l, 2) if custom_l is not None else auto_boxed["length_in"],
+        "width_in": round(custom_wi, 2) if custom_wi is not None else auto_boxed["width_in"],
+        "height_in": round(custom_h, 2) if custom_h is not None else auto_boxed["height_in"],
+        "is_custom_boxed": is_custom,
+    }
+
+
 # Carrier domestic service limits used for proactive shipping policy compatibility checks
 _EBAY_SERVICE_LIMITS: List[tuple[str, Dict[str, Any]]] = [
     ("USPSFirstClass", {"label": "USPS First Class", "max_weight_lbs": 1.0, "max_length_in": 22, "max_lpg_in": 84}),
@@ -561,6 +601,10 @@ def compare_shipping_options(
     return {
         "origin_zip": origin_zip,
         "dest_zip": dest_zip,
+        "weight_lbs": round(float(weight_lbs), 2),
+        "length_in": round(float(length_in), 2),
+        "width_in": round(float(width_in), 2),
+        "height_in": round(float(height_in), 2),
         "zone": zone,
         "marketplace_id": marketplace_id,
         "has_live_rates": bool(live_quotes),

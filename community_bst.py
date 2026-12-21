@@ -32,7 +32,7 @@ from paxos_consensus import (
     reserve_cart_item,
 )
 from pricing import resolve_all_marketplace_prices
-from shipping_optimizer import compare_shipping_options, compute_boxed_dimensions
+from shipping_optimizer import compare_shipping_options, resolve_item_boxed_dimensions
 
 _REDDIT_USER_AGENT = "SellEverything-Crosslist/2.0 (by /u/selleverything)"
 
@@ -745,12 +745,7 @@ def build_community_post_draft(
     clean_desc = _strip_html_plain(item.get("description") or item["title"])
     zip_val = str(origin_zip or item.get("origin_zip") or "37203").strip()
     state_code = _zip_to_us_state(zip_val)
-    boxed = compute_boxed_dimensions(
-        float(item.get("weight_lbs") or 5.0),
-        float(item.get("length_in") or 12.0),
-        float(item.get("width_in") or 10.0),
-        float(item.get("height_in") or 6.0),
-    )
+    boxed = resolve_item_boxed_dimensions(item)
     ts_url = str(timestamp_photo_url or "").strip()
     ts_line = (
         f"**Timestamp Photo:** {ts_url}"
@@ -1294,12 +1289,7 @@ def accept_community_offer(
     # 2. Prep shipping quote & fee/payout breakdown
     app_cfg = get_app_settings(db_path=db_path, user_id=uid)
     origin_zip = str(item.get("origin_zip") or app_cfg.get("origin_zip") or "37203")
-    boxed = compute_boxed_dimensions(
-        float(item.get("weight_lbs") or 5.0),
-        float(item.get("length_in") or 12.0),
-        float(item.get("width_in") or 10.0),
-        float(item.get("height_in") or 6.0),
-    )
+    boxed = resolve_item_boxed_dimensions(item)
     ship_opt = compare_shipping_options(
         weight_lbs=boxed["weight_lbs"],
         length_in=boxed["length_in"],

@@ -62,6 +62,7 @@ const state = {
   pendingAuthMpId: null,
   selectedShippingItemId: null,
   shippingResult: null,
+  shippingForm: null,
   importPreview: null,
   pendingDeleteSku: null,
   intenseDeleteSpec: null,
@@ -2207,6 +2208,14 @@ function openItemDialog(itemId = null) {
   document.getElementById('f-length').value = item ? item.length_in : 44;
   document.getElementById('f-width').value = item ? item.width_in : 17;
   document.getElementById('f-height').value = item ? item.height_in : 6;
+  const setOptionalBoxed = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.value = val !== null && val !== undefined && val !== '' ? String(val) : '';
+  };
+  setOptionalBoxed('f-boxed-weight', item ? item.boxed_weight_lbs : '');
+  setOptionalBoxed('f-boxed-length', item ? item.boxed_length_in : '');
+  setOptionalBoxed('f-boxed-width', item ? item.boxed_width_in : '');
+  setOptionalBoxed('f-boxed-height', item ? item.boxed_height_in : '');
   document.getElementById('f-origin-zip').value = item
     ? item.origin_zip
     : (state.data?.settings?.origin_zip || '37203');
@@ -2667,11 +2676,35 @@ function renderConsistency() {
   );
 }
 
+function _defaultShippingFormForItem(selected, existingDestZip = '') {
+  const bd = selected.boxed_dimensions || {};
+  return {
+    item_id: selected.id,
+    weight_lbs: String(bd.weight_lbs ?? selected.weight_lbs ?? 10),
+    length_in: String(bd.length_in ?? selected.length_in ?? 12),
+    width_in: String(bd.width_in ?? selected.width_in ?? 12),
+    height_in: String(bd.height_in ?? selected.height_in ?? 6),
+    origin_zip: String(selected.origin_zip || state.data?.settings?.origin_zip || '37203'),
+    dest_zip: String(existingDestZip || selected.shipping_preview?.dest_zip || '90210'),
+    marketplace_id: String(selected.shipping_preview?.marketplace_id || 'reverb'),
+    dirty: false,
+  };
+}
+
 async function runShippingComparison(payload) {
   state.shippingResult = await api('/api/shipping/compare', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+  if (state.shippingForm) {
+    state.shippingForm.weight_lbs = String(payload.weight_lbs);
+    state.shippingForm.length_in = String(payload.length_in);
+    state.shippingForm.width_in = String(payload.width_in);
+    state.shippingForm.height_in = String(payload.height_in);
+    state.shippingForm.origin_zip = String(payload.origin_zip);
+    state.shippingForm.dest_zip = String(payload.dest_zip);
+    state.shippingForm.marketplace_id = String(payload.marketplace_id);
+  }
   renderShipping();
 }
 
@@ -2684,10 +2717,18 @@ function renderShipping() {
   }
   const selected = items.find((i) => i.id === state.selectedShippingItemId) || items[0];
   state.selectedShippingItemId = selected.id;
+  if (!state.shippingForm || state.shippingForm.item_id !== selected.id) {
+    state.shippingForm = _defaultShippingFormForItem(selected, state.shippingForm?.dest_zip || '');
+  } else if (!state.shippingForm.dirty) {
+    const fresh = _defaultShippingFormForItem(selected, state.shippingForm.dest_zip);
+    state.shippingForm = { ...fresh, marketplace_id: state.shippingForm.marketplace_id || fresh.marketplace_id };
+  }
+  const form = state.shippingForm;
   const res = state.shippingResult || selected.shipping_preview;
   const easypostConfigured = Boolean(state.data?.settings?.easypost_configured);
   const hasLiveRates = Boolean(res.has_live_rates);
   const buyLabelUrl = res.buy_label_url || 'https://ship.pirateship.com/';
+  const isCustomSaved = Boolean(selected.has_custom_boxed_dimensions);
 
   const quotesHtml = res.quotes
     .map(
@@ -2728,6 +2769,13 @@ function renderShipping() {
           : easypostConfigured
             ? `<strong>EasyPost API key configured</strong> — click <strong>Compare Independent Rates</strong> to fetch live carrier quotes for this ZIP pair.`
             : `<strong>Offline Rate Estimates Active</strong> — rates below are Commercial Plus / Haversine Zone ${res.zone} estimates (not live carrier quotes). Add an optional EasyPost API key in <strong>Settings</strong> for real-time USPS/UPS/FedEx quotes, or purchase discounted postage directly on <strong>Pirate Ship</strong>.`}
+        <div style="margin-top:6px;font-size:12px;color:var(--md-sys-color-on-surface-variant);">
+          ${form.dirty
+            ? '<span class="badge badge-primary">Custom Boxed Dimensions (Edited)</span> Your typed boxed dimensions are used as-is and will not be overwritten.'
+            : isCustomSaved
+              ? '<span class="badge badge-success">Saved Custom Boxed Dimensions</span> Using exact boxed dimensions saved on this item (no auto-padding applied).'
+              : '<span class="badge badge-secondary">Auto-derived from Inventory Dimensions (+10% / +2 lbs)</span> Edit any boxed field below to compare your exact box without overriding.'}
+        </div>
       </div>
 
       <div class="form-grid">
@@ -2741,16 +2789,16 @@ function renderShipping() {
           <span>Compare Against Marketplace Default</span>
           <select id="ship-mp-select">
             ${state.data.marketplaces
-              .map((m) => `<option value="${esc(m.id)}" ${m.id === res.marketplace_id ? 'selected' : ''}>${esc(m.name)}</option>`)
+              .map((m) => `<option value="${esc(m.id)}" ${m.id === form.marketplace_id ? 'selected' : ''}>${esc(m.name)}</option>`)
               .join('')}
           </select>
         </label>
-        <md-outlined-text-field label="Boxed Weight (lbs)" id="ship-w" type="number" step="0.1" value="${selected.boxed_dimensions?.weight_lbs ?? selected.weight_lbs}"></md-outlined-text-field>
-        <md-outlined-text-field label="Boxed Length (in)" id="ship-l" type="number" step="1" value="${selected.boxed_dimensions?.length_in ?? selected.length_in}"></md-outlined-text-field>
-        <md-outlined-text-field label="Boxed Width (in)" id="ship-wi" type="number" step="1" value="${selected.boxed_dimensions?.width_in ?? selected.width_in}"></md-outlined-text-field>
-        <md-outlined-text-field label="Boxed Height (in)" id="ship-h" type="number" step="1" value="${selected.boxed_dimensions?.height_in ?? selected.height_in}"></md-outlined-text-field>
-        <md-outlined-text-field label="Origin ZIP" id="ship-orig" value="${selected.origin_zip}"></md-outlined-text-field>
-        <md-outlined-text-field label="Destination ZIP" id="ship-dest" value="${res.dest_zip || '90210'}"></md-outlined-text-field>
+        <md-outlined-text-field label="Boxed Weight (lbs)" id="ship-w" type="number" step="0.1" value="${esc(form.weight_lbs)}"></md-outlined-text-field>
+        <md-outlined-text-field label="Boxed Length (in)" id="ship-l" type="number" step="0.5" value="${esc(form.length_in)}"></md-outlined-text-field>
+        <md-outlined-text-field label="Boxed Width (in)" id="ship-wi" type="number" step="0.5" value="${esc(form.width_in)}"></md-outlined-text-field>
+        <md-outlined-text-field label="Boxed Height (in)" id="ship-h" type="number" step="0.5" value="${esc(form.height_in)}"></md-outlined-text-field>
+        <md-outlined-text-field label="Origin ZIP" id="ship-orig" value="${esc(form.origin_zip)}"></md-outlined-text-field>
+        <md-outlined-text-field label="Destination ZIP" id="ship-dest" value="${esc(form.dest_zip)}"></md-outlined-text-field>
       </div>
 
       <div class="btn-row">
@@ -2758,6 +2806,13 @@ function renderShipping() {
           <md-icon slot="icon">search</md-icon>
           Compare Independent Rates
         </md-filled-button>
+        <md-filled-tonal-button id="btn-save-boxed-dims" title="Save these exact boxed dimensions to this inventory item so they are never auto-padded on shipping or marketplace pushes">
+          <md-icon slot="icon">save</md-icon>
+          Save Boxed Dimensions to Item
+        </md-filled-tonal-button>
+        ${form.dirty
+          ? `<md-outlined-button id="btn-reset-shipping-dims">Reset to Item Default</md-outlined-button>`
+          : ''}
         <span class="badge ${res.recommended.is_verified_live ? 'badge-success' : 'badge-primary'}">
           Lowest ${res.recommended.is_verified_live ? 'Live Quote' : 'Estimate'}: ${esc(res.recommended.provider)} (${money(res.recommended.cost)})
         </span>
@@ -2784,24 +2839,87 @@ function renderShipping() {
     </div>
   `;
 
+  const syncFormFromInputs = (markDirty = true) => {
+    if (!state.shippingForm) return;
+    state.shippingForm.weight_lbs = document.getElementById('ship-w')?.value ?? state.shippingForm.weight_lbs;
+    state.shippingForm.length_in = document.getElementById('ship-l')?.value ?? state.shippingForm.length_in;
+    state.shippingForm.width_in = document.getElementById('ship-wi')?.value ?? state.shippingForm.width_in;
+    state.shippingForm.height_in = document.getElementById('ship-h')?.value ?? state.shippingForm.height_in;
+    state.shippingForm.origin_zip = document.getElementById('ship-orig')?.value ?? state.shippingForm.origin_zip;
+    state.shippingForm.dest_zip = document.getElementById('ship-dest')?.value ?? state.shippingForm.dest_zip;
+    state.shippingForm.marketplace_id = document.getElementById('ship-mp-select')?.value ?? state.shippingForm.marketplace_id;
+    if (markDirty) state.shippingForm.dirty = true;
+  };
+
+  ['ship-w', 'ship-l', 'ship-wi', 'ship-h', 'ship-orig', 'ship-dest'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener('input', () => syncFormFromInputs(true));
+      el.addEventListener('change', () => syncFormFromInputs(true));
+    }
+  });
+  document.getElementById('ship-mp-select')?.addEventListener('change', () => syncFormFromInputs(false));
+
   document.getElementById('ship-item-select').onchange = (e) => {
     state.selectedShippingItemId = e.target.value;
     state.shippingResult = null;
+    const nextItem = items.find((i) => i.id === e.target.value) || items[0];
+    state.shippingForm = _defaultShippingFormForItem(nextItem, state.shippingForm?.dest_zip || '');
     renderShipping();
   };
 
   document.getElementById('btn-compare-shipping').onclick = () => {
+    syncFormFromInputs(true);
     runShippingComparison({
-      weight_lbs: Number(document.getElementById('ship-w').value),
-      length_in: Number(document.getElementById('ship-l').value),
-      width_in: Number(document.getElementById('ship-wi').value),
-      height_in: Number(document.getElementById('ship-h').value),
-      origin_zip: document.getElementById('ship-orig').value,
-      dest_zip: document.getElementById('ship-dest').value,
-      marketplace_id: document.getElementById('ship-mp-select').value,
+      weight_lbs: Number(state.shippingForm.weight_lbs),
+      length_in: Number(state.shippingForm.length_in),
+      width_in: Number(state.shippingForm.width_in),
+      height_in: Number(state.shippingForm.height_in),
+      origin_zip: state.shippingForm.origin_zip,
+      dest_zip: state.shippingForm.dest_zip,
+      marketplace_id: state.shippingForm.marketplace_id,
       declared_value: selected.base_price,
     });
   };
+
+  document.getElementById('btn-save-boxed-dims')?.addEventListener('click', async () => {
+    syncFormFromInputs(true);
+    const w = Number(state.shippingForm.weight_lbs);
+    const l = Number(state.shippingForm.length_in);
+    const wi = Number(state.shippingForm.width_in);
+    const h = Number(state.shippingForm.height_in);
+    if (![w, l, wi, h].every((v) => Number.isFinite(v) && v > 0)) {
+      showSnackbar('Enter valid positive numbers for Boxed Weight, Length, Width, and Height.', true);
+      return;
+    }
+    const btn = document.getElementById('btn-save-boxed-dims');
+    setBtnBusy(btn, true, 'Saving...');
+    try {
+      const updated = await api(`/api/items/${encodeURIComponent(selected.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          boxed_weight_lbs: w,
+          boxed_length_in: l,
+          boxed_width_in: wi,
+          boxed_height_in: h,
+        }),
+      });
+      state.data = updated.state;
+      state.shippingForm.dirty = false;
+      renderAll();
+      showSnackbar(`Saved exact boxed dimensions (${w} lbs, ${l}x${wi}x${h}") to ${selected.title}.`);
+    } catch (err) {
+      showSnackbar(err.message || 'Failed to save boxed dimensions.', true);
+    } finally {
+      setBtnBusy(btn, false);
+    }
+  });
+
+  document.getElementById('btn-reset-shipping-dims')?.addEventListener('click', () => {
+    state.shippingResult = null;
+    state.shippingForm = _defaultShippingFormForItem(selected, state.shippingForm?.dest_zip || '');
+    renderShipping();
+  });
 }
 
 function openCheckoutDialog(itemId = null, reservationId = null, marketplaceId = null, opts = {}) {
@@ -5109,6 +5227,10 @@ document.getElementById('btn-item-save').addEventListener('click', async () => {
   if (saveBtn?.disabled) return;
 
   const editId = document.getElementById('edit-item-id').value;
+  const readOptNum = (id) => {
+    const raw = String(document.getElementById(id)?.value ?? '').trim();
+    return raw === '' ? null : Number(raw);
+  };
   const payload = {
     title: document.getElementById('f-title').value,
     sku: document.getElementById('f-sku').value,
@@ -5126,6 +5248,10 @@ document.getElementById('btn-item-save').addEventListener('click', async () => {
     length_in: Number(document.getElementById('f-length').value),
     width_in: Number(document.getElementById('f-width').value),
     height_in: Number(document.getElementById('f-height').value),
+    boxed_weight_lbs: readOptNum('f-boxed-weight'),
+    boxed_length_in: readOptNum('f-boxed-length'),
+    boxed_width_in: readOptNum('f-boxed-width'),
+    boxed_height_in: readOptNum('f-boxed-height'),
     origin_zip: document.getElementById('f-origin-zip').value,
     description: document.getElementById('f-description').value,
   };

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -1371,6 +1372,25 @@ SYNCABLE_ATTRIBUTES = (
     "seller_email",
 )
 
+NULLABLE_BOXED_ATTRIBUTES = (
+    "boxed_weight_lbs",
+    "boxed_length_in",
+    "boxed_width_in",
+    "boxed_height_in",
+)
+
+
+def _parse_optional_boxed_float(raw: Any, field_name: str) -> Optional[float]:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a positive number or blank.") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{field_name} must be > 0 (or leave blank to auto-calculate from item dimensions).")
+    return round(val, 2)
+
 
 def update_item_attributes(
     item_id: str,
@@ -1391,6 +1411,9 @@ def update_item_attributes(
     for key in SYNCABLE_ATTRIBUTES:
         if key in updates and updates[key] is not None:
             filtered[key] = updates[key]
+    for bkey in NULLABLE_BOXED_ATTRIBUTES:
+        if bkey in updates:
+            filtered[bkey] = _parse_optional_boxed_float(updates[bkey], bkey)
 
     has_folder_update = "folder_id" in updates
     folder_val: Optional[str] = None

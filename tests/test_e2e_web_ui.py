@@ -445,8 +445,10 @@ def test_e2e_paxos_cart_hold_shipping_offers_and_orders(ui_page: Page) -> None:
     expect(page.locator("#panel-orders")).to_contain_text("Insert PDF")
     expect(page.locator("#panel-orders")).to_contain_text("Receipt PDF")
     expect(page.locator("#panel-orders")).to_contain_text("Preview Email Receipt")
+    # Unpaid local REF-LOCAL-... reference must NOT be rendered as a clickable carrier tracking link
+    assert page.locator("#panel-orders a.order-tracking-link").count() == 0
 
-    # Verify synced external order renders the 1-click official marketplace label CTA & Verified tracking badge
+    # Verify synced external order renders the 1-click official marketplace label CTA & Verified tracking link
     conn_e2e.execute(
         """
         UPDATE orders
@@ -466,6 +468,13 @@ def test_e2e_paxos_cart_hold_shipping_offers_and_orders(ui_page: Page) -> None:
     expect(page.locator("#panel-orders")).to_contain_text("Awaiting Shipment")
     expect(page.locator("#panel-orders")).to_contain_text("Copy Tracking")
     expect(page.locator("#panel-orders a[href='https://reverb.com/my/selling/orders/27068964']")).to_be_visible()
+    usps_link = page.locator("#panel-orders a.order-tracking-link").first
+    expect(usps_link).to_be_visible()
+    expect(usps_link).to_have_attribute(
+        "href",
+        "https://tools.usps.com/go/TrackConfirmAction?tLabels=9205590416480800478251",
+    )
+    expect(usps_link).to_have_attribute("target", "_blank")
 
     # Open Mark Shipped & Push Tracking dialog, enter real tracking, and submit
     page.locator(".btn-ship-order").first.click()
@@ -480,12 +489,17 @@ def test_e2e_paxos_cart_hold_shipping_offers_and_orders(ui_page: Page) -> None:
     expect(page.locator("#panel-orders")).to_contain_text("1Z999AA10123456784")
     expect(page.locator("#panel-orders")).to_contain_text("Update Tracking")
     expect(page.locator(".btn-copy-tracking").first).to_be_visible()
+    ups_link = page.locator("#panel-orders a.order-tracking-link").first
+    expect(ups_link).to_be_visible()
+    expect(ups_link).to_have_attribute("href", "https://www.ups.com/track?tracknum=1Z999AA10123456784")
+    expect(ups_link).to_have_attribute("target", "_blank")
 
     page.locator(".btn-preview-email").first.click()
     expect(page.locator("#email-preview-dialog")).to_be_visible()
     email_frame = page.frame_locator("#email-preview-body iframe")
     expect(email_frame.locator("body")).to_contain_text("Order Confirmation")
     expect(email_frame.locator("body")).to_contain_text("1Z999AA10123456784")
+    expect(email_frame.locator("a[href='https://www.ups.com/track?tracknum=1Z999AA10123456784']")).to_be_visible()
     expect(email_frame.locator("body")).not_to_contain_text("Seller Net Payout")
     page.locator("#btn-email-close").click()
 

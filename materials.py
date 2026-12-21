@@ -12,6 +12,8 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from shipping_optimizer import build_carrier_tracking_url
+
 
 MATERIALS_DIR = Path(
     os.environ.get("CROSSLIST_MATERIALS_DIR") or (Path(__file__).resolve().parent / "generated_materials")
@@ -292,6 +294,13 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
 
     # 4. Email Receipt (.eml MIME multipart + optional SMTP delivery) — buyer-facing only
     email_html = render_email_receipt_html(order, item, marketplace_name, date_str)
+    raw_trk_url = (
+        (str(order.get("tracking_url") or "").strip() or build_carrier_tracking_url(order.get("shipping_carrier"), order.get("tracking_number")))
+        if order.get("tracking_is_real")
+        else ""
+    )
+    trk_url = raw_trk_url if raw_trk_url.lower().startswith("https://") else ""
+    track_line = f"Track Shipment: {trk_url}\n" if trk_url else ""
     email_text = (
         f"Receipt for Order {order['order_number']} ({marketplace_name})\n"
         f"Date: {date_str}\n"
@@ -302,6 +311,7 @@ def generate_order_materials(order: Dict[str, Any], item: Dict[str, Any], market
         f"Estimated Tax: ${order['estimated_tax']:,.2f}\n"
         f"Total Paid: ${total_buyer_paid:,.2f}\n"
         f"Tracking Number: {order['tracking_number']}\n"
+        f"{track_line}"
     )
 
     msg = EmailMessage()
@@ -331,6 +341,17 @@ def render_email_receipt_html(order: Dict[str, Any], item: Dict[str, Any], marke
     total_paid = order["sale_price"] + order["buyer_shipping_paid"] + order["estimated_tax"]
     ship_parts = [p for p in (order.get("ship_street"), order.get("ship_city"), order.get("ship_state"), order.get("ship_zip")) if str(p or "").strip()]
     ship_display = ", ".join(ship_parts) if ship_parts else "Local Pickup / TBD"
+    raw_trk_url = (
+        (str(order.get("tracking_url") or "").strip() or build_carrier_tracking_url(order.get("shipping_carrier"), order.get("tracking_number")))
+        if order.get("tracking_is_real")
+        else ""
+    )
+    trk_url = raw_trk_url if raw_trk_url.lower().startswith("https://") else ""
+    tracking_display_html = (
+        f'<a href="{html.escape(trk_url)}" target="_blank" rel="noopener" style="color:#0f766e;font-weight:700;">{html.escape(order["tracking_number"])}</a>'
+        if trk_url
+        else html.escape(order["tracking_number"])
+    )
     return f"""<!DOCTYPE html>
 <html>
 <body style="margin:0;padding:24px;background:#F5F3FA;font-family:Roboto,Arial,sans-serif;color:#1D1B20;">
@@ -355,7 +376,7 @@ def render_email_receipt_html(order: Dict[str, Any], item: Dict[str, Any], marke
         <tr style="border-top:1px solid #CAC4D0;font-weight:700;"><td style="padding:10px 0;">Total Paid</td><td style="text-align:right;">${total_paid:,.2f}</td></tr>
       </table>
       <div style="margin-top:18px;padding:14px;border:1px solid #CAC4D0;border-radius:12px;font-size:13px;">
-        <strong>Tracking Number:</strong> {html.escape(order['tracking_number'])}<br>
+        <strong>Tracking Number:</strong> {tracking_display_html}<br>
         <strong>Ship To:</strong> {html.escape(ship_display)}<br>
         <strong>Order Date:</strong> {html.escape(date_str)}
       </div>

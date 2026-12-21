@@ -146,6 +146,7 @@ from pricing import (
     update_marketplace_pricing_rule,
 )
 from shipping_optimizer import (
+    build_carrier_tracking_url,
     compare_shipping_options,
     compute_boxed_dimensions,
     get_item_shipping_policy_warnings,
@@ -985,6 +986,11 @@ def build_dashboard_state(
     ]
     for o in orders:
         o["marketplace_fee_breakdown"] = json.loads(o.pop("marketplace_fee_breakdown_json") or "{}")
+        o["tracking_url"] = (
+            build_carrier_tracking_url(o.get("shipping_carrier"), o.get("tracking_number"))
+            if o.get("tracking_is_real")
+            else ""
+        )
 
     offer_recs = evaluate_gross_sales_recommendations(db_path=db_path)
     offer_campaigns = [
@@ -1317,6 +1323,11 @@ def create_order_and_materials(payload: Dict[str, Any], db_path: Optional[Path] 
 
     saved = row_to_dict(conn.execute("SELECT * FROM orders WHERE id = ? AND user_id = ?", (order_id, uid)).fetchone())
     saved["marketplace_fee_breakdown"] = fee_calc
+    saved["tracking_url"] = (
+        build_carrier_tracking_url(saved.get("shipping_carrier"), saved.get("tracking_number"))
+        if saved.get("tracking_is_real")
+        else ""
+    )
     saved["shipping_comparison"] = ship_opt
     saved["email_status"] = smtp_res
     saved["email_html"] = mats["email_html"]
@@ -1462,6 +1473,11 @@ def mark_order_shipped(
 
     saved = row_to_dict(conn.execute("SELECT * FROM orders WHERE id = ? AND user_id = ?", (order_id, uid)).fetchone())
     saved["marketplace_fee_breakdown"] = fee_breakdown
+    saved["tracking_url"] = (
+        build_carrier_tracking_url(saved.get("shipping_carrier"), saved.get("tracking_number"))
+        if saved.get("tracking_is_real")
+        else ""
+    )
     saved["email_status"] = smtp_res
     return {
         "order": saved,

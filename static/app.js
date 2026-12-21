@@ -3126,6 +3126,50 @@ function openShipOrderDialog(orderId) {
   document.getElementById('ship-order-dialog')?.show();
 }
 
+function buildCarrierTrackingUrl(carrier, trackingNumber) {
+  const cleaned = String(trackingNumber || '').replace(/\s+/g, '');
+  if (!cleaned) return '';
+  const upper = cleaned.toUpperCase();
+  if (upper.startsWith('REF-LOCAL-')) return '';
+  const q = encodeURIComponent(cleaned);
+  const c = String(carrier || '').trim().toLowerCase();
+
+  if (/^1Z[A-Z0-9]{16}$/.test(upper)) {
+    return `https://www.ups.com/track?tracknum=${q}`;
+  }
+  if (/^[A-Z]{2}\d{9}US$/.test(upper)) {
+    return `https://tools.usps.com/go/TrackConfirmAction?tLabels=${q}`;
+  }
+
+  if (c.includes('fedex') || c.includes('fed ex')) {
+    return `https://www.fedex.com/fedextrack/?trknbr=${q}`;
+  }
+  if (c.includes('dhl')) {
+    return `https://www.dhl.com/us-en/home/tracking.html?tracking-id=${q}`;
+  }
+  if (c.includes('ontrac') || c.includes('lasership')) {
+    return `https://www.ontrac.com/tracking/?number=${q}`;
+  }
+  if (c.includes('canada')) {
+    return `https://www.canadapost-postescanada.ca/track-reperage/en#/search?searchFor=${q}`;
+  }
+
+  const hasUsps = c.includes('usps') || c.includes('postal') || c.includes('stamps');
+  const hasUps = /(?:^|[^a-z])ups/.test(c);
+  if (hasUsps && !hasUps) {
+    return `https://tools.usps.com/go/TrackConfirmAction?tLabels=${q}`;
+  }
+  if (hasUps && !hasUsps) {
+    return `https://www.ups.com/track?tracknum=${q}`;
+  }
+
+  if (/^(?:420\d{5})?9[2-5]\d{18,22}$/.test(upper)) {
+    return `https://tools.usps.com/go/TrackConfirmAction?tLabels=${q}`;
+  }
+
+  return `https://parcelsapp.com/en/tracking/${q}`;
+}
+
 function renderOrders() {
   const orders = state.data.orders;
   const qaMode = isQaDebugMode();
@@ -3147,9 +3191,16 @@ function renderOrders() {
           const fulfillmentBadge = isShipped
             ? `<span class="badge badge-success">Shipped${shippedDateStr ? ` &bull; ${esc(shippedDateStr)}` : ''}</span>`
             : `<span class="badge badge-warning">Awaiting Shipment</span>`;
+          const rawTrackingUrl = isRealTracking
+            ? (String(o.tracking_url || '').trim() || buildCarrierTrackingUrl(o.shipping_carrier, o.tracking_number))
+            : '';
+          const safeTrackingUrl = /^https:\/\//i.test(rawTrackingUrl) ? rawTrackingUrl : '';
+          const trackingNumHtml = safeTrackingUrl
+            ? `<a class="listing-link order-tracking-link" href="${esc(safeTrackingUrl)}" target="_blank" rel="noopener" title="Track shipment on ${esc(o.shipping_carrier || 'carrier')}"><strong>${esc(o.tracking_number)}</strong><span class="material-symbols-rounded" aria-hidden="true" style="font-size:13px;">open_in_new</span></a>`
+            : `<strong>${esc(o.tracking_number)}</strong>`;
           const trackingHtml = isRealTracking
             ? `<div class="mono" style="font-size:12px;margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <span>Carrier Tracking (${esc(o.shipping_carrier || 'Carrier')}): <strong>${esc(o.tracking_number)}</strong></span>
+                <span>Carrier Tracking (${esc(o.shipping_carrier || 'Carrier')}): ${trackingNumHtml}</span>
                 <span class="badge badge-success" style="font-size:10px;">Verified from ${esc(mpName)}</span>
                 <button type="button" class="btn-link-pill btn-copy-tracking" data-tracking="${esc(o.tracking_number)}" data-carrier="${esc(o.shipping_carrier || 'Carrier')}" style="height:24px;padding:0 9px;font-size:11px;" title="Copy tracking number to clipboard to paste into Facebook Messenger, Sweetwater GX, Mercari, etc."><span class="material-symbols-rounded" aria-hidden="true" style="font-size:14px;">content_copy</span>Copy Tracking</button>
               </div>`

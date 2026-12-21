@@ -1683,3 +1683,55 @@ def test_api_custom_boxed_dimensions_and_shipping_compare(
     assert body["length_in"] == 20.5
     assert body["width_in"] == 15.0
     assert body["height_in"] == 8.5
+
+
+def test_api_order_tracking_url_lifecycle(
+    live_server_url: str, api_client: requests.Session
+) -> None:
+    """Verify orders omit tracking_url for local REF-LOCAL refs and return canonical carrier URLs once shipped."""
+    # Enable reverb first so we can create an order
+    r_mp = api_client.post(
+        f"{live_server_url}/api/marketplaces/reverb/toggle",
+        json={"enabled": True, "accepted_fee_disclosure": True},
+    )
+    assert r_mp.status_code == 200
+
+    # Create an order -> starts with REF-LOCAL-... and empty tracking_url
+    r_ord = api_client.post(
+        f"{live_server_url}/api/orders",
+        json={
+            "item_id": "item-fender-strat-62",
+            "marketplace_id": "reverb",
+            "buyer_name": "Tracking Tester",
+            "buyer_email": "track@example.com",
+            "ship_street": "742 Evergreen Terrace",
+            "ship_city": "Brooklyn",
+            "ship_state": "NY",
+            "ship_zip": "11218",
+        },
+    )
+    assert r_ord.status_code == 201
+    order = r_ord.json()["order"]
+    order_id = order["id"]
+    assert order["tracking_url"] == ""
+    assert order["tracking_number"].startswith("REF-LOCAL-")
+
+    # Mark shipped with FedEx tracking -> returns canonical FedEx tracking_url in ship response & /api/state
+    r_ship = api_client.post(
+        f"{live_server_url}/api/orders/{order_id}/ship",
+        json={
+            "carrier": "FedEx",
+            "tracking_number": "794644790138",
+            "push_to_marketplace": False,
+        },
+    )
+    assert r_ship.status_code == 200
+    shipped = r_ship.json()["order"]
+    expected_fedex_url = "https://www.fedex.com/fedextrack/?trknbr=794644790138"
+    assert shipped["tracking_url"] == expected_fedex_url
+
+    r_state = api_client.get(f"{live_server_url}/api/state")
+    assert r_state.status_code == 200
+    state_order = next(o for o in r_state.json()["orders"] if o["id"] == order_id)
+    assert state_order["tracking_url"] == expected_fedex_url
+

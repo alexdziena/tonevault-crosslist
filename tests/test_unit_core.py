@@ -4591,4 +4591,137 @@ def test_custom_boxed_dimensions_not_overridden_only_inventory_dims_auto_padded(
     assert cmp["height_in"] == 7.0
 
 
+def test_carrier_tracking_urls_and_email_receipt_links(isolated_env) -> None:
+    """Verify canonical carrier tracking URL generation, REF-LOCAL exclusion, and HTML/text email receipt links."""
+    from pathlib import Path
+    from materials import generate_order_materials, render_email_receipt_html
+    from shipping_optimizer import build_carrier_tracking_url
+
+    _, mats_dir = isolated_env
+
+    # Empty & unpaid REF-LOCAL references return ""
+    assert build_carrier_tracking_url("USPS", "") == ""
+    assert build_carrier_tracking_url("USPS", None) == ""
+    assert build_carrier_tracking_url("USPS", "REF-LOCAL-1A2B3C4D5E") == ""
+    assert build_carrier_tracking_url("UPS", "ref-local-abcdef0123") == ""
+
+    # Major carriers
+    assert (
+        build_carrier_tracking_url("USPS", "9400 1118 9922 3344 5566 77")
+        == "https://tools.usps.com/go/TrackConfirmAction?tLabels=9400111899223344556677"
+    )
+    assert (
+        build_carrier_tracking_url("UPS Ground", "1Z999AA10123456784")
+        == "https://www.ups.com/track?tracknum=1Z999AA10123456784"
+    )
+    assert (
+        build_carrier_tracking_url("FedEx Home Delivery", "794644790138")
+        == "https://www.fedex.com/fedextrack/?trknbr=794644790138"
+    )
+    assert (
+        build_carrier_tracking_url("DHL Express", "1234567890")
+        == "https://www.dhl.com/us-en/home/tracking.html?tracking-id=1234567890"
+    )
+    assert (
+        build_carrier_tracking_url("OnTrac", "C10999911320231")
+        == "https://www.ontrac.com/tracking/?number=C10999911320231"
+    )
+    assert (
+        build_carrier_tracking_url("Canada Post", "4006319546148302")
+        == "https://www.canadapost-postescanada.ca/track-reperage/en#/search?searchFor=4006319546148302"
+    )
+
+    # Auto-detection from tracking number format when carrier is Other / Pirate Ship / combined
+    assert (
+        build_carrier_tracking_url("Other", "1Z999AA10123456784")
+        == "https://www.ups.com/track?tracknum=1Z999AA10123456784"
+    )
+    assert (
+        build_carrier_tracking_url("USPS / UPS", "1Z999AA10123456784")
+        == "https://www.ups.com/track?tracknum=1Z999AA10123456784"
+    )
+    assert (
+        build_carrier_tracking_url("Pirate Ship", "9400111899223344556677")
+        == "https://tools.usps.com/go/TrackConfirmAction?tLabels=9400111899223344556677"
+    )
+    assert (
+        build_carrier_tracking_url("Other", "EA123456789US")
+        == "https://tools.usps.com/go/TrackConfirmAction?tLabels=EA123456789US"
+    )
+
+    # Generic fallback & URL-encoding safety
+    assert (
+        build_carrier_tracking_url("Other", "GLS-998877&foo=bar")
+        == "https://parcelsapp.com/en/tracking/GLS-998877%26foo%3Dbar"
+    )
+
+    # HTML & plain-text email receipts include carrier link ONLY for real tracking numbers
+    sample_item = {
+        "sku": "TRK-TEST-1",
+        "title": "Fender Telecaster",
+        "brand": "Fender",
+        "model": "Telecaster",
+        "year": "2022",
+        "finish_color": "Butterscotch",
+        "condition": "Excellent",
+        "category": "Electric Guitars",
+        "serial_number": "US22012345",
+        "weight_lbs": 8.0,
+        "length_in": 42.0,
+        "width_in": 15.0,
+        "height_in": 5.0,
+        "seller_name": "Studio Seller",
+        "seller_email": "seller@tonevault.local",
+        "origin_zip": "11218",
+    }
+    base_order = {
+        "id": "ord-trk-1",
+        "order_number": "ORD-TRK-1",
+        "buyer_name": "Alex Buyer",
+        "buyer_email": "buyer@example.com",
+        "ship_street": "123 Main St",
+        "ship_city": "Brooklyn",
+        "ship_state": "NY",
+        "ship_zip": "11218",
+        "sale_price": 1200.0,
+        "buyer_shipping_paid": 35.0,
+        "estimated_tax": 0.0,
+        "shipping_provider": "Pirate Ship",
+        "shipping_carrier": "USPS",
+        "shipping_service": "Priority Mail",
+        "shipping_cost": 24.50,
+        "created_at": time.time(),
+    }
+
+    unpaid_order = {**base_order, "tracking_number": "REF-LOCAL-1122334455", "tracking_is_real": 0}
+    unpaid_html = render_email_receipt_html(unpaid_order, sample_item, "Reverb")
+    assert "REF-LOCAL-1122334455" in unpaid_html
+    assert "tools.usps.com" not in unpaid_html
+    assert "<a " not in unpaid_html
+
+    # Reject non-https tracking_url injection
+    unsafe_order = {
+        **base_order,
+        "tracking_number": "9400111899223344556677",
+        "tracking_is_real": 1,
+        "tracking_url": "javascript:alert(1)",
+    }
+    unsafe_html = render_email_receipt_html(unsafe_order, sample_item, "Reverb")
+    assert "javascript:" not in unsafe_html
+
+    real_order = {**base_order, "tracking_number": "9400111899223344556677", "tracking_is_real": 1}
+    mats = generate_order_materials(real_order, sample_item, "Reverb", base_dir=mats_dir)
+    expected_url = "https://tools.usps.com/go/TrackConfirmAction?tLabels=9400111899223344556677"
+    assert f'href="{expected_url}"' in mats["email_html"]
+
+    from email.parser import BytesParser
+    from email.policy import default as email_default_policy
+
+    parsed_eml = BytesParser(policy=email_default_policy).parsebytes(Path(mats["email_eml_path"]).read_bytes())
+    plain_part = parsed_eml.get_body(preferencelist=("plain",)).get_content()
+    html_part = parsed_eml.get_body(preferencelist=("html",)).get_content()
+    assert f"Track Shipment: {expected_url}" in plain_part
+    assert f'href="{expected_url}"' in html_part
+
+
 

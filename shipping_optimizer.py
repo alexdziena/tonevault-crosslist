@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
+import urllib.parse
 import urllib.request
 from decimal import Decimal, ROUND_CEILING
 from typing import Any, Dict, List, Optional
@@ -81,6 +83,54 @@ def resolve_item_boxed_dimensions(item: Dict[str, Any]) -> Dict[str, Any]:
         "height_in": round(custom_h, 2) if custom_h is not None else auto_boxed["height_in"],
         "is_custom_boxed": is_custom,
     }
+
+
+def build_carrier_tracking_url(carrier: Optional[str], tracking_number: Optional[str]) -> str:
+    """Build a canonical HTTPS carrier tracking URL for a real carrier tracking number.
+
+    Returns an empty string for blank inputs or unpaid local REF-LOCAL-... references.
+    Supports USPS, UPS, FedEx, DHL, OnTrac/LaserShip, and Canada Post, with automatic
+    format detection for 1Z... (UPS) and IMpb/international US (USPS) tracking IDs,
+    falling back to Parcelsapp universal tracking for other real carriers.
+    """
+    cleaned = re.sub(r"\s+", "", str(tracking_number or ""))
+    if not cleaned:
+        return ""
+    upper = cleaned.upper()
+    if upper.startswith("REF-LOCAL-"):
+        return ""
+
+    q = urllib.parse.quote(cleaned, safe="")
+    c = str(carrier or "").strip().lower()
+
+    # Unambiguous tracking number formats first (overrides generic/combined carrier strings like "Pirate Ship" or "USPS / UPS")
+    if re.fullmatch(r"1Z[A-Z0-9]{16}", upper):
+        return f"https://www.ups.com/track?tracknum={q}"
+    if re.fullmatch(r"[A-Z]{2}\d{9}US", upper):
+        return f"https://tools.usps.com/go/TrackConfirmAction?tLabels={q}"
+
+    # Explicit carrier match
+    if "fedex" in c or "fed ex" in c:
+        return f"https://www.fedex.com/fedextrack/?trknbr={q}"
+    if "dhl" in c:
+        return f"https://www.dhl.com/us-en/home/tracking.html?tracking-id={q}"
+    if "ontrac" in c or "lasership" in c:
+        return f"https://www.ontrac.com/tracking/?number={q}"
+    if "canada" in c:
+        return f"https://www.canadapost-postescanada.ca/track-reperage/en#/search?searchFor={q}"
+
+    has_usps = ("usps" in c) or ("postal" in c) or ("stamps" in c)
+    has_ups = bool(re.search(r"(?:^|[^a-z])ups", c))
+    if has_usps and not has_ups:
+        return f"https://tools.usps.com/go/TrackConfirmAction?tLabels={q}"
+    if has_ups and not has_usps:
+        return f"https://www.ups.com/track?tracknum={q}"
+
+    # Numeric format auto-detection for "Other", "Pirate Ship", or combined carrier names
+    if re.fullmatch(r"(?:420\d{5})?9[2-5]\d{18,22}", upper):
+        return f"https://tools.usps.com/go/TrackConfirmAction?tLabels={q}"
+
+    return f"https://parcelsapp.com/en/tracking/{q}"
 
 
 # Carrier domestic service limits used for proactive shipping policy compatibility checks

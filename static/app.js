@@ -2732,7 +2732,9 @@ function renderShipping() {
 
   const quotesHtml = res.quotes
     .map(
-      (q) => `
+      (q) => {
+        const isPirateShip = String(q.provider || '').toLowerCase().includes('pirate ship');
+        return `
       <tr class="${q.is_recommended ? 'winner-row' : ''}">
         <td>
           <strong>${esc(q.provider)}</strong>
@@ -2745,8 +2747,14 @@ function renderShipping() {
         <td>${esc(q.carrier)} &bull; ${esc(q.service)}</td>
         <td class="mono"><strong>${money(q.cost)}</strong></td>
         <td>${esc(q.transit_days)} days</td>
-        <td style="font-size:12px;">${esc(q.notes)}</td>
-      </tr>`
+        <td style="font-size:12px;">
+          ${esc(q.notes)}
+          ${isPirateShip
+            ? ` <a class="listing-link" href="${esc(buyLabelUrl)}" target="_blank" rel="noopener" style="margin-left:6px;white-space:nowrap;">Buy on Pirate Ship &rarr;</a>`
+            : ''}
+        </td>
+      </tr>`;
+      }
     )
     .join('');
 
@@ -2757,7 +2765,7 @@ function renderShipping() {
           <h2>Independent Multi-Carrier Shipping Optimizer</h2>
           <div class="section-sub">Compares Commercial Plus estimates (Haversine USPS Zone ${res.zone}) and optional live EasyPost carrier rates against marketplace default labels.</div>
         </div>
-        <a class="btn-link-pill btn-link-pill-primary" href="${esc(buyLabelUrl)}" target="_blank" rel="noopener" style="background:var(--md-sys-color-primary);color:var(--md-sys-color-on-primary);border-color:var(--md-sys-color-primary);font-weight:600;">
+        <a id="btn-pirateship-header" class="btn-link-pill btn-link-pill-primary" href="${esc(buyLabelUrl)}" target="_blank" rel="noopener">
           <span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>
           Buy Label on Pirate Ship
         </a>
@@ -2806,6 +2814,10 @@ function renderShipping() {
           <md-icon slot="icon">search</md-icon>
           Compare Independent Rates
         </md-filled-button>
+        <a id="btn-pirateship-action" class="btn-link-pill btn-link-pill-primary" href="${esc(buyLabelUrl)}" target="_blank" rel="noopener" style="height:36px;padding:0 14px;">
+          <span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>
+          Buy Label on Pirate Ship
+        </a>
         <md-filled-tonal-button id="btn-save-boxed-dims" title="Save these exact boxed dimensions to this inventory item so they are never auto-padded on shipping or marketplace pushes">
           <md-icon slot="icon">save</md-icon>
           Save Boxed Dimensions to Item
@@ -3052,8 +3064,9 @@ function renderOrders() {
                 Ref #: ${esc(o.tracking_number)} <span style="font-family:inherit;">(No paid carrier label yet — buy official postage on ${esc(mpName)} or Pirate Ship)</span>
               </div>`;
           const officialLabelBtn = hasSafeExtUrl
-            ? `<a class="btn-link-pill btn-link-pill-primary" href="${esc(extUrl)}" target="_blank" rel="noopener" style="background:var(--md-sys-color-primary);color:var(--md-sys-color-on-primary);border-color:var(--md-sys-color-primary);font-weight:600;"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Open Order &amp; Get Label on ${esc(mpName)}</a>`
+            ? `<a class="btn-link-pill btn-link-pill-primary" href="${esc(extUrl)}" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Open Order &amp; Get Label on ${esc(mpName)}</a>`
             : '';
+          const pirateShipOrderBtn = `<a class="btn-link-pill ${hasSafeExtUrl ? 'btn-link-pill-tonal' : 'btn-link-pill-primary'} btn-order-pirateship" href="https://ship.pirateship.com/" target="_blank" rel="noopener" title="Buy discounted USPS/UPS postage on Pirate Ship, then click Mark Shipped to paste tracking"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Buy Label on Pirate Ship</a>`;
           const shipBtnLabel = isShipped
             ? 'Update Tracking'
             : canPushRemote
@@ -3097,6 +3110,7 @@ function renderOrders() {
 
             <div class="btn-row">
               ${officialLabelBtn}
+              ${pirateShipOrderBtn}
               <md-filled-tonal-button class="btn-ship-order" data-order="${esc(o.id)}" style="--md-filled-tonal-button-container-height:34px;"><md-icon slot="icon">local_shipping</md-icon>${esc(shipBtnLabel)}</md-filled-tonal-button>
               ${qaRefLabelBtns}
               <a class="btn-link-pill btn-link-pill-tonal" href="/api/orders/${esc(o.id)}/materials/insert.pdf" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">description</span>Insert PDF</a>

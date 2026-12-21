@@ -1766,6 +1766,10 @@ def test_e2e_new_marketplaces_and_community_bst_offer_accept_workflow(ui_page: P
     expect(page.locator("#checkout-dialog")).not_to_be_visible()
     expect(page.locator("#panel-orders")).to_be_visible()
     expect(page.locator("#panel-orders")).to_contain_text("$1550.00")
+    expect(page.locator("#panel-orders .btn-order-pirateship").first).to_be_visible()
+    expect(page.locator("#panel-orders .btn-order-pirateship").first).to_have_attribute(
+        "href", "https://ship.pirateship.com/"
+    )
 
 
 def test_e2e_shipping_tab_preserves_and_saves_custom_boxed_dimensions(ui_page: Page) -> None:
@@ -1773,6 +1777,10 @@ def test_e2e_shipping_tab_preserves_and_saves_custom_boxed_dimensions(ui_page: P
     page = ui_page
     page.locator("button.rail-item[data-tab='shipping']").click()
     expect(page.locator("#panel-shipping")).to_be_visible()
+    expect(page.locator("#btn-pirateship-header")).to_be_visible()
+    expect(page.locator("#btn-pirateship-header")).to_have_attribute("href", "https://ship.pirateship.com/")
+    expect(page.locator("#btn-pirateship-action")).to_be_visible()
+    expect(page.locator("#btn-pirateship-action")).to_have_attribute("href", "https://ship.pirateship.com/")
 
     # Edit boxed dimensions to exact custom box values and compare rates
     _fill_md(page, "ship-w", "14.5")

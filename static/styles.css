@@ -997,6 +997,19 @@ md-icon {
   border-color: var(--sb-input-border-hover);
 }
 
+.btn-link-pill-primary {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  border-color: var(--md-sys-color-primary);
+  font-weight: 600;
+}
+
+.btn-link-pill-primary:hover {
+  background: var(--md-sys-color-primary);
+  border-color: var(--md-sys-color-primary);
+  filter: brightness(1.08);
+}
+
 .btn-link-pill-tonal {
   background: var(--md-sys-color-primary-container);
   color: var(--md-sys-color-on-primary-container);
@@ -1010,6 +1023,10 @@ md-icon {
 .btn-link-pill .material-symbols-rounded {
   font-size: 15px;
   color: var(--md-sys-color-primary);
+}
+
+.btn-link-pill-primary .material-symbols-rounded {
+  color: var(--md-sys-color-on-primary);
 }
 
 /* Inventory Item Cards */

@@ -2508,6 +2508,7 @@ def test_facebook_personal_photo_zip_extension_bundle_and_mark_live(isolated_env
             "https://m.facebook.com/marketplace/*",
             "https://www.facebook.com/groups/*",
             "https://www.facebook.com/messages/*",
+            "https://ship.pirateship.com/*",
         ]
 
     # 4. Mark live & unlink Facebook Marketplace (Personal) listing URL
@@ -2686,13 +2687,17 @@ def test_bulk_sync_facebook_personal_listings_and_extension_v11(isolated_env) ->
     with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
         manifest = _json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
         content_js = zf.read("tonevault-fb-autofill/content.js").decode("utf-8")
-        assert manifest["version"] == "1.3.0"
+        assert manifest["version"] == "1.4.0"
         assert "https://www.facebook.com/marketplace/you/*" in manifest["host_permissions"]
         assert "https://www.facebook.com/marketplace/item/*" in manifest["host_permissions"]
         assert "https://www.facebook.com/groups/*" in manifest["host_permissions"]
         assert "https://www.facebook.com/messages/*" in manifest["host_permissions"]
+        assert "https://ship.pirateship.com/*" in manifest["host_permissions"]
+        assert "https://ship.pirateship.com/*" in manifest["content_scripts"][0]["matches"]
         assert "TONEVAULT_FB_SCAN_LISTINGS" in content_js
         assert "TONEVAULT_FB_SCAN_COMMUNITY_MESSAGES" in content_js
+        assert "TONEVAULT_PIRATESHIP_AUTOFILL" in content_js
+        assert "TONEVAULT_PIRATESHIP_SCAN_TRACKING" in content_js
 
     it_synth = create_item_record(
         {

@@ -105,18 +105,28 @@ function parseToneVaultPayload(rawText) {
     return null;
   }
   if (!obj || typeof obj !== 'object') return null;
-  if (obj.__tonevault_fb !== 1 && !obj.title) return null;
-  return obj;
+  if (obj.__tonevault_pirateship === 1) return obj;
+  if (obj.__tonevault_fb === 1 || obj.title) return obj;
+  return null;
+}
+
+function isPirateShipPayload(payload) {
+  return Boolean(payload && payload.__tonevault_pirateship === 1);
 }
 
 function renderPreview(payload) {
   const body = document.getElementById('preview-body');
+  const titleEl = document.getElementById('preview-card-title');
   const btnFill = document.getElementById('btn-autofill');
+  const btnSyncTrk = document.getElementById('btn-ps-sync-tracking');
   if (!payload) {
     currentPayload = null;
     btnFill.disabled = true;
+    btnFill.textContent = 'Auto-Fill Active Form';
+    if (titleEl) titleEl.textContent = 'Loaded Payload';
+    if (btnSyncTrk) btnSyncTrk.hidden = true;
     body.innerHTML =
-      "Click <strong>Copy for Extension</strong> in ToneVault's FB Post Helper modal, then click <strong>Read Clipboard</strong> (or paste JSON below).";
+      'Click <strong>Copy for Extension</strong> (FB Marketplace) or <strong>Buy Label on Pirate Ship</strong> inside SellEverything, then click <strong>Read Clipboard</strong> (or paste JSON below).';
     return;
   }
   currentPayload = payload;
@@ -124,6 +134,36 @@ function renderPreview(payload) {
   if (payload.tonevault_origin) {
     saveOrigin(payload.tonevault_origin);
   }
+  if (isPirateShipPayload(payload)) {
+    if (titleEl) titleEl.textContent = 'Loaded Pirate Ship Label';
+    btnFill.textContent = 'Auto-Fill Pirate Ship Form';
+    if (btnSyncTrk) btnSyncTrk.hidden = !payload.order_id;
+    try {
+      chrome.storage?.local?.set({ last_pirateship_payload: payload });
+    } catch (_) {}
+    const wWhole = Number.isFinite(Number(payload.weight_whole_lbs))
+      ? Number(payload.weight_whole_lbs)
+      : Math.floor(Number(payload.weight_lbs || 0));
+    const wOz = Number.isFinite(Number(payload.weight_oz))
+      ? Number(payload.weight_oz)
+      : Math.ceil((Number(payload.weight_lbs || 0) - wWhole) * 16 - 1e-9);
+    const dimsStr = `${payload.length_in || '?'}x${payload.width_in || '?'}x${payload.height_in || '?'}"`;
+    const destLine = [payload.buyer_name, payload.ship_city, payload.ship_state, payload.ship_zip].filter(Boolean).join(' · ');
+    body.innerHTML = `
+      <div class="preview-title">${esc(payload.order_number ? `${payload.order_number} — ${payload.item_title || payload.sku}` : payload.item_title || payload.sku || 'Pirate Ship Shipment')}</div>
+      <div class="muted">${destLine ? esc(destLine) : 'Enter Ship-To address on Pirate Ship (box size & weight ready)'}</div>
+      <div class="chips">
+        <span class="chip">${esc(`${wWhole} lb ${Math.max(0, wOz)} oz`)}</span>
+        <span class="chip">${esc(dimsStr)}</span>
+        ${payload.marketplace_name ? `<span class="chip">${esc(payload.marketplace_name)}</span>` : ''}
+      </div>
+    `;
+    return;
+  }
+
+  if (titleEl) titleEl.textContent = 'Loaded FB Listing';
+  btnFill.textContent = 'Auto-Fill Facebook Form';
+  if (btnSyncTrk) btnSyncTrk.hidden = true;
   const priceNum = Number(payload.price);
   const priceLabel = Number.isFinite(priceNum) ? `$${priceNum.toFixed(2)}` : '';
   const photoCount = Array.isArray(payload.photo_urls) ? payload.photo_urls.length : 0;
@@ -146,14 +186,26 @@ async function readFromClipboard(silent) {
     if (parsed) {
       renderPreview(parsed);
       if (!silent) {
-        setStatus('ok', `Loaded <strong>${esc(parsed.sku || parsed.title)}</strong> from clipboard.`);
+        const lbl = isPirateShipPayload(parsed)
+          ? parsed.order_number || parsed.item_title || parsed.sku || 'Pirate Ship shipment'
+          : parsed.sku || parsed.title;
+        setStatus('ok', `Loaded <strong>${esc(lbl)}</strong> from clipboard.`);
       }
       return true;
+    }
+    // Fallback: restore last cached Pirate Ship payload if on ship.pirateship.com
+    const stored = await chrome.storage.local.get(['last_pirateship_payload']).catch(() => ({}));
+    if (stored?.last_pirateship_payload?.__tonevault_pirateship === 1) {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (/^https:\/\/ship\.pirateship\.com\//i.test(tab?.url || '')) {
+        renderPreview(stored.last_pirateship_payload);
+        return true;
+      }
     }
     if (!silent) {
       setStatus(
         'warn',
-        'Clipboard does not contain a ToneVault extension payload yet. Click <strong>Copy for Extension</strong> inside ToneVault first.'
+        'Clipboard does not contain a SellEverything payload yet. Click <strong>Buy Label on Pirate Ship</strong> or <strong>Copy for Extension</strong> inside SellEverything first.'
       );
     }
   } catch (err) {
@@ -179,7 +231,41 @@ async function sendMessageWithInject(tabId, message) {
 async function runAutofill() {
   if (!currentPayload) return;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.id || !/^https:\/\/(?:www|m)\.facebook\.com\/marketplace\/create\//i.test(tab.url || '')) {
+  const tabUrl = tab?.url || '';
+
+  if (isPirateShipPayload(currentPayload)) {
+    if (!tab?.id || !/^https:\/\/ship\.pirateship\.com\//i.test(tabUrl)) {
+      setStatus(
+        'warn',
+        'Open <strong>ship.pirateship.com</strong> (Create a Single Label) in the active tab first, then click <strong>Auto-Fill Pirate Ship Form</strong>.'
+      );
+      return;
+    }
+    let res;
+    try {
+      res = await sendMessageWithInject(tab.id, {
+        type: 'TONEVAULT_PIRATESHIP_AUTOFILL',
+        payload: currentPayload,
+      });
+    } catch (err) {
+      setStatus('err', `Pirate Ship auto-fill failed: ${esc(err.message)}. Refresh Pirate Ship and try again.`);
+      return;
+    }
+    if (!res || res.error) {
+      setStatus('err', `Auto-fill error: ${esc(res?.error || 'No response from Pirate Ship page.')}`);
+      return;
+    }
+    const filledHtml = (res.filled || []).length
+      ? `<div><strong>Filled:</strong> ${res.filled.map(esc).join(', ')}</div>`
+      : '<div><strong>Filled:</strong> None yet — open <strong>Create a Single Label</strong> on Pirate Ship and click Auto-Fill again.</div>';
+    const manualHtml = (res.manualNeeded || []).length
+      ? `<div style="margin-top:4px;"><strong>Check / complete:</strong> ${res.manualNeeded.map(esc).join(', ')}</div>`
+      : '<div style="margin-top:4px;">Review fields and click <strong>Get Rates</strong> on Pirate Ship.</div>';
+    setStatus(res.ok ? 'ok' : 'warn', `${filledHtml}${manualHtml}`);
+    return;
+  }
+
+  if (!tab?.id || !/^https:\/\/(?:www|m)\.facebook\.com\/marketplace\/create\//i.test(tabUrl)) {
     setStatus(
       'warn',
       'Open <strong>facebook.com/marketplace/create/item</strong> in the active tab first, then click <strong>Auto-Fill Facebook Form</strong>.'
@@ -209,12 +295,71 @@ async function runAutofill() {
 
   const filledHtml = (res.filled || []).length
     ? `<div><strong>Filled:</strong> ${res.filled.map(esc).join(', ')}</div>`
-    : '<div><strong>Filled:</strong> None (Facebook DOM may have changed — use the field copy buttons in ToneVault).</div>';
+    : '<div><strong>Filled:</strong> None (Facebook DOM may have changed — use the field copy buttons in SellEverything).</div>';
   const manualHtml = (res.manualNeeded || []).length
     ? `<div style="margin-top:4px;"><strong>Complete manually:</strong> ${res.manualNeeded.map(esc).join(', ')}</div>`
     : '';
 
   setStatus(res.ok ? 'ok' : 'warn', `${filledHtml}${manualHtml}`);
+}
+
+async function syncPirateShipTrackingToSellEverything() {
+  if (!isPirateShipPayload(currentPayload) || !currentPayload.order_id) {
+    setStatus('warn', 'Start from an Order card\'s <strong>Buy Label on Pirate Ship</strong> button in SellEverything to link an Order ID.');
+    return;
+  }
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id || !/^https:\/\/ship\.pirateship\.com\//i.test(tab?.url || '')) {
+    setStatus('warn', 'Open your purchased Pirate Ship label page first, then click <strong>Detect &amp; Sync Tracking</strong>.');
+    return;
+  }
+  let scanned;
+  try {
+    scanned = await sendMessageWithInject(tab.id, { type: 'TONEVAULT_PIRATESHIP_SCAN_TRACKING' });
+  } catch (err) {
+    setStatus('err', `Could not scan Pirate Ship page: ${esc(err.message)}`);
+    return;
+  }
+  if (!scanned?.ok || !scanned.tracking_number) {
+    setStatus('warn', 'No USPS/UPS tracking number found on this page yet. Buy the label first, then retry.');
+    return;
+  }
+  const origin = normalizeToneVaultOrigin(
+    currentPayload.tonevault_origin || document.getElementById('tv-origin-input')?.value || DEFAULT_TONEVAULT_ORIGIN
+  );
+  const permPattern = `${origin}/*`;
+  let hasPerm = await chrome.permissions.contains({ origins: [permPattern] }).catch(() => false);
+  if (!hasPerm) {
+    hasPerm = await chrome.permissions.request({ origins: [permPattern] }).catch(() => false);
+  }
+  if (!hasPerm) {
+    setStatus('warn', `Allow access to <strong>${esc(origin)}</strong> to push tracking back to SellEverything.`);
+    return;
+  }
+  const resp = await new Promise((resolve) =>
+    chrome.runtime.sendMessage(
+      {
+        type: 'TONEVAULT_MARK_ORDER_SHIPPED',
+        order_id: currentPayload.order_id,
+        carrier: scanned.carrier,
+        tracking_number: scanned.tracking_number,
+        push_to_marketplace: true,
+        origin,
+      },
+      resolve
+    )
+  );
+  if (resp?.ok) {
+    const remoteMsg = resp.remote_push?.pushed
+      ? ` and pushed live to <strong>${esc(currentPayload.marketplace_name || 'marketplace')}</strong>!`
+      : ' in SellEverything.';
+    setStatus(
+      'ok',
+      `Marked <strong>${esc(currentPayload.order_number || currentPayload.order_id)}</strong> Shipped (${esc(scanned.carrier)} <code>${esc(scanned.tracking_number)}</code>)${remoteMsg}`
+    );
+  } else {
+    setStatus('err', esc(resp?.error || 'Failed to sync tracking to SellEverything.'));
+  }
 }
 
 function updateSyncButtons() {
@@ -665,8 +810,12 @@ document.getElementById('btn-parse-text').addEventListener('click', () => {
   setStatus('ok', `Loaded <strong>${esc(parsed.sku || parsed.title)}</strong> from pasted JSON.`);
 });
 document.getElementById('btn-autofill').addEventListener('click', runAutofill);
+document.getElementById('btn-ps-sync-tracking')?.addEventListener('click', syncPirateShipTrackingToSellEverything);
 document.getElementById('btn-open-fb').addEventListener('click', () => {
   chrome.tabs.create({ url: 'https://www.facebook.com/marketplace/create/item' });
+});
+document.getElementById('btn-open-ps')?.addEventListener('click', () => {
+  chrome.tabs.create({ url: 'https://ship.pirateship.com/ship/single' });
 });
 
 document.getElementById('btn-rescan-fb').addEventListener('click', () => scanActiveFacebookTab(false));

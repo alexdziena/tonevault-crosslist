@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "SellEverything -> Facebook Marketplace, Groups & Messenger Sync",
-  "version": "1.3.0",
-  "description": "Auto-fills Facebook Marketplace & BST Group posts, syncs live listing links, propagates FB Group comments & Messenger offers to SellEverything, and runs 1-click pending Delete & Mark-as-Sold actions.",
+  "name": "SellEverything -> Facebook Marketplace & Pirate Ship Auto-Fill",
+  "version": "1.4.0",
+  "description": "Auto-fills Facebook Marketplace, BST Groups, and Pirate Ship Single Label forms, syncs live listing links & purchased tracking numbers back to SellEverything, and runs 1-click pending FB Delete & Mark-as-Sold actions.",
   "background": {
     "service_worker": "background.js"
   },
@@ -18,7 +18,8 @@
     "https://www.facebook.com/marketplace/item/*",
     "https://m.facebook.com/marketplace/*",
     "https://www.facebook.com/groups/*",
-    "https://www.facebook.com/messages/*"
+    "https://www.facebook.com/messages/*",
+    "https://ship.pirateship.com/*"
   ],
   "optional_host_permissions": [
     "https://*/*",
@@ -26,7 +27,7 @@
     "http://localhost/*"
   ],
   "action": {
-    "default_title": "SellEverything FB Sync & Auto-Fill",
+    "default_title": "SellEverything Auto-Fill & Sync",
     "default_popup": "popup.html"
   },
   "content_scripts": [
@@ -37,7 +38,8 @@
         "https://www.facebook.com/marketplace/item/*",
         "https://m.facebook.com/marketplace/*",
         "https://www.facebook.com/groups/*",
-        "https://www.facebook.com/messages/*"
+        "https://www.facebook.com/messages/*",
+        "https://ship.pirateship.com/*"
       ],
       "js": [
         "content.js"

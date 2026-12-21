@@ -1220,8 +1220,9 @@ def test_fb_pending_actions_api_and_extension_v12_zip(
         names = set(zf.namelist())
         assert "tonevault-fb-autofill/background.js" in names
         manifest = _json.loads(zf.read("tonevault-fb-autofill/manifest.json").decode("utf-8"))
-        assert manifest["version"] == "1.3.0"
+        assert manifest["version"] == "1.4.0"
         assert manifest["background"]["service_worker"] == "background.js"
+        assert "https://ship.pirateship.com/*" in manifest["host_permissions"]
 
     # 2. Enable reverb & facebook_personal, create 2 SKUs with live FB links
     for mp in ("reverb", "facebook_personal"):

@@ -2750,7 +2750,7 @@ function renderShipping() {
         <td style="font-size:12px;">
           ${esc(q.notes)}
           ${isPirateShip
-            ? ` <a class="listing-link" href="${esc(buyLabelUrl)}" target="_blank" rel="noopener" style="margin-left:6px;white-space:nowrap;">Buy on Pirate Ship &rarr;</a>`
+            ? ` <a class="listing-link btn-pirateship-quote" href="${esc(buyLabelUrl)}" target="_blank" rel="noopener" style="margin-left:6px;white-space:nowrap;">Buy on Pirate Ship &rarr;</a>`
             : ''}
         </td>
       </tr>`;
@@ -2783,6 +2783,7 @@ function renderShipping() {
             : isCustomSaved
               ? '<span class="badge badge-success">Saved Custom Boxed Dimensions</span> Using exact boxed dimensions saved on this item (no auto-padding applied).'
               : '<span class="badge badge-secondary">Auto-derived from Inventory Dimensions (+10% / +2 lbs)</span> Edit any boxed field below to compare your exact box without overriding.'}
+          &nbsp;&bull;&nbsp;Clicking <strong>Buy Label on Pirate Ship</strong> copies your box &amp; address for <a class="listing-link" href="/api/extensions/fb-marketplace-autofill.zip" download>Chrome Extension v1.4 Auto-Fill</a>.
         </div>
       </div>
 
@@ -2932,6 +2933,92 @@ function renderShipping() {
     state.shippingForm = _defaultShippingFormForItem(selected, state.shippingForm?.dest_zip || '');
     renderShipping();
   });
+
+  panel.querySelectorAll('#btn-pirateship-header, #btn-pirateship-action, .btn-pirateship-quote').forEach((link) => {
+    link.addEventListener('click', () => {
+      syncFormFromInputs(false);
+      const payload = buildPirateShipPayload({
+        item: selected,
+        weight_lbs: Number(state.shippingForm?.weight_lbs ?? selected.boxed_dimensions?.weight_lbs ?? selected.weight_lbs),
+        length_in: Number(state.shippingForm?.length_in ?? selected.boxed_dimensions?.length_in ?? selected.length_in),
+        width_in: Number(state.shippingForm?.width_in ?? selected.boxed_dimensions?.width_in ?? selected.width_in),
+        height_in: Number(state.shippingForm?.height_in ?? selected.boxed_dimensions?.height_in ?? selected.height_in),
+        origin_zip: state.shippingForm?.origin_zip || selected.origin_zip,
+        ship_zip: state.shippingForm?.dest_zip || '',
+      });
+      copyTextToClipboard(JSON.stringify(payload, null, 2))
+        .then(() => {
+          showSnackbar(
+            `Copied shipment details (${payload.weight_whole_lbs} lb ${payload.weight_oz} oz, ${payload.length_in}x${payload.width_in}x${payload.height_in}") — click "Auto-Fill Single Label" in Pirate Ship.`
+          );
+        })
+        .catch(() => {});
+    });
+  });
+}
+
+function buildPirateShipPayload({
+  order = null,
+  item = null,
+  weight_lbs = null,
+  length_in = null,
+  width_in = null,
+  height_in = null,
+  origin_zip = '',
+  ship_zip = '',
+} = {}) {
+  const bd = item?.boxed_dimensions || {};
+  const rawW = Number(weight_lbs ?? bd.weight_lbs ?? item?.weight_lbs ?? 10);
+  const safeW = Number.isFinite(rawW) && rawW > 0 ? Math.round(rawW * 100) / 100 : 10;
+  let wholeLbs = Math.floor(safeW);
+  let wholeOz = Math.ceil((safeW - wholeLbs) * 16 - 1e-9);
+  if (wholeOz >= 16) {
+    wholeLbs += 1;
+    wholeOz = 0;
+  }
+  const safeL = Number(length_in ?? bd.length_in ?? item?.length_in ?? 12);
+  const safeWi = Number(width_in ?? bd.width_in ?? item?.width_in ?? 12);
+  const safeH = Number(height_in ?? bd.height_in ?? item?.height_in ?? 6);
+  const buyerName = String(order?.buyer_name || '').trim();
+  const buyerEmail = String(order?.buyer_email || '').trim();
+  const shipStreet = String(order?.ship_street || '').trim();
+  const shipCity = String(order?.ship_city || '').trim();
+  const shipState = String(order?.ship_state || '').trim();
+  const destZip = String(order?.ship_zip || ship_zip || '').trim();
+  const cityStateZip = [
+    [shipCity, shipState].filter(Boolean).join(', '),
+    destZip,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+  const addressBlock = [buyerName, shipStreet, cityStateZip].filter(Boolean).join('\n');
+  return {
+    __tonevault_pirateship: 1,
+    tonevault_origin: window.location.origin,
+    order_id: order?.id || '',
+    order_number: order?.order_number || '',
+    marketplace_id: order?.marketplace_id || '',
+    marketplace_name: order?.marketplace_name || order?.marketplace_id || '',
+    item_id: item?.id || order?.item_id || '',
+    sku: item?.sku || order?.item_sku || '',
+    item_title: item?.title || order?.item_title || '',
+    buyer_name: buyerName,
+    buyer_email: buyerEmail,
+    ship_street: shipStreet,
+    ship_city: shipCity,
+    ship_state: shipState,
+    ship_zip: destZip,
+    origin_zip: String(origin_zip || item?.origin_zip || state.data?.settings?.origin_zip || '').trim(),
+    weight_lbs: safeW,
+    weight_whole_lbs: wholeLbs,
+    weight_oz: Math.max(0, wholeOz),
+    length_in: Number.isFinite(safeL) && safeL > 0 ? safeL : 12,
+    width_in: Number.isFinite(safeWi) && safeWi > 0 ? safeWi : 12,
+    height_in: Number.isFinite(safeH) && safeH > 0 ? safeH : 6,
+    declared_value: Number(order?.sale_price ?? item?.base_price ?? 0) || 0,
+    address_block: addressBlock,
+  };
 }
 
 function openCheckoutDialog(itemId = null, reservationId = null, marketplaceId = null, opts = {}) {
@@ -3066,7 +3153,7 @@ function renderOrders() {
           const officialLabelBtn = hasSafeExtUrl
             ? `<a class="btn-link-pill btn-link-pill-primary" href="${esc(extUrl)}" target="_blank" rel="noopener"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Open Order &amp; Get Label on ${esc(mpName)}</a>`
             : '';
-          const pirateShipOrderBtn = `<a class="btn-link-pill ${hasSafeExtUrl ? 'btn-link-pill-tonal' : 'btn-link-pill-primary'} btn-order-pirateship" href="https://ship.pirateship.com/" target="_blank" rel="noopener" title="Buy discounted USPS/UPS postage on Pirate Ship, then click Mark Shipped to paste tracking"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Buy Label on Pirate Ship</a>`;
+          const pirateShipOrderBtn = `<a class="btn-link-pill ${hasSafeExtUrl ? 'btn-link-pill-tonal' : 'btn-link-pill-primary'} btn-order-pirateship" data-order="${esc(o.id)}" href="https://ship.pirateship.com/" target="_blank" rel="noopener" title="Copies buyer address &amp; boxed dimensions for Pirate Ship Chrome Extension Auto-Fill, then opens Pirate Ship"><span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>Buy Label on Pirate Ship</a>`;
           const shipBtnLabel = isShipped
             ? 'Update Tracking'
             : canPushRemote
@@ -3126,7 +3213,7 @@ function renderOrders() {
     <div class="section-header">
       <div>
         <h2>Completed Orders &amp; Fulfillment Materials</h2>
-        <div class="section-sub">Synced channel orders include a 1-click link to buy/print official postage on Reverb, eBay, or Etsy, one-click tracking push &amp; buyer notification, packing inserts, and buyer-safe itemized receipts.</div>
+        <div class="section-sub">Synced channel orders include a 1-click link to buy/print official postage on Reverb, eBay, Etsy, or Pirate Ship (auto-filled via <a class="listing-link" href="/api/extensions/fb-marketplace-autofill.zip" download>Chrome Extension v1.4</a>), one-click tracking push &amp; buyer notification, packing inserts, and buyer-safe itemized receipts.</div>
       </div>
       <md-filled-button id="btn-new-order">
         <md-icon slot="icon">point_of_sale</md-icon>
@@ -3139,6 +3226,21 @@ function renderOrders() {
   document.getElementById('btn-new-order').onclick = () => openCheckoutDialog();
   document.querySelectorAll('.btn-ship-order').forEach((b) => {
     b.addEventListener('click', () => openShipOrderDialog(b.dataset.order));
+  });
+  document.querySelectorAll('.btn-order-pirateship').forEach((a) => {
+    a.addEventListener('click', () => {
+      const ord = (state.data?.orders || []).find((x) => x.id === a.dataset.order);
+      if (!ord) return;
+      const item = (state.data?.items || []).find((i) => i.id === ord.item_id || i.sku === ord.item_sku) || null;
+      const payload = buildPirateShipPayload({ order: ord, item });
+      copyTextToClipboard(JSON.stringify(payload, null, 2))
+        .then(() => {
+          showSnackbar(
+            `Copied ${ord.order_number} Ship-To & box (${payload.weight_whole_lbs} lb ${payload.weight_oz} oz, ${payload.length_in}x${payload.width_in}x${payload.height_in}") — click "Auto-Fill Single Label" in Pirate Ship.`
+          );
+        })
+        .catch(() => {});
+    });
   });
   document.querySelectorAll('.btn-copy-tracking').forEach((b) => {
     b.addEventListener('click', async () => {

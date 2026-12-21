@@ -1808,3 +1808,162 @@ def test_e2e_shipping_tab_preserves_and_saves_custom_boxed_dimensions(ui_page: P
     expect(page.locator("#ship-l input")).to_have_value("23.5")
     expect(page.locator("#ship-wi input")).to_have_value("15")
     expect(page.locator("#ship-h input")).to_have_value("8.5")
+
+
+def test_e2e_chrome_extension_v14_pirateship_autofill_and_tracking_sync(ui_page: Page) -> None:
+    """Verify Chrome extension v1.4 content.js fills Pirate Ship Single Label fields without touching Ship-From and detects USPS/UPS tracking numbers."""
+    from pathlib import Path
+
+    ext_content_js = (
+        Path(__file__).resolve().parent.parent
+        / "chrome_extension"
+        / "fb_marketplace_autofill"
+        / "content.js"
+    ).read_text(encoding="utf-8")
+
+    ps_page = ui_page.context.new_page()
+    try:
+        ps_page.set_content(
+            """
+            <!doctype html>
+            <html>
+              <body>
+                <form id="ship-from-section" class="ship-from-address">
+                  <label for="from-name">Name</label>
+                  <input id="from-name" name="from_name" value="My Studio Return" />
+                  <label for="from-zip">ZIP</label>
+                  <input id="from-zip" name="from_zip" value="11218" />
+                </form>
+
+                <form id="single-label-form">
+                  <div><label for="to-email">Email</label><input id="to-email" name="to_email" type="email" /></div>
+                  <div><label for="to-name">Name</label><input id="to-name" name="to_name" /></div>
+                  <div><label for="to-addr1">Address</label><input id="to-addr1" name="to_address1" /></div>
+                  <div><label for="to-city">City</label><input id="to-city" name="to_city" /></div>
+                  <div>
+                    <label for="to-state">State</label>
+                    <select id="to-state" name="to_state">
+                      <option value="">Select state</option>
+                      <option value="NY">New York</option>
+                      <option value="CA">California</option>
+                    </select>
+                  </div>
+                  <div><label for="to-zip">Zipcode</label><input id="to-zip" name="to_zip" /></div>
+                  <div>
+                    <label for="pkg-type">Type of Packaging</label>
+                    <select id="pkg-type" name="packaging_type">
+                      <option value="envelope">Envelope / Poly Mailer</option>
+                      <option value="box">Box or Rigid Packaging</option>
+                    </select>
+                  </div>
+                  <div><label for="pkg-l">Length</label><input id="pkg-l" name="length" /></div>
+                  <div><label for="pkg-w">Width</label><input id="pkg-w" name="width" /></div>
+                  <div><label for="pkg-h">Height</label><input id="pkg-h" name="height" /></div>
+                  <div><label for="pkg-lbs">Pounds</label><input id="pkg-lbs" name="pounds" /></div>
+                  <div><label for="pkg-oz">Ounces</label><input id="pkg-oz" name="ounces" /></div>
+                </form>
+
+                <div id="purchased-label-summary">
+                  Tracking: <a href="https://tools.usps.com/go/TrackConfirmAction?tLabels=9400111899562012345678">9400 1118 9956 2012 3456 78</a>
+                </div>
+              </body>
+            </html>
+            """
+        )
+
+        result = ps_page.evaluate(
+            """async (src) => {
+              let listener = null;
+              window.chrome = {
+                runtime: {
+                  onMessage: { addListener: (fn) => { listener = fn; } },
+                  sendMessage: (_m, cb) => cb && cb({ ok: true }),
+                },
+                storage: { local: { set: () => {}, get: (_k, cb) => cb && cb({}) } },
+              };
+              eval(src);
+
+              const sendMsg = (msg) => new Promise((resolve) => listener(msg, {}, resolve));
+              const fillRes = await sendMsg({
+                type: 'TONEVAULT_PIRATESHIP_AUTOFILL',
+                payload: {
+                  __tonevault_pirateship: 1,
+                  order_id: 'ord-ps-1',
+                  order_number: 'ORD-PS-1',
+                  buyer_name: 'Jordan Rivera',
+                  buyer_email: 'jordan@buyer.test',
+                  ship_street: '880 Market St',
+                  ship_city: 'San Francisco',
+                  ship_state: 'CA',
+                  ship_zip: '94102',
+                  weight_lbs: 14.5,
+                  length_in: 23.5,
+                  width_in: 15,
+                  height_in: 8.5,
+                },
+              });
+
+              const trackUsps = await sendMsg({ type: 'TONEVAULT_PIRATESHIP_SCAN_TRACKING' });
+
+              // Swap tracking link to UPS and verify UPS detection
+              document.getElementById('purchased-label-summary').innerHTML =
+                '<a href="https://www.ups.com/track?tracknum=1Z999AA10123456784">1Z999AA10123456784</a>';
+              const trackUps = await sendMsg({ type: 'TONEVAULT_PIRATESHIP_SCAN_TRACKING' });
+
+              return {
+                fillRes,
+                trackUsps,
+                trackUps,
+                values: {
+                  from_name: document.getElementById('from-name').value,
+                  from_zip: document.getElementById('from-zip').value,
+                  email: document.getElementById('to-email').value,
+                  name: document.getElementById('to-name').value,
+                  addr: document.getElementById('to-addr1').value,
+                  city: document.getElementById('to-city').value,
+                  state: document.getElementById('to-state').value,
+                  zip: document.getElementById('to-zip').value,
+                  pkg: document.getElementById('pkg-type').value,
+                  length: document.getElementById('pkg-l').value,
+                  width: document.getElementById('pkg-w').value,
+                  height: document.getElementById('pkg-h').value,
+                  lbs: document.getElementById('pkg-lbs').value,
+                  oz: document.getElementById('pkg-oz').value,
+                },
+              };
+            }""",
+            ext_content_js,
+        )
+
+        assert result["fillRes"]["ok"] is True
+        vals = result["values"]
+        # Ship-From untouched
+        assert vals["from_name"] == "My Studio Return"
+        assert vals["from_zip"] == "11218"
+        # Ship-To & exact box dimensions/weight filled
+        assert vals["email"] == "jordan@buyer.test"
+        assert vals["name"] == "Jordan Rivera"
+        assert vals["addr"] == "880 Market St"
+        assert vals["city"] == "San Francisco"
+        assert vals["state"] == "CA"
+        assert vals["zip"] == "94102"
+        assert vals["pkg"] == "box"
+        assert vals["length"] == "23.5"
+        assert vals["width"] == "15"
+        assert vals["height"] == "8.5"
+        assert vals["lbs"] == "14"
+        assert vals["oz"] == "8"
+        # Tracking detection
+        assert result["trackUsps"] == {
+            "ok": True,
+            "carrier": "USPS",
+            "tracking_number": "9400111899562012345678",
+        }
+        assert result["trackUps"] == {
+            "ok": True,
+            "carrier": "UPS",
+            "tracking_number": "1Z999AA10123456784",
+        }
+    finally:
+        ps_page.close()
+

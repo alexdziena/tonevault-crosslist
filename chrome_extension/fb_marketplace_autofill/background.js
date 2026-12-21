@@ -176,6 +176,61 @@ async function ingestCommunityMessages(messages, explicitOrigin) {
   }
 }
 
+async function markOrderShipped(orderId, carrier, trackingNumber, pushToMarketplace, explicitOrigin) {
+  const origin = explicitOrigin ? normalizeOrigin(explicitOrigin) : await getSavedOrigin();
+  const oid = String(orderId || '').trim();
+  const trk = String(trackingNumber || '').trim();
+  if (!oid || !trk) {
+    return { ok: false, error: 'Order ID and tracking number are required.' };
+  }
+  const hasPerm = await chrome.permissions.contains({ origins: [`${origin}/*`] }).catch(() => false);
+  if (!hasPerm) {
+    return {
+      ok: false,
+      needs_permission: true,
+      origin,
+      error: `Grant host access to ${origin} from the extension popup (Sync Links tab) to push tracking back to SellEverything.`,
+    };
+  }
+  try {
+    const headers = await buildAuthHeaders({ 'Content-Type': 'application/json' });
+    const resp = await fetch(`${origin}/api/orders/${encodeURIComponent(oid)}/ship`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        carrier: String(carrier || 'USPS').trim(),
+        tracking_number: trk,
+        push_to_marketplace: pushToMarketplace !== false,
+        notify_buyer: true,
+      }),
+    });
+    const text = await resp.text();
+    let data = {};
+    try {
+      data = JSON.parse(text);
+    } catch (_) {
+      return {
+        ok: false,
+        auth_required: true,
+        origin,
+        error: `SellEverything login required at ${origin} (HTTP ${resp.status}). Paste a SellEverything API Token in the extension Sync Links tab.`,
+      };
+    }
+    if (!resp.ok) {
+      return {
+        ok: false,
+        auth_required: resp.status === 401 || resp.status === 403,
+        origin,
+        error: data.error || `HTTP ${resp.status}`,
+      };
+    }
+    return { ok: true, origin, order: data.order, remote_push: data.remote_push };
+  } catch (err) {
+    return { ok: false, origin, error: err?.message || String(err) };
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'TONEVAULT_FETCH_PENDING_ACTIONS') {
     fetchPendingActions(msg.origin)
@@ -191,6 +246,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.type === 'TONEVAULT_INGEST_COMMUNITY_MESSAGES') {
     ingestCommunityMessages(msg.messages || [], msg.origin)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+  if (msg?.type === 'TONEVAULT_MARK_ORDER_SHIPPED') {
+    markOrderShipped(
+      msg.order_id,
+      msg.carrier,
+      msg.tracking_number,
+      msg.push_to_marketplace,
+      msg.origin
+    )
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

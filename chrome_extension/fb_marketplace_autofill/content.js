@@ -871,11 +871,536 @@ if (!window.__tonevaultFbAutofillLoaded) {
     return { ok: true, source: isMessenger ? 'messenger' : 'group', messages };
   }
 
+  // =========================================================================
+  // Pirate Ship (https://ship.pirateship.com/*) Single Label Auto-Fill & Sync
+  // =========================================================================
+  const US_STATE_NAMES = {
+    AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California',
+    CO: 'Colorado', CT: 'Connecticut', DE: 'Delaware', DC: 'District of Columbia',
+    FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois',
+    IN: 'Indiana', IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky', LA: 'Louisiana',
+    ME: 'Maine', MD: 'Maryland', MA: 'Massachusetts', MI: 'Michigan', MN: 'Minnesota',
+    MS: 'Mississippi', MO: 'Missouri', MT: 'Montana', NE: 'Nebraska', NV: 'Nevada',
+    NH: 'New Hampshire', NJ: 'New Jersey', NM: 'New Mexico', NY: 'New York',
+    NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma', OR: 'Oregon',
+    PA: 'Pennsylvania', PR: 'Puerto Rico', RI: 'Rhode Island', SC: 'South Carolina',
+    SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas', UT: 'Utah', VT: 'Vermont',
+    VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming',
+  };
+
+  function isPirateShipHost() {
+    return /^ship\.pirateship\.com$/i.test(String(window.location.hostname || ''));
+  }
+
+  function _isShipFromField(el) {
+    if (!el) return false;
+    const attrs = [
+      el.getAttribute('name'),
+      el.getAttribute('id'),
+      el.getAttribute('aria-label'),
+      el.getAttribute('placeholder'),
+      el.getAttribute('autocomplete'),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (/\b(ship[_-]?from|from[_-]?address|return[_-]?address|sender|origin)\b/i.test(attrs)) {
+      return true;
+    }
+    let parent = el.parentElement;
+    for (let depth = 0; depth < 6 && parent; depth += 1) {
+      const pid = `${parent.id || ''} ${parent.className || ''} ${parent.getAttribute('data-testid') || ''}`;
+      if (/\b(ship[_-]?from|return[_-]?address|sender)\b/i.test(pid)) return true;
+      parent = parent.parentElement;
+    }
+    return false;
+  }
+
+  function _controlMatchMeta(el) {
+    const parts = [
+      el.getAttribute('name') || '',
+      el.getAttribute('id') || '',
+      el.getAttribute('aria-label') || '',
+      el.getAttribute('placeholder') || '',
+      el.getAttribute('autocomplete') || '',
+      el.getAttribute('data-testid') || '',
+    ];
+    const id = el.getAttribute('id');
+    if (id) {
+      try {
+        const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+        if (lbl) parts.push(normalizeText(lbl.textContent));
+      } catch (_) {}
+    }
+    const encLabel = el.closest('label');
+    if (encLabel) parts.push(normalizeText(encLabel.textContent));
+    const labelledBy = el.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      labelledBy.split(/\s+/).forEach((lid) => {
+        const ref = document.getElementById(lid);
+        if (ref) parts.push(normalizeText(ref.textContent));
+      });
+    }
+    // Check immediate sibling/parent label text in common React form groups
+    const group = el.closest('.form-group, .field, [class*="Field"], [class*="Input"], [class*="FormControl"], div');
+    if (group) {
+      const grpLbl = group.querySelector('label, [class*="Label"]');
+      if (grpLbl && grpLbl.textContent && grpLbl.textContent.length < 60) {
+        parts.push(normalizeText(grpLbl.textContent));
+      }
+    }
+    return parts.filter(Boolean).join(' | ');
+  }
+
+  function findPirateShipControl(regex, opts = {}) {
+    const { includeSelect = false, includeTextarea = false, excludeShipFrom = true, excludeRegex = null } = opts;
+    const parts = ['input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])'];
+    if (includeSelect) parts.push('select');
+    if (includeTextarea) parts.push('textarea');
+    const controls = Array.from(document.querySelectorAll(parts.join(', '))).filter((el) => {
+      if (!isVisible(el) || el.disabled || el.readOnly) return false;
+      if (excludeShipFrom && _isShipFromField(el)) return false;
+      return true;
+    });
+    for (const el of controls) {
+      const meta = _controlMatchMeta(el);
+      if (excludeRegex && excludeRegex.test(meta)) continue;
+      if (regex.test(meta)) return el;
+    }
+    return null;
+  }
+
+  function setNativeSelectOption(selectEl, targetValues) {
+    if (!selectEl || selectEl.tagName !== 'SELECT') return false;
+    const targets = (Array.isArray(targetValues) ? targetValues : [targetValues])
+      .map((t) => normalizeText(t).toLowerCase())
+      .filter(Boolean);
+    if (!targets.length) return false;
+    const opts = Array.from(selectEl.options || []);
+    let matched = opts.find((o) => targets.includes(normalizeText(o.value).toLowerCase()) || targets.includes(normalizeText(o.textContent).toLowerCase()));
+    if (!matched) {
+      matched = opts.find((o) => {
+        const valLow = normalizeText(o.value).toLowerCase();
+        const txtLow = normalizeText(o.textContent).toLowerCase();
+        return targets.some((t) => (t.length >= 3 && (txtLow.includes(t) || valLow.includes(t))));
+      });
+    }
+    if (!matched) return false;
+    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
+    if (nativeSetter) nativeSetter.call(selectEl, matched.value);
+    else selectEl.value = matched.value;
+    selectEl.dispatchEvent(new Event('input', { bubbles: true }));
+    selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+    selectEl.dispatchEvent(new Event('blur', { bubbles: true }));
+    return true;
+  }
+
+  function splitLbsAndOz(payload) {
+    if (Number.isFinite(Number(payload.weight_whole_lbs)) && Number.isFinite(Number(payload.weight_oz))) {
+      return {
+        lbs: Math.max(0, Math.floor(Number(payload.weight_whole_lbs))),
+        oz: Math.max(0, Math.min(15, Math.round(Number(payload.weight_oz)))),
+      };
+    }
+    const rawW = Number(payload.weight_lbs);
+    if (!Number.isFinite(rawW) || rawW <= 0) return { lbs: null, oz: null };
+    let lbs = Math.floor(rawW);
+    let oz = Math.ceil((rawW - lbs) * 16 - 1e-9);
+    if (oz >= 16) {
+      lbs += 1;
+      oz = 0;
+    }
+    return { lbs, oz: Math.max(0, oz) };
+  }
+
+  async function applyPirateShipAutofill(payload) {
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, error: 'Missing Pirate Ship shipment payload.' };
+    }
+
+    const filled = [];
+    const manualNeeded = [];
+
+    // If user is on the Pirate Ship dashboard (/ship) and "Create a Single Label" button is visible without form inputs, open it first
+    const hasFormInputs = Boolean(
+      findPirateShipControl(/\b(length|pounds?|lbs|zip|postal|address)\b/i)
+    );
+    if (!hasFormInputs) {
+      const singleBtn = Array.from(document.querySelectorAll('a, button')).find(
+        (el) => isVisible(el) && /create\s+a?\s*single\s+label/i.test(normalizeText(el.textContent))
+      );
+      if (singleBtn) {
+        singleBtn.click();
+        await sleep(650);
+      }
+    }
+
+    // 1. Ship-To Address fields
+    const emailVal = String(payload.buyer_email || '').trim();
+    if (emailVal) {
+      const emailEl = findPirateShipControl(/\bemail\b/i);
+      if (emailEl) {
+        setReactControlValue(emailEl, emailVal);
+        filled.push('Email');
+      }
+    }
+
+    const nameVal = String(payload.buyer_name || '').trim();
+    if (nameVal) {
+      const nameEl = findPirateShipControl(/\b(full[\s_-]?name|recipient[\s_-]?name|to[\s_-]?name|name)\b/i, {
+        excludeRegex: /\b(company|package|nick|save|label|from|return)\b/i,
+      });
+      if (nameEl) {
+        setReactControlValue(nameEl, nameVal);
+        filled.push('Name');
+      } else {
+        manualNeeded.push(`Name (${nameVal})`);
+      }
+    }
+
+    const streetVal = String(payload.ship_street || '').trim();
+    if (streetVal) {
+      const addrEl = findPirateShipControl(/\b(street|address[\s_-]?line[\s_-]?1|address1|address)\b/i, {
+        excludeRegex: /\b(address[\s_-]?line[\s_-]?2|address2|apt|suite|unit|paste|email|from|return)\b/i,
+      });
+      if (addrEl) {
+        setReactControlValue(addrEl, streetVal);
+        filled.push('Address');
+      } else {
+        manualNeeded.push(`Address (${streetVal})`);
+      }
+    }
+
+    const cityVal = String(payload.ship_city || '').trim();
+    if (cityVal) {
+      const cityEl = findPirateShipControl(/\b(city|address-level2)\b/i);
+      if (cityEl) {
+        setReactControlValue(cityEl, cityVal);
+        filled.push('City');
+      } else {
+        manualNeeded.push(`City (${cityVal})`);
+      }
+    }
+
+    const stateRaw = String(payload.ship_state || '').trim();
+    if (stateRaw) {
+      const stateCode = stateRaw.toUpperCase();
+      const stateFull = US_STATE_NAMES[stateCode] || stateRaw;
+      const stateEl = findPirateShipControl(/\b(state|province|region|address-level1)\b/i, {
+        includeSelect: true,
+      });
+      if (stateEl) {
+        if (stateEl.tagName === 'SELECT') {
+          if (setNativeSelectOption(stateEl, [stateCode, stateFull])) {
+            filled.push('State');
+          } else {
+            manualNeeded.push(`State (${stateCode})`);
+          }
+        } else {
+          setReactControlValue(stateEl, stateCode);
+          filled.push('State');
+        }
+      } else {
+        manualNeeded.push(`State (${stateCode})`);
+      }
+    }
+
+    const zipVal = String(payload.ship_zip || '').trim();
+    if (zipVal) {
+      const zipEl = findPirateShipControl(/\b(zip|postal[\s_-]?code|postal)\b/i);
+      if (zipEl) {
+        setReactControlValue(zipEl, zipVal);
+        filled.push('ZIP');
+      } else {
+        manualNeeded.push(`ZIP (${zipVal})`);
+      }
+    }
+
+    // Fallback: If Pirate Ship's "Paste Address" textarea is open and individual fields weren't found
+    if (payload.address_block && !filled.includes('Address') && !filled.includes('Name')) {
+      const pasteArea = findPirateShipControl(/paste\s*address/i, { includeTextarea: true });
+      if (pasteArea) {
+        setReactControlValue(pasteArea, payload.address_block);
+        filled.push('Paste Address');
+      }
+    }
+
+    // 2. Package Type -> Box or Rigid Packaging
+    const pkgSelect = findPirateShipControl(/\b(type\s+of\s+packaging|package\s*type|packaging)\b/i, {
+      includeSelect: true,
+      excludeShipFrom: false,
+    });
+    if (pkgSelect && pkgSelect.tagName === 'SELECT') {
+      if (setNativeSelectOption(pkgSelect, ['Box or Rigid Packaging', 'Box', 'box', 'parcel'])) {
+        filled.push('Package Type (Box)');
+        await sleep(150);
+      }
+    }
+
+    // 3. Exact Boxed Dimensions (Length, Width, Height) — NEVER auto-padded
+    const dimFields = [
+      { key: 'length_in', label: 'Length', regex: /\b(length|dim[_-]?l)\b/i },
+      { key: 'width_in', label: 'Width', regex: /\b(width|dim[_-]?w)\b/i },
+      { key: 'height_in', label: 'Height', regex: /\b(height|dim[_-]?h)\b/i },
+    ];
+    for (const df of dimFields) {
+      const num = Number(payload[df.key]);
+      if (!Number.isFinite(num) || num <= 0) continue;
+      const el = findPirateShipControl(df.regex, { excludeShipFrom: false });
+      if (el) {
+        setReactControlValue(el, String(num));
+        filled.push(`${df.label} (${num}")`);
+      } else {
+        manualNeeded.push(`${df.label} (${num}")`);
+      }
+    }
+
+    // 4. Exact Boxed Weight (Pounds & Ounces)
+    const { lbs, oz } = splitLbsAndOz(payload);
+    if (lbs !== null) {
+      const lbsEl = findPirateShipControl(/\b(pounds?|lbs?|weight[_-]?lbs?)\b/i, {
+        excludeShipFrom: false,
+        excludeRegex: /\b(ounces?|oz)\b/i,
+      });
+      if (lbsEl) {
+        setReactControlValue(lbsEl, String(lbs));
+        filled.push(`Pounds (${lbs})`);
+      } else {
+        manualNeeded.push(`Pounds (${lbs})`);
+      }
+    }
+    if (oz !== null) {
+      const ozEl = findPirateShipControl(/\b(ounces?|oz|weight[_-]?oz)\b/i, {
+        excludeShipFrom: false,
+      });
+      if (ozEl) {
+        setReactControlValue(ozEl, String(oz));
+        filled.push(`Ounces (${oz})`);
+      } else if (oz > 0) {
+        manualNeeded.push(`Ounces (${oz})`);
+      }
+    }
+
+    try {
+      chrome.storage?.local?.set({ last_pirateship_payload: payload });
+    } catch (_) {}
+
+    return {
+      ok: filled.length > 0,
+      filled,
+      manualNeeded,
+      order_id: payload.order_id || '',
+    };
+  }
+
+  function scanPirateShipTracking() {
+    // 1. Check carrier tracking links first (most reliable)
+    const links = Array.from(document.querySelectorAll('a[href]')).filter(isVisible);
+    for (const a of links) {
+      const href = String(a.getAttribute('href') || '');
+      const text = normalizeText(a.textContent || '');
+      const upsMatch = href.match(/\b(1Z[A-Z0-9]{16})\b/i) || text.match(/\b(1Z[A-Z0-9]{16})\b/i);
+      if (upsMatch) {
+        return { ok: true, carrier: 'UPS', tracking_number: upsMatch[1].toUpperCase() };
+      }
+      if (/tools\.usps\.com|usps\.com\/go\/Track/i.test(href)) {
+        const uspsMatch = href.match(/\b(9[2-5]\d{18,22})\b/) || text.replace(/\s+/g, '').match(/\b(9[2-5]\d{18,22})\b/);
+        if (uspsMatch) {
+          return { ok: true, carrier: 'USPS', tracking_number: uspsMatch[1] };
+        }
+      }
+    }
+
+    // 2. Scan visible tracking elements or body text
+    const trackingNodes = Array.from(
+      document.querySelectorAll('[data-testid*="tracking"], [class*="tracking" i], [class*="Tracking"], code, strong')
+    ).filter(isVisible);
+    for (const node of trackingNodes) {
+      const txt = normalizeText(node.textContent || '').replace(/\s+/g, '');
+      const ups = txt.match(/\b(1Z[A-Z0-9]{16})\b/i);
+      if (ups) return { ok: true, carrier: 'UPS', tracking_number: ups[1].toUpperCase() };
+      const usps = txt.match(/\b(9[2-5]\d{18,22})\b/);
+      if (usps) return { ok: true, carrier: 'USPS', tracking_number: usps[1] };
+    }
+
+    const bodyTxt = normalizeText(document.body?.innerText || '');
+    const bodyUps = bodyTxt.match(/\b(1Z[A-Z0-9]{16})\b/i);
+    if (bodyUps) return { ok: true, carrier: 'UPS', tracking_number: bodyUps[1].toUpperCase() };
+    const bodyUsps = bodyTxt.replace(/(\d)\s+(\d)/g, '$1$2').match(/\b(9[2-5]\d{18,22})\b/);
+    if (bodyUsps) return { ok: true, carrier: 'USPS', tracking_number: bodyUsps[1] };
+
+    return { ok: false, carrier: '', tracking_number: '' };
+  }
+
+  function renderPirateShipFloatingBar(cachedPayload) {
+    if (!isPirateShipHost()) return;
+    if (document.getElementById('tonevault-pirateship-bar')) return;
+
+    const bar = document.createElement('div');
+    bar.id = 'tonevault-pirateship-bar';
+    bar.setAttribute('role', 'region');
+    bar.setAttribute('aria-label', 'SellEverything Pirate Ship Auto-Fill');
+    bar.style.cssText = [
+      'position:fixed',
+      'bottom:18px',
+      'right:18px',
+      'z-index:2147483640',
+      'width:340px',
+      'max-width:calc(100vw - 32px)',
+      'background:#121212',
+      'color:#ededed',
+      'border:1px solid #2e2e2e',
+      'border-radius:12px',
+      'box-shadow:0 12px 32px rgba(0, 0, 0, 0.45)',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
+      'font-size:12.5px',
+      'overflow:hidden',
+    ].join(';');
+
+    const titleText = cachedPayload?.order_number
+      ? `${cachedPayload.order_number} · ${cachedPayload.item_title || cachedPayload.sku || 'Order'}`
+      : cachedPayload?.item_title || 'Ready to read SellEverything clipboard';
+
+    bar.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:9px 12px;background:#1c1c1c;border-bottom:1px solid #2e2e2e;">
+        <div>
+          <div style="font-weight:700;font-size:12.5px;color:#3ecf8e;">SellEverything &rarr; Pirate Ship</div>
+          <div id="tv-ps-sub" style="font-size:11px;color:#a0a0a0;max-width:255px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(titleText)}</div>
+        </div>
+        <button type="button" id="tv-ps-close" aria-label="Close SellEverything Pirate Ship bar" style="border:none;background:transparent;color:#a0a0a0;cursor:pointer;font-size:18px;line-height:1;padding:2px 4px;">&times;</button>
+      </div>
+      <div style="padding:10px 12px;display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;gap:8px;">
+          <button type="button" id="tv-ps-autofill" style="flex:1;border:none;border-radius:8px;padding:8px 10px;font-weight:700;font-size:12px;cursor:pointer;background:#3ecf8e;color:#081c13;">
+            Auto-Fill Single Label
+          </button>
+          <button type="button" id="tv-ps-sync-trk" style="border:1px solid #383838;border-radius:8px;padding:8px 10px;font-weight:600;font-size:11.5px;cursor:pointer;background:#222222;color:#ededed;" title="Detect purchased tracking number on this page and push to SellEverything">
+            Sync Tracking
+          </button>
+        </div>
+        <div id="tv-ps-status" style="display:none;font-size:11.5px;line-height:1.4;padding:6px 8px;border-radius:6px;background:#1b1b1b;border:1px solid #2e2e2e;color:#d4d4d4;"></div>
+      </div>
+    `;
+
+    document.body.appendChild(bar);
+    bar.querySelector('#tv-ps-close')?.addEventListener('click', () => bar.remove());
+
+    const statusEl = bar.querySelector('#tv-ps-status');
+    const subEl = bar.querySelector('#tv-ps-sub');
+    const setBarStatus = (text, color = '#d4d4d4') => {
+      if (!statusEl) return;
+      statusEl.style.display = 'block';
+      statusEl.style.color = color;
+      statusEl.textContent = text;
+    };
+
+    const loadPayload = async () => {
+      try {
+        const clip = await navigator.clipboard.readText();
+        if (clip && clip.trim().startsWith('{')) {
+          const parsed = JSON.parse(clip.trim());
+          if (parsed && parsed.__tonevault_pirateship === 1) {
+            return parsed;
+          }
+        }
+      } catch (_) {}
+      try {
+        const stored = await chrome.storage.local.get(['last_pirateship_payload']);
+        if (stored?.last_pirateship_payload?.__tonevault_pirateship === 1) {
+          return stored.last_pirateship_payload;
+        }
+      } catch (_) {}
+      return cachedPayload || null;
+    };
+
+    bar.querySelector('#tv-ps-autofill')?.addEventListener('click', async () => {
+      const payload = await loadPayload();
+      if (!payload) {
+        setBarStatus('Click "Buy Label on Pirate Ship" inside SellEverything first so shipment details are copied.', '#f59e0b');
+        return;
+      }
+      if (subEl) {
+        subEl.textContent = payload.order_number
+          ? `${payload.order_number} · ${payload.item_title || payload.sku}`
+          : payload.item_title || 'Loaded shipment';
+      }
+      const res = await applyPirateShipAutofill(payload);
+      if (res.ok) {
+        const note = res.manualNeeded?.length ? ` | Check: ${res.manualNeeded.join(', ')}` : '';
+        setBarStatus(`Filled: ${res.filled.join(', ')}.${note} Review & click Get Rates.`, '#3ecf8e');
+      } else {
+        setBarStatus(res.error || 'Open "Create a Single Label" first, then click Auto-Fill again.', '#f59e0b');
+      }
+    });
+
+    bar.querySelector('#tv-ps-sync-trk')?.addEventListener('click', async () => {
+      const payload = await loadPayload();
+      if (!payload?.order_id) {
+        setBarStatus('No SellEverything Order ID loaded. Start from an Order card\'s "Buy Label on Pirate Ship" button to sync tracking back.', '#f59e0b');
+        return;
+      }
+      const scanned = scanPirateShipTracking();
+      if (!scanned.ok || !scanned.tracking_number) {
+        setBarStatus('No USPS/UPS tracking number detected on this page yet. Buy the label first, then click Sync Tracking.', '#f59e0b');
+        return;
+      }
+      setBarStatus(`Pushing ${scanned.carrier} ${scanned.tracking_number} to SellEverything...`, '#a0a0a0');
+      chrome.runtime.sendMessage(
+        {
+          type: 'TONEVAULT_MARK_ORDER_SHIPPED',
+          order_id: payload.order_id,
+          carrier: scanned.carrier,
+          tracking_number: scanned.tracking_number,
+          push_to_marketplace: true,
+          origin: payload.tonevault_origin || '',
+        },
+        (resp) => {
+          if (chrome.runtime.lastError) {
+            setBarStatus(`Extension error: ${chrome.runtime.lastError.message}`, '#f87171');
+            return;
+          }
+          if (resp?.ok) {
+            const remoteNote = resp.remote_push?.pushed
+              ? ` & pushed live to ${payload.marketplace_name || 'marketplace'}!`
+              : ' (saved in SellEverything).';
+            setBarStatus(`Marked ${payload.order_number || payload.order_id} Shipped (${scanned.carrier} ${scanned.tracking_number})${remoteNote}`, '#3ecf8e');
+          } else {
+            setBarStatus(resp?.error || 'Could not sync tracking to SellEverything.', '#f87171');
+          }
+        }
+      );
+    });
+  }
+
+  function initPirateShipBarOnVisit() {
+    if (!isPirateShipHost()) return;
+    try {
+      chrome.storage?.local?.get(['last_pirateship_payload'], (res) => {
+        renderPirateShipFloatingBar(res?.last_pirateship_payload || null);
+      });
+    } catch (_) {
+      renderPirateShipFloatingBar(null);
+    }
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'TONEVAULT_FB_AUTOFILL' && msg.payload) {
       applyAutofill(msg.payload)
         .then((result) => sendResponse(result))
         .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
+    }
+    if (msg?.type === 'TONEVAULT_PIRATESHIP_AUTOFILL' && msg.payload) {
+      applyPirateShipAutofill(msg.payload)
+        .then((result) => sendResponse(result))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
+    }
+    if (msg?.type === 'TONEVAULT_PIRATESHIP_SCAN_TRACKING') {
+      try {
+        sendResponse(scanPirateShipTracking());
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || String(err), carrier: '', tracking_number: '' });
+      }
       return true;
     }
     if (msg?.type === 'TONEVAULT_FB_SCAN_LISTINGS') {
@@ -919,4 +1444,6 @@ if (!window.__tonevaultFbAutofillLoaded) {
 
   // Option 1: Non-destructively show pending Delete / Mark-as-Sold banner on FB Marketplace visits (never auto-runs)
   setTimeout(initPendingBannerOnVisit, 900);
+  // Pirate Ship Single Label floating auto-fill & tracking sync bar (never auto-buys)
+  setTimeout(initPirateShipBarOnVisit, 700);
 }

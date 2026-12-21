@@ -2765,10 +2765,16 @@ function renderShipping() {
           <h2>Independent Multi-Carrier Shipping Optimizer</h2>
           <div class="section-sub">Compares Commercial Plus estimates (Haversine USPS Zone ${res.zone}) and optional live EasyPost carrier rates against marketplace default labels.</div>
         </div>
-        <a id="btn-pirateship-header" class="btn-link-pill btn-link-pill-primary" href="${esc(buyLabelUrl)}" target="_blank" rel="noopener">
-          <span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>
-          Buy Label on Pirate Ship
-        </a>
+        <div class="btn-row" style="margin-top:0;">
+          <a id="btn-download-ext-shipping" class="btn-link-pill btn-link-pill-tonal" href="/api/extensions/sellanything-extension.zip" download="sellanything-extension.zip" title="Download SellAnything Chrome Extension v1.4 (.zip) for Pirate Ship &amp; FB Marketplace auto-fill">
+            <span class="material-symbols-rounded" aria-hidden="true">extension</span>
+            Download SellAnything Extension (v1.4)
+          </a>
+          <a id="btn-pirateship-header" class="btn-link-pill btn-link-pill-primary" href="${esc(buyLabelUrl)}" target="_blank" rel="noopener">
+            <span class="material-symbols-rounded" aria-hidden="true">open_in_new</span>
+            Buy Label on Pirate Ship
+          </a>
+        </div>
       </div>
 
       <div class="fee-box" style="margin-bottom:14px;">
@@ -3215,10 +3221,16 @@ function renderOrders() {
         <h2>Completed Orders &amp; Fulfillment Materials</h2>
         <div class="section-sub">Synced channel orders include a 1-click link to buy/print official postage on Reverb, eBay, Etsy, or Pirate Ship (auto-filled via <a class="listing-link" href="/api/extensions/sellanything-extension.zip" download="sellanything-extension.zip">SellAnything Chrome Extension v1.4</a>), one-click tracking push &amp; buyer notification, packing inserts, and buyer-safe itemized receipts.</div>
       </div>
-      <md-filled-button id="btn-new-order">
-        <md-icon slot="icon">point_of_sale</md-icon>
-        Record Sale &amp; Generate Materials
-      </md-filled-button>
+      <div class="btn-row" style="margin-top:0;">
+        <a id="btn-download-ext-orders" class="btn-link-pill btn-link-pill-tonal" href="/api/extensions/sellanything-extension.zip" download="sellanything-extension.zip" style="height:36px;padding:0 14px;" title="Download SellAnything Chrome Extension v1.4 (.zip) for Pirate Ship &amp; FB Marketplace auto-fill">
+          <span class="material-symbols-rounded" aria-hidden="true">extension</span>
+          Download SellAnything Extension (v1.4)
+        </a>
+        <md-filled-button id="btn-new-order">
+          <md-icon slot="icon">point_of_sale</md-icon>
+          Record Sale &amp; Generate Materials
+        </md-filled-button>
+      </div>
     </div>
     <div style="display:flex;flex-direction:column;gap:14px;">${cards}</div>
   `;
@@ -6457,13 +6469,17 @@ function renderSettings() {
     ` : ''}
 
     <div class="m3-card" id="api-tokens-card" style="margin-top:16px;">
-      <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+      <div class="row-between" style="flex-wrap:wrap;gap:8px;align-items:center;">
         <div>
-          <h3 style="margin:0;">Chrome Extension API Tokens</h3>
+          <h3 style="margin:0;">SellAnything Chrome Extension &amp; API Tokens</h3>
           <p style="margin:4px 0 0;font-size:13px;color:var(--md-sys-color-on-surface-variant);">
-            Generate a personal API token (<code>tv_pat_...</code>) to connect the Facebook Marketplace Chrome extension directly to your isolated SellEverything account.
+            Generate a personal API token (<code>tv_pat_...</code>) to connect the SellAnything Chrome extension (Facebook Marketplace, BST Groups &amp; Pirate Ship auto-fill) directly to your account.
           </p>
         </div>
+        <a id="btn-download-ext-settings" class="btn-link-pill btn-link-pill-tonal" href="/api/extensions/sellanything-extension.zip" download="sellanything-extension.zip">
+          <span class="material-symbols-rounded" aria-hidden="true">extension</span>
+          Download SellAnything Extension (v1.4)
+        </a>
       </div>
 
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:12px;">

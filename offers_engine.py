@@ -43,7 +43,11 @@ def refresh_ebay_eligible_offers(db_path: Optional[Path] = None) -> Dict[str, An
     try:
         _, raw = _http_request(
             f"{base}/sell/negotiation/v1/find_eligible_items?limit=50",
-            headers={"Authorization": f"Bearer {cred['access_token']}", "Accept": "application/json"},
+            headers={
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Accept": "application/json",
+                "X-EBAY-C-MARKETPLACE-ID": "EBAY_US",
+            },
         )
         data = json.loads(raw)
         eligible = data.get("eligibleItems") or []
@@ -335,6 +339,7 @@ def dispatch_offer_or_price_drop(
             if cred and ext_id and not _is_synthetic_local_id(ext_id, marketplace_id="ebay"):
                 base = "https://api.sandbox.ebay.com" if cred.get("use_sandbox") else "https://api.ebay.com"
                 payload = {
+                    "allowCounterOffer": False,
                     "offeredItems": [
                         {
                             "listingId": str(ext_id),
@@ -343,7 +348,7 @@ def dispatch_offer_or_price_drop(
                         }
                     ],
                     "message": message[:2000],
-                    "offerDuration": 4,
+                    "offerDuration": {"unit": "DAY", "value": 4},
                 }
                 try:
                     status, raw = _http_request(
@@ -353,10 +358,23 @@ def dispatch_offer_or_price_drop(
                             "Authorization": f"Bearer {cred['access_token']}",
                             "Content-Type": "application/json",
                             "Accept": "application/json",
+                            "Content-Language": "en-US",
+                            "X-EBAY-C-MARKETPLACE-ID": "EBAY_US",
                         },
                         body=json.dumps(payload).encode("utf-8"),
                     )
-                    remote_res = {"pushed": True, "http_status": status, "response": json.loads(raw or "{}")}
+                    resp_obj = json.loads(raw or "{}")
+                    offers_sent = resp_obj.get("offers") if isinstance(resp_obj, dict) else None
+                    remote_res = {
+                        "pushed": True,
+                        "http_status": status,
+                        "offers_sent_count": len(offers_sent) if isinstance(offers_sent, list) else 1,
+                        "response": resp_obj,
+                    }
+                    conn.execute(
+                        "UPDATE item_marketplace_listings SET ebay_eligible_buyers = 0 WHERE id = ?",
+                        (lst_d["id"],),
+                    )
                 except MarketplaceAuthError as exc:
                     remote_res = {"pushed": False, "error": str(exc)}
             else:

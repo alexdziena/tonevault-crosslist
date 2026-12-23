@@ -685,10 +685,21 @@ def test_gross_sales_optimizer_and_reverb_ebay_offers(isolated_env, enable_prima
     sent_requests = []
 
     def fake_urlopen(req, timeout=15.0, **kwargs):
-        sent_requests.append((req.get_method(), req.full_url, req.data.decode("utf-8") if req.data else ""))
-        return MockHttpResponse(200, {"offerId": "EBY-OFF-1"})
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        sent_requests.append((req.get_method(), req.full_url, req.data.decode("utf-8") if req.data else "", hdrs))
+        if "find_eligible_items" in req.full_url:
+            return MockHttpResponse(200, {"eligibleItems": [{"listingId": "44556677"}]})
+        return MockHttpResponse(200, {"offers": [{"offerId": "EBY-OFF-1"}]})
+
+    from offers_engine import refresh_ebay_eligible_offers
 
     with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        ref_res = refresh_ebay_eligible_offers(db_path=db_path)
+        assert ref_res["refreshed"] is True
+        assert ref_res["matched_local_listings"] == 1
+        elig_req = next(r for r in sent_requests if "find_eligible_items" in r[1])
+        assert elig_req[3].get("x-ebay-c-marketplace-id") == "EBAY_US"
+
         res_drop = dispatch_offer_or_price_drop(
             item_id, "reverb", "reverb_price_drop", discount_pct=5.0, db_path=db_path
         )
@@ -705,7 +716,29 @@ def test_gross_sales_optimizer_and_reverb_ebay_offers(isolated_env, enable_prima
             item_id, "ebay", "ebay_send_offer", discount_pct=10.0, db_path=db_path
         )
         assert res_offer["remote_result"]["pushed"] is True
-        assert any("send_offer_to_interested_buyers" in u for _, u, _ in sent_requests)
+        assert res_offer["remote_result"]["offers_sent_count"] == 1
+        ebay_offer_req = next(r for r in sent_requests if "send_offer_to_interested_buyers" in r[1])
+        assert ebay_offer_req[0] == "POST"
+        assert ebay_offer_req[3].get("x-ebay-c-marketplace-id") == "EBAY_US"
+        assert ebay_offer_req[3].get("content-language") == "en-US"
+        offer_payload = json.loads(ebay_offer_req[2])
+        assert offer_payload["offerDuration"] == {"unit": "DAY", "value": 4}
+        assert offer_payload["allowCounterOffer"] is False
+        assert offer_payload["offeredItems"] == [
+            {
+                "listingId": "44556677",
+                "price": {"value": "877.50", "currency": "USD"},
+                "quantity": 1,
+            }
+        ]
+        # Eligible buyer count resets after live offer dispatch so seller isn't prompted to duplicate-send
+        remaining_elig = int(
+            conn.execute(
+                "SELECT ebay_eligible_buyers FROM item_marketplace_listings WHERE item_id = ? AND marketplace_id = 'ebay'",
+                (item_id,),
+            ).fetchone()["ebay_eligible_buyers"]
+        )
+        assert remaining_elig == 0
 
 
 def test_etsy_oauth_pkce_keystring_shared_secret_and_diagnostics(isolated_env) -> None:

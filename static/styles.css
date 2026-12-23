@@ -2644,6 +2644,10 @@ md-icon-button:focus-visible {
 }
 
 .spellcheck-ignore-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   border: 1px solid var(--sb-btn-secondary-border);
   background: var(--sb-btn-secondary-bg);
   color: var(--md-sys-color-on-surface-variant);
@@ -2655,9 +2659,24 @@ md-icon-button:focus-visible {
   cursor: pointer;
 }
 
-.spellcheck-ignore-btn:hover {
+.spellcheck-ignore-btn:hover:not(:disabled) {
   color: var(--md-sys-color-on-surface);
   border-color: var(--sb-input-border-hover);
+}
+
+.spellcheck-ignore-btn:disabled {
+  opacity: 0.72;
+  cursor: wait;
+}
+
+.spellcheck-ignore-btn .btn-inline-content {
+  gap: 5px;
+}
+
+.spellcheck-ignore-btn .btn-spinner {
+  width: 11px;
+  height: 11px;
+  border-width: 1.75px;
 }
 
 .dict-word-chip {

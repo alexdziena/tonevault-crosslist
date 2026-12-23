@@ -1694,9 +1694,29 @@ def test_e2e_listing_create_edit_smart_spellcheck_and_custom_dictionary(ui_page:
     expect(panel).to_contain_text("bizzarogear")
     expect(panel).not_to_contain_text("Analogman")
 
-    # Add custom term to persistent user dictionary -> immediately clears from spellcheck panel
-    panel.locator(".btn-spellcheck-add-dict[data-word='bizzarogear']").click()
-    expect(panel).not_to_contain_text("bizzarogear")
+    # Add custom term to persistent user dictionary -> shows loading spinner while saving, then clears from spellcheck panel
+    def _delay_dict_add(route):
+        if route.request.method == "POST":
+            time.sleep(0.6)
+        route.continue_()
+
+    page.route("**/api/spellcheck/dictionary", _delay_dict_add)
+    try:
+        dict_btn = panel.locator(".btn-spellcheck-add-dict[data-word='bizzarogear']")
+        dict_btn.click()
+        expect(dict_btn.locator(".btn-spinner")).to_be_visible()
+        busy_state = dict_btn.evaluate(
+            "(el) => ({ disabled: el.disabled, ariaBusy: el.getAttribute('aria-busy'), text: el.textContent.trim(), hasSpinner: Boolean(el.querySelector('.btn-spinner')) })"
+        )
+        assert busy_state == {
+            "disabled": True,
+            "ariaBusy": "true",
+            "text": "Adding…",
+            "hasSpinner": True,
+        }
+        expect(panel).not_to_contain_text("bizzarogear")
+    finally:
+        page.unroute("**/api/spellcheck/dictionary", _delay_dict_add)
 
     # Click Fix All & Save -> corrects every remaining typo and creates the item cleanly
     panel.locator(".btn-spellcheck-fix-save").click()

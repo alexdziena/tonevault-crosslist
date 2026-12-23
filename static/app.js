@@ -2076,7 +2076,15 @@ function renderSpellcheckPanel({ panelEl, issues, showClean, fieldInputMap, onRe
 
   panelEl.querySelectorAll('.btn-spellcheck-add-dict').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
       const word = btn.dataset.word;
+      const matchingBtns = Array.from(panelEl.querySelectorAll('.btn-spellcheck-add-dict')).filter(
+        (b) => b.dataset.word === word
+      );
+      matchingBtns.forEach((b) => {
+        setBtnBusy(b, true, 'Adding…');
+        b.setAttribute('aria-busy', 'true');
+      });
       try {
         const res = await api('/api/spellcheck/dictionary', {
           method: 'POST',
@@ -2085,9 +2093,16 @@ function renderSpellcheckPanel({ panelEl, issues, showClean, fieldInputMap, onRe
         state.customDictionary = res.words || [];
         state.customDictionaryLoaded = true;
         showSnackbar(`Added "${word}" to your personal spellcheck dictionary.`);
-        onRevalidate({ showClean: true });
+        await onRevalidate({ showClean: true });
       } catch (err) {
         showSnackbar(err.message, true);
+      } finally {
+        matchingBtns.forEach((b) => {
+          if (b.isConnected) {
+            b.removeAttribute('aria-busy');
+            setBtnBusy(b, false);
+          }
+        });
       }
     });
   });

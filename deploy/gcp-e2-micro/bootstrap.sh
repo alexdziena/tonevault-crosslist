@@ -20,6 +20,17 @@ echo "==> Installing base packages & unattended security upgrades"
 apt-get update -y
 apt-get install -y --no-install-recommends ca-certificates curl git gnupg python3 python3-cryptography python3-jwt unattended-upgrades
 
+if [[ -z "$(swapon --show --noheadings 2>/dev/null || true)" && ! -f /swapfile ]]; then
+  echo "==> Provisioning 1G swapfile for e2-micro OOM resilience"
+  fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
+  chmod 600 /swapfile
+  mkswap /swapfile >/dev/null
+  swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
+  echo 'vm.swappiness=10' > /etc/sysctl.d/99-tonevault-swap.conf
+fi
+
 echo "==> Installing cloudflared from Cloudflare's official apt repository"
 install -d -m 0755 /usr/share/keyrings
 curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg

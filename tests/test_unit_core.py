@@ -4757,4 +4757,52 @@ def test_carrier_tracking_urls_and_email_receipt_links(isolated_env) -> None:
     assert f'href="{expected_url}"' in html_part
 
 
+def test_spellcheck_low_memory_and_latency_on_long_description(isolated_env) -> None:
+    """Guard against OOM regressions: long descriptions with many unknown <=8-char words must use <5MB peak RAM and stay fast."""
+    import tracemalloc
+    from spellcheck_engine import _get_spellchecker, _rank_candidates_cached, spellcheck_listing_fields
+
+    db_path, _ = isolated_env
+    # Warm singleton dictionary first so tracemalloc measures only per-request allocation
+    _get_spellchecker()
+    _rank_candidates_cached.cache_clear()
+
+    long_desc = (
+        "Vintage Zoom 9002Pro multi-effects processor with Wah, comp, chorus, flanger, and aux thru. "
+        "Weighs approx 3 lbs and runs on 9vdc power with solid specs and dims. "
+        "Includes several uncataloged tokens like zqxwvut, kjmnbvc, plokiju, yhgfdsa, wertyui, "
+        "xcvbnmk, asdfghj, qazwsxe, edcrfvt, tgbyhnu, ujmikol, plus mid-sentence proper nouns "
+        "like Bransford, Montpelier, KestrelAudio, and Veridian. "
+        "Real typos: Excelent conditon and defintely seperate guittarr tone. "
+    ) * 6
+
+    tracemalloc.start()
+    try:
+        t0 = time.monotonic()
+        res = spellcheck_listing_fields(
+            {"title": "Zoom 9002Pro 1993 - 1997 - Black", "description": long_desc},
+            {"brand": "Zoom", "model": "9002Pro", "sku": "REV-105273711"},
+            db_path=db_path,
+        )
+        elapsed = time.monotonic() - t0
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    peak_mb = peak_bytes / 1_000_000.0
+    assert peak_mb < 5.0, f"Spellcheck peak allocation too high ({peak_mb:.2f} MB) — edit_distance_2 OOM risk!"
+    assert elapsed < 2.0, f"Spellcheck took too long ({elapsed:.2f}s)"
+
+    by_word = {iss["word"].lower(): iss["suggestions"] for iss in res["issues"]}
+    # Common gear/measurement terms must not be falsely flagged
+    for ok_word in ("multi", "approx", "lbs", "wah", "comp", "aux", "thru", "specs", "dims"):
+        assert ok_word not in by_word
+    # Real 1-edit and 2-edit typos must still be caught with accurate suggestions
+    assert "Excellent" in by_word["excelent"]
+    assert "condition" in by_word["conditon"]
+    assert "definitely" in by_word["defintely"]
+    assert "separate" in by_word["seperate"]
+    assert "guitar" in by_word["guittarr"]
+
+
 

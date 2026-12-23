@@ -2113,6 +2113,12 @@ async function runItemSpellcheck({ showClean = false } = {}) {
     clearTimeout(state.itemSpellcheckTimer);
     state.itemSpellcheckTimer = null;
   }
+  if (state.itemSpellcheckAbort) {
+    try {
+      state.itemSpellcheckAbort.abort();
+    } catch (_) {}
+    state.itemSpellcheckAbort = null;
+  }
   const panelEl = document.getElementById('item-spellcheck-panel');
   if (!panelEl) return;
   const seq = ++state.itemSpellcheckSeq;
@@ -2135,10 +2141,13 @@ async function runItemSpellcheck({ showClean = false } = {}) {
     serial_number: document.getElementById('f-serial')?.value || '',
     category: document.getElementById('f-category')?.value || '',
   };
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  state.itemSpellcheckAbort = controller;
   try {
     const res = await api('/api/spellcheck', {
       method: 'POST',
       body: JSON.stringify({ fields, context }),
+      ...(controller ? { signal: controller.signal } : {}),
     });
     if (seq !== state.itemSpellcheckSeq) return;
     state.itemSpellcheckIssues = res.issues || [];
@@ -2159,7 +2168,11 @@ async function runItemSpellcheck({ showClean = false } = {}) {
       onFixAllAndSave: () => document.getElementById('btn-item-save')?.click(),
     });
   } catch (_) {
-    // Non-blocking: ignore transient spellcheck network errors
+    // Non-blocking: ignore aborted or transient spellcheck network errors
+  } finally {
+    if (state.itemSpellcheckAbort === controller) {
+      state.itemSpellcheckAbort = null;
+    }
   }
 }
 
@@ -2167,7 +2180,7 @@ function scheduleItemSpellcheck() {
   if (state.itemSpellcheckTimer) clearTimeout(state.itemSpellcheckTimer);
   state.itemSpellcheckTimer = setTimeout(() => {
     runItemSpellcheck({ showClean: false });
-  }, 450);
+  }, 600);
 }
 
 let _itemSpellcheckWired = false;
@@ -4503,6 +4516,12 @@ function openBulkEditDialog() {
   const runBulkSpellcheck = async ({ showClean = false } = {}) => {
     const panelEl = document.getElementById('bulk-spellcheck-panel');
     if (!panelEl) return;
+    if (state.bulkSpellcheckAbort) {
+      try {
+        state.bulkSpellcheckAbort.abort();
+      } catch (_) {}
+      state.bulkSpellcheckAbort = null;
+    }
     const seq = ++state.bulkSpellcheckSeq;
     const fields = {
       finish_color: document.getElementById('be-finish')?.value || '',
@@ -4516,10 +4535,13 @@ function openBulkEditDialog() {
       brand: document.getElementById('be-brand')?.value || '',
       category: document.getElementById('be-category')?.value || '',
     };
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    state.bulkSpellcheckAbort = controller;
     try {
       const res = await api('/api/spellcheck', {
         method: 'POST',
         body: JSON.stringify({ fields, context }),
+        ...(controller ? { signal: controller.signal } : {}),
       });
       if (seq !== state.bulkSpellcheckSeq) return;
       renderSpellcheckPanel({
@@ -4532,12 +4554,17 @@ function openBulkEditDialog() {
         onRevalidate: (opts) => runBulkSpellcheck(opts),
         onFixAllAndSave: () => document.getElementById('btn-bulk-edit-save')?.click(),
       });
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (state.bulkSpellcheckAbort === controller) {
+        state.bulkSpellcheckAbort = null;
+      }
+    }
   };
 
   const scheduleBulkSpellcheck = () => {
     if (state.bulkSpellcheckTimer) clearTimeout(state.bulkSpellcheckTimer);
-    state.bulkSpellcheckTimer = setTimeout(() => runBulkSpellcheck({ showClean: false }), 450);
+    state.bulkSpellcheckTimer = setTimeout(() => runBulkSpellcheck({ showClean: false }), 600);
   };
   ['be-finish', 'be-brand', 'be-category'].forEach((id) => {
     document.getElementById(id)?.addEventListener('input', scheduleBulkSpellcheck);

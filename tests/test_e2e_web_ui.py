@@ -168,15 +168,31 @@ def test_e2e_inventory_crud_pricing_bulk_edit_and_live_links(ui_page: Page) -> N
     # Verify Save & Propagate shows a spinning circle and disables while saving
     def _delay_patch(route):
         if route.request.method == "PATCH":
-            time.sleep(0.5)
+            time.sleep(0.6)
         route.continue_()
 
     page.route("**/api/items/*", _delay_patch)
     try:
         page.locator("#btn-item-save").click()
         expect(page.locator("#btn-item-save-spinner")).to_be_visible()
-        expect(page.locator("#btn-item-save button")).to_be_disabled()
-        expect(page.locator("#btn-item-save-label")).to_have_text("Saving & Propagating...")
+        save_busy = page.evaluate(
+            """() => {
+              const btn = document.querySelector('#btn-item-save');
+              const innerBtn = btn?.shadowRoot?.querySelector('button');
+              const spinner = document.querySelector('#btn-item-save-spinner');
+              const label = document.querySelector('#btn-item-save-label');
+              return {
+                disabled: Boolean(btn?.disabled || innerBtn?.disabled),
+                spinnerVisible: Boolean(spinner && !spinner.hidden),
+                label: (label?.textContent || '').trim(),
+              };
+            }"""
+        )
+        assert save_busy == {
+            "disabled": True,
+            "spinnerVisible": True,
+            "label": "Saving & Propagating...",
+        }
         expect(page.locator("#item-dialog")).not_to_be_visible()
         expect(page.locator("#btn-item-save-spinner")).to_be_hidden()
         expect(page.locator("#btn-item-save button")).to_be_enabled()

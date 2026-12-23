@@ -28,6 +28,17 @@ chmod +x "$APP_DIR/deploy/gcp-e2-micro/"*.sh
 echo "==> Ensuring runtime Python dependencies"
 python3 -c "import spellchecker" 2>/dev/null || python3 -m pip install --break-system-packages -q "pyspellchecker>=0.8.1"
 
+if [[ -z "$(swapon --show --noheadings 2>/dev/null || true)" && ! -f /swapfile ]]; then
+  echo "==> Provisioning 1G swapfile for e2-micro OOM resilience"
+  fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
+  chmod 600 /swapfile
+  mkswap /swapfile >/dev/null
+  swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
+  echo 'vm.swappiness=10' > /etc/sysctl.d/99-tonevault-swap.conf
+fi
+
 echo "==> Refreshing systemd units & restarting tonevault"
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault.service" /etc/systemd/system/tonevault.service
 cp "$APP_DIR/deploy/gcp-e2-micro/tonevault-backup.service" /etc/systemd/system/tonevault-backup.service

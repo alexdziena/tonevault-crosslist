@@ -385,17 +385,7 @@ def push_live_quantity_to_marketplace(
                     headers=headers,
                 )
                 inv = json.loads(inv_raw)
-                products = inv.get("products") or []
-                for prod in products:
-                    for off in prod.get("offerings") or []:
-                        off["quantity"] = qty
-                        off["is_enabled"] = True
-                payload = {
-                    "products": products,
-                    "price_on_property": inv.get("price_on_property", []),
-                    "quantity_on_property": inv.get("quantity_on_property", []),
-                    "sku_on_property": inv.get("sku_on_property", []),
-                }
+                payload = _sanitize_etsy_inventory_for_put(inv, new_qty=qty)
                 status, _ = _http_request(
                     f"https://openapi.etsy.com/v3/application/listings/{lid}/inventory",
                     method="PUT",
@@ -921,6 +911,78 @@ def delist_item_remote_channels(
     return {"ended": ended, "manual_reminders": manual_reminders, "errors": errors}
 
 
+def _sanitize_etsy_inventory_for_put(
+    inv: Dict[str, Any],
+    *,
+    new_price: Optional[float] = None,
+    new_qty: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Convert an Etsy v3 getListingInventory response into a valid updateListingInventory PUT payload.
+
+    Etsy's GET /listings/{id}/inventory returns read-only fields (product_id, offering_id,
+    is_deleted, scale_name) and price as {amount, divisor, currency_code}, while PUT expects
+    each offering's price as a float in major currency units and preserves readiness_state_id.
+    """
+    clean_products: List[Dict[str, Any]] = []
+    for prod in inv.get("products") or []:
+        if prod.get("is_deleted"):
+            continue
+        clean_offerings: List[Dict[str, Any]] = []
+        for off in prod.get("offerings") or []:
+            if off.get("is_deleted"):
+                continue
+            if new_price is not None:
+                price_val = round(float(new_price), 2)
+            else:
+                raw_p = off.get("price")
+                if isinstance(raw_p, dict):
+                    amt = float(raw_p.get("amount") or 0)
+                    div = float(raw_p.get("divisor") or 100) or 100.0
+                    price_val = round(amt / div, 2)
+                else:
+                    price_val = round(float(raw_p or 0.0), 2)
+            qty_val = int(new_qty) if new_qty is not None else int(off.get("quantity") or 0)
+            enabled_val = True if (new_qty is not None and new_qty > 0) else bool(off.get("is_enabled", True))
+            clean_off: Dict[str, Any] = {
+                "price": price_val,
+                "quantity": max(0, qty_val),
+                "is_enabled": enabled_val,
+            }
+            if off.get("readiness_state_id") is not None:
+                clean_off["readiness_state_id"] = int(off["readiness_state_id"])
+            clean_offerings.append(clean_off)
+        if not clean_offerings:
+            continue
+        clean_pvs: List[Dict[str, Any]] = []
+        for pv in prod.get("property_values") or []:
+            clean_pv: Dict[str, Any] = {
+                "property_id": pv["property_id"],
+                "value_ids": pv.get("value_ids") or [],
+                "values": pv.get("values") or [],
+            }
+            if pv.get("property_name") is not None:
+                clean_pv["property_name"] = pv["property_name"]
+            if pv.get("scale_id") is not None:
+                clean_pv["scale_id"] = pv["scale_id"]
+            clean_pvs.append(clean_pv)
+        clean_products.append(
+            {
+                "sku": str(prod.get("sku") or ""),
+                "property_values": clean_pvs,
+                "offerings": clean_offerings,
+            }
+        )
+    payload: Dict[str, Any] = {
+        "products": clean_products,
+        "price_on_property": inv.get("price_on_property") or [],
+        "quantity_on_property": inv.get("quantity_on_property") or [],
+        "sku_on_property": inv.get("sku_on_property") or [],
+    }
+    if "readiness_state_on_property" in inv:
+        payload["readiness_state_on_property"] = inv.get("readiness_state_on_property") or []
+    return payload
+
+
 def push_live_price_to_marketplace(
     marketplace_id: str,
     external_listing_id: str,
@@ -930,7 +992,7 @@ def push_live_price_to_marketplace(
     auto_offer_pct: Optional[float] = None,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Push a live price drop (or auto-offer percentage) via official Reverb/eBay/Depop APIs."""
+    """Push a live price update (or auto-offer toggle) via official Reverb/eBay/Etsy/Depop/StockX/Bonanza APIs."""
     if is_demo_item(
         item_id=item_id,
         marketplace_id=marketplace_id,
@@ -976,14 +1038,67 @@ def push_live_price_to_marketplace(
 
         if marketplace_id == "ebay":
             base = "https://api.sandbox.ebay.com" if use_sandbox else "https://api.ebay.com"
-            if str(external_listing_id).isdigit():
+            ebay_headers = {
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Content-Type": "application/json",
+                "Content-Language": "en-US",
+                "Accept": "application/json",
+            }
+            # 1. Check Sell Inventory API Offers FIRST — published Inventory API listings have a numeric
+            # listingId (external_listing_id) that Trading API ReviseFixedPriceItem rejects with HTTP 200
+            # <Ack>Failure</Ack>. Updating the Offer updates the live listing price reliably.
+            offers_list: List[Dict[str, Any]] = []
+            if sku:
+                sku_q = urllib.parse.quote(str(sku))
+                try:
+                    _, offers_raw = _http_request(
+                        f"{base}/sell/inventory/v1/offer?sku={sku_q}",
+                        headers=ebay_headers,
+                    )
+                    offers_list = (json.loads(offers_raw) if (offers_raw or "").strip() else {}).get("offers") or []
+                except MarketplaceAuthError as exc:
+                    if "404" not in str(exc) and "25713" not in str(exc):
+                        raise
+
+            ext_str = str(external_listing_id).strip()
+            matching_offers = [
+                off for off in offers_list
+                if str((off.get("listing") or {}).get("listingId") or "").strip() == ext_str
+                or str(off.get("offerId") or "").strip() == ext_str
+            ]
+            target_offers = matching_offers or offers_list
+            updated_offers = 0
+            last_status = 200
+            read_only_offer_keys = {"offerId", "sku", "marketplaceId", "format", "status", "listing"}
+            for off in target_offers:
+                offer_id = str(off.get("offerId") or "").strip()
+                if not offer_id:
+                    continue
+                offer_update: Dict[str, Any] = {
+                    k: v for k, v in off.items() if k not in read_only_offer_keys and v is not None
+                }
+                existing_pricing = dict(off.get("pricingSummary") or {})
+                existing_pricing["price"] = {"value": f"{new_price:.2f}", "currency": "USD"}
+                offer_update["pricingSummary"] = existing_pricing
+                last_status, _ = _ebay_inventory_put(
+                    f"{base}/sell/inventory/v1/offer/{urllib.parse.quote(offer_id)}",
+                    headers=ebay_headers,
+                    body=json.dumps(offer_update).encode("utf-8"),
+                )
+                updated_offers += 1
+
+            if updated_offers > 0:
+                return {"pushed": True, "http_status": last_status, "new_price": round(new_price, 2), "updated_offers": updated_offers}
+
+            # 2. Fallback for Trading API listings (no Sell Inventory Offer) — MUST check <Ack>Failure</Ack>
+            if ext_str.isdigit():
                 xml_body = (
                     '<?xml version="1.0" encoding="utf-8"?>'
                     '<ReviseFixedPriceItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">'
-                    f"<Item><ItemID>{external_listing_id}</ItemID><StartPrice>{new_price:.2f}</StartPrice></Item>"
+                    f"<Item><ItemID>{xml_escape(ext_str)}</ItemID><StartPrice>{new_price:.2f}</StartPrice></Item>"
                     "</ReviseFixedPriceItemRequest>"
                 ).encode("utf-8")
-                status, _ = _http_request(
+                status, xml_resp = _http_request(
                     f"{base}/ws/api.dll",
                     method="POST",
                     headers={
@@ -995,15 +1110,20 @@ def push_live_price_to_marketplace(
                     },
                     body=xml_body,
                 )
+                if "<Ack>Failure</Ack>" in (xml_resp or ""):
+                    err_msgs = re.findall(r"<LongMessage>(.*?)</LongMessage>", xml_resp or "", flags=re.DOTALL)
+                    raise MarketplaceAuthError(
+                        "eBay ReviseFixedPriceItem failed: " + ("; ".join(err_msgs) or (xml_resp or "")[:240])
+                    )
                 return {"pushed": True, "http_status": status, "new_price": round(new_price, 2)}
 
-            # Sell Inventory bulk_update_price_quantity
+            # 3. Direct offerId bulk_update_price_quantity fallback (check per-item statusCode/errors!)
             payload = {
                 "requests": [
                     {
                         "offers": [
                             {
-                                "offerId": str(external_listing_id),
+                                "offerId": ext_str,
                                 "price": {"currency": "USD", "value": f"{new_price:.2f}"},
                             }
                         ],
@@ -1011,16 +1131,20 @@ def push_live_price_to_marketplace(
                     }
                 ]
             }
-            status, _ = _http_request(
+            status, bulk_raw = _http_request(
                 f"{base}/sell/inventory/v1/bulk_update_price_quantity",
                 method="POST",
-                headers={
-                    "Authorization": f"Bearer {cred['access_token']}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
+                headers=ebay_headers,
                 body=json.dumps(payload).encode("utf-8"),
             )
+            bulk_obj = json.loads(bulk_raw) if (bulk_raw or "").strip() else {}
+            for r_item in bulk_obj.get("responses") or []:
+                if int(r_item.get("statusCode") or 200) >= 400 or r_item.get("errors"):
+                    errs = [e.get("message") or str(e) for e in (r_item.get("errors") or [])]
+                    raise MarketplaceAuthError(
+                        f"eBay bulk_update_price_quantity failed (HTTP {r_item.get('statusCode')}): "
+                        + ("; ".join(errs) or bulk_raw[:240])
+                    )
             return {"pushed": True, "http_status": status, "new_price": round(new_price, 2)}
 
         if marketplace_id == "depop":
@@ -1043,22 +1167,31 @@ def push_live_price_to_marketplace(
             return {"pushed": True, "http_status": status, "new_price": round(new_price, 2)}
 
         if marketplace_id == "etsy":
-            shop_id = str(cred.get("shop_or_user_id") or "").strip()
-            if not shop_id:
-                return {"pushed": False, "reason": "etsy_missing_shop_id"}
-            from marketplace_auth import _etsy_x_api_key
+            from marketplace_auth import _normalize_etsy_api_key
 
-            x_api_key = _etsy_x_api_key(cred["api_key"], cred.get("api_secret", ""))
-            payload = {"price": round(float(new_price), 2)}
+            _, _, norm_key = _normalize_etsy_api_key(cred.get("api_key", ""), cred.get("api_secret", ""))
+            x_api_key = norm_key or cred.get("api_key", "")
+            headers = {
+                "x-api-key": x_api_key,
+                "Authorization": f"Bearer {cred['access_token']}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+            lid = urllib.parse.quote(str(external_listing_id))
+            # In Etsy Open API v3, listing prices live on the Listing Inventory offerings
+            # (PUT /v3/application/listings/{listing_id}/inventory), NOT PATCH updateListing.
+            _, inv_raw = _http_request(
+                f"https://openapi.etsy.com/v3/application/listings/{lid}/inventory",
+                headers=headers,
+            )
+            inv = json.loads(inv_raw) if (inv_raw or "").strip() else {}
+            payload = _sanitize_etsy_inventory_for_put(inv, new_price=round(float(new_price), 2))
+            if not payload["products"]:
+                raise MarketplaceAuthError(f"Etsy listing {external_listing_id} returned no inventory offerings to reprice.")
             status, _ = _http_request(
-                f"https://openapi.etsy.com/v3/application/shops/{urllib.parse.quote(shop_id)}/listings/{urllib.parse.quote(str(external_listing_id))}",
-                method="PATCH",
-                headers={
-                    "x-api-key": x_api_key,
-                    "Authorization": f"Bearer {cred['access_token']}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
+                f"https://openapi.etsy.com/v3/application/listings/{lid}/inventory",
+                method="PUT",
+                headers=headers,
                 body=json.dumps(payload).encode("utf-8"),
             )
             return {"pushed": True, "http_status": status, "new_price": round(new_price, 2)}

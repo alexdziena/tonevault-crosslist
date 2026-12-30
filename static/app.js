@@ -2426,9 +2426,16 @@ function openPricingDialog(itemId) {
         renderAll();
         const pushes = res.live_price_pushes || [];
         const pushed = pushes.filter((p) => p.pushed).length;
-        const errs = pushes.filter((p) => p.error).length;
-        const syncNote = pushed ? ` (pushed live to ${pushed} channel${pushed > 1 ? 's' : ''})` : errs ? ` (saved locally; ${errs} live push error)` : '';
-        showSnackbar(`Updated ${mpId} price to ${money(res.resolved_prices[mpId])}${syncNote}`, errs > 0);
+        const errPushes = pushes.filter((p) => p.error);
+        const errDetail = errPushes.length
+          ? `${errPushes[0].marketplace_id}: ${formatApiError(errPushes[0].error)}`
+          : '';
+        const syncNote = pushed && !errPushes.length
+          ? ` (pushed live to ${pushed} channel${pushed > 1 ? 's' : ''})`
+          : errPushes.length
+            ? ` (saved locally; live push failed: ${errDetail})`
+            : '';
+        showSnackbar(`Updated ${mpId} price to ${money(res.resolved_prices[mpId])}${syncNote}`, errPushes.length > 0);
       } catch (err) {
         setBtnBusy(btn, false);
         showSnackbar(err.message, true);
@@ -2441,7 +2448,7 @@ function openPricingDialog(itemId) {
     const mpIds = Array.from(document.querySelectorAll('.pr-channel-card')).map((el) => el.dataset.mp);
     setBtnBusy(btn, true, 'Saving All...');
     let totalPushed = 0;
-    let totalErrors = 0;
+    const allErrs = [];
     try {
       let lastRes = null;
       for (const mpId of mpIds) {
@@ -2451,14 +2458,14 @@ function openPricingDialog(itemId) {
         });
         const pushes = lastRes.live_price_pushes || [];
         totalPushed += pushes.filter((p) => p.pushed).length;
-        totalErrors += pushes.filter((p) => p.error).length;
+        pushes.filter((p) => p.error).forEach((p) => allErrs.push(`${p.marketplace_id}: ${formatApiError(p.error)}`));
       }
       if (lastRes?.state) state.data = lastRes.state;
       openPricingDialog(itemId);
       renderAll();
       showSnackbar(
-        `Saved ${mpIds.length} channel rule(s)${totalPushed ? ` • Pushed live to ${totalPushed} listing(s)` : ''}${totalErrors ? ` • ${totalErrors} live error(s)` : ''}.`,
-        totalErrors > 0
+        `Saved ${mpIds.length} channel rule(s)${totalPushed ? ` • Pushed live to ${totalPushed} listing(s)` : ''}${allErrs.length ? ` • ${allErrs.length} live error(s): ${allErrs[0]}` : ''}.`,
+        allErrs.length > 0
       );
     } catch (err) {
       setBtnBusy(btn, false);

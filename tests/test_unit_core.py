@@ -4805,4 +4805,177 @@ def test_spellcheck_low_memory_and_latency_on_long_description(isolated_env) -> 
     assert "guitar" in by_word["guittarr"]
 
 
+def test_live_price_push_etsy_inventory_and_ebay_offer_and_trading_ack_check(isolated_env) -> None:
+    """Verify Etsy price updates use updateListingInventory (no ImportError/502) and eBay updates Sell Inventory Offers first with Trading Ack validation."""
+    from unittest.mock import patch
+    from app import create_item_record
+    from db import get_connection
+    from live_sync import push_live_price_to_marketplace
+    from marketplaces import toggle_marketplace
+    from pricing import update_marketplace_pricing_rule
+
+    db_path, _ = isolated_env
+    toggle_marketplace("etsy", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+    toggle_marketplace("ebay", enabled=True, accepted_fee_disclosure=True, db_path=db_path)
+
+    conn = get_connection(db_path)
+    now = time.time()
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, api_key, api_secret, shop_or_user_id, account_label, verified_at
+        ) VALUES ('etsy', 'oauth', 'etsy-tok', 'etsykey123', 'etsysec456', '987654', 'My Etsy Shop', ?)
+        """,
+        (now,),
+    )
+    conn.execute(
+        """
+        INSERT INTO marketplace_credentials (
+            marketplace_id, auth_mode, access_token, account_label, verified_at
+        ) VALUES ('ebay', 'oauth', 'ebay-tok', 'My eBay Store', ?)
+        """,
+        (now,),
+    )
+    conn.commit()
+
+    real_item = create_item_record(
+        {
+            "sku": "REV-105273711",
+            "title": "Zoom 9002Pro 1993 - 1997 - Black",
+            "brand": "Zoom",
+            "model": "9002Pro",
+            "category": "Effects Pedals",
+            "condition": "Very Good",
+            "base_price": 170.0,
+            "total_quantity": 1,
+        },
+        db_path=db_path,
+    )
+    _attach_remote_listing(conn, real_item["id"], "etsy", "4637462312", status="active")
+    _attach_remote_listing(conn, real_item["id"], "ebay", "900169118082", status="active")
+    conn.commit()
+
+    # 1. Etsy pricing rule update -> GET + PUT /v3/application/listings/4637462312/inventory (no ImportError!)
+    etsy_calls = []
+
+    def fake_etsy_urlopen(req, timeout=15.0, **kwargs):
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        body_txt = req.data.decode("utf-8") if req.data else ""
+        etsy_calls.append((req.get_method(), req.full_url, body_txt, hdrs))
+        if req.get_method() == "GET" and "/listings/4637462312/inventory" in req.full_url:
+            return MockHttpResponse(
+                200,
+                {
+                    "products": [
+                        {
+                            "product_id": 36404812583,
+                            "sku": "REV-105273711",
+                            "is_deleted": False,
+                            "offerings": [
+                                {
+                                    "offering_id": 36714344406,
+                                    "quantity": 1,
+                                    "is_enabled": True,
+                                    "is_deleted": False,
+                                    "price": {"amount": 20000, "divisor": 100, "currency_code": "USD"},
+                                    "readiness_state_id": 1541259977094,
+                                }
+                            ],
+                            "property_values": [],
+                        }
+                    ],
+                    "price_on_property": [],
+                    "quantity_on_property": [],
+                    "sku_on_property": [],
+                    "readiness_state_on_property": [],
+                },
+            )
+        return MockHttpResponse(200, {"products": []})
+
+    with patch("urllib.request.urlopen", side_effect=fake_etsy_urlopen):
+        pr_etsy = update_marketplace_pricing_rule(
+            item_id=real_item["id"],
+            marketplace_id="etsy",
+            pricing_mode="fixed",
+            custom_price=150.0,
+            push_live=True,
+            db_path=db_path,
+        )
+    etsy_push = next(p for p in pr_etsy["live_price_pushes"] if p["marketplace_id"] == "etsy")
+    assert etsy_push["pushed"] is True
+    assert etsy_push["new_price"] == 150.0
+    put_call = next(c for c in etsy_calls if c[0] == "PUT" and "/listings/4637462312/inventory" in c[1])
+    assert put_call[3].get("x-api-key") == "etsykey123:etsysec456"
+    put_body = json.loads(put_call[2])
+    assert len(put_body["products"]) == 1
+    assert "product_id" not in put_body["products"][0]
+    off0 = put_body["products"][0]["offerings"][0]
+    assert off0 == {
+        "price": 150.0,
+        "quantity": 1,
+        "is_enabled": True,
+        "readiness_state_id": 1541259977094,
+    }
+
+    # 2. eBay live price push on a numeric listingId backed by a Sell Inventory Offer -> MUST update Offer via PUT!
+    ebay_calls = []
+
+    def fake_ebay_offer_urlopen(req, timeout=15.0, **kwargs):
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        body_txt = req.data.decode("utf-8") if req.data else ""
+        ebay_calls.append((req.get_method(), req.full_url, body_txt, hdrs))
+        if req.get_method() == "GET" and "/sell/inventory/v1/offer?sku=" in req.full_url:
+            return MockHttpResponse(
+                200,
+                {
+                    "offers": [
+                        {
+                            "offerId": "412026356011",
+                            "sku": "REV-105273711",
+                            "marketplaceId": "EBAY_US",
+                            "format": "FIXED_PRICE",
+                            "status": "PUBLISHED",
+                            "availableQuantity": 1,
+                            "categoryId": "41416",
+                            "listingDescription": "Great unit",
+                            "pricingSummary": {"price": {"value": "170.0", "currency": "USD"}},
+                            "listing": {"listingId": "900169118082", "listingStatus": "ACTIVE"},
+                        }
+                    ]
+                },
+            )
+        return MockHttpResponse(204, "")
+
+    with patch("urllib.request.urlopen", side_effect=fake_ebay_offer_urlopen):
+        res_eb = push_live_price_to_marketplace(
+            "ebay", "900169118082", "REV-105273711", 150.0, item_id=real_item["id"], db_path=db_path
+        )
+    assert res_eb["pushed"] is True
+    assert res_eb["updated_offers"] == 1
+    assert not any("/ws/api.dll" in c[1] for c in ebay_calls)
+    offer_put = next(c for c in ebay_calls if c[0] == "PUT" and "/sell/inventory/v1/offer/412026356011" in c[1])
+    assert offer_put[3].get("content-language") == "en-US"
+    offer_body = json.loads(offer_put[2])
+    assert offer_body["pricingSummary"]["price"] == {"value": "150.00", "currency": "USD"}
+    assert "offerId" not in offer_body and "listing" not in offer_body
+
+    # 3. eBay Trading API fallback MUST inspect <Ack>Failure</Ack> on HTTP 200 instead of falsely claiming pushed=True!
+    def fake_ebay_trading_fail(req, timeout=15.0, **kwargs):
+        if "/sell/inventory/v1/offer?sku=" in req.full_url:
+            return MockHttpResponse(200, {"offers": []})
+        return MockHttpResponse(
+            200,
+            '<?xml version="1.0"?><ReviseFixedPriceItemResponse><Ack>Failure</Ack>'
+            '<Errors><LongMessage>Inventory API items cannot be revised via Trading API.</LongMessage></Errors>'
+            '</ReviseFixedPriceItemResponse>',
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_ebay_trading_fail):
+        res_fail = push_live_price_to_marketplace(
+            "ebay", "900169118082", "REV-105273711", 150.0, item_id=real_item["id"], db_path=db_path
+        )
+    assert res_fail["pushed"] is False
+    assert "Inventory API items cannot be revised via Trading API" in res_fail["error"]
+
+
 

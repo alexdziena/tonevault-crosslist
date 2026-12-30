@@ -2660,6 +2660,8 @@ class CrosslistRequestHandler(BaseHTTPRequestHandler):
             return self._send_json(HTTPStatus.OK, {**res, "state": build_dashboard_state(current_user=user)})
         except (ValueError, CircularPricingError, KeyError) as exc:
             return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
 
 def start_background_workers(stop_event: threading.Event) -> threading.Thread:
